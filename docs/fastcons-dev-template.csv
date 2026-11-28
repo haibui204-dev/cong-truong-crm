@@ -1,0 +1,8 @@
+entity,type,status,role,due_bucket
+project,project,active,pm,later
+task,task,todo,site,today
+task,task,doing,pm,this_week
+task,task,blocked,site,overdue
+request,purchase,submitted,site,this_week
+request,payment,reviewed,site,today
+request,letter,approved,site,overdue
