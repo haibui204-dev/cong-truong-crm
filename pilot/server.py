@@ -79,6 +79,29 @@ CREATE TABLE IF NOT EXISTS intake_samples(
  kind TEXT NOT NULL CHECK(kind IN ('settlement','contract','technical','advance','payment')),
  observed_state TEXT NOT NULL CHECK(observed_state IN ('approved','completed','cancelled','rejected')),
  PRIMARY KEY(project,ordinal));
+CREATE TABLE IF NOT EXISTS technical_cases(
+ id TEXT PRIMARY KEY, project TEXT NOT NULL, author TEXT NOT NULL, title TEXT NOT NULL,
+ category TEXT NOT NULL CHECK(category IN ('drawing','inspection','acceptance','handover')),
+ due TEXT NOT NULL, revision INTEGER NOT NULL CHECK(revision>0), version INTEGER NOT NULL CHECK(version>0),
+ state TEXT NOT NULL CHECK(state IN ('submitted','returned','approved')),
+ FOREIGN KEY(project,author) REFERENCES members(project,user));
+CREATE INDEX IF NOT EXISTS technical_cases_project ON technical_cases(project,state,due);
+CREATE TABLE IF NOT EXISTS technical_revisions(
+ dossier TEXT NOT NULL REFERENCES technical_cases(id), revision INTEGER NOT NULL CHECK(revision>0),
+ reference TEXT NOT NULL, scope TEXT NOT NULL, evidence TEXT NOT NULL, submitted_at INTEGER NOT NULL,
+ PRIMARY KEY(dossier,revision));
+CREATE TABLE IF NOT EXISTS technical_decisions(
+ dossier TEXT NOT NULL, revision INTEGER NOT NULL, reviewer TEXT NOT NULL REFERENCES users(id),
+ outcome TEXT NOT NULL CHECK(outcome IN ('returned','approved')), reason TEXT NOT NULL, at INTEGER NOT NULL,
+ PRIMARY KEY(dossier,revision), FOREIGN KEY(dossier,revision) REFERENCES technical_revisions(dossier,revision));
+CREATE TRIGGER IF NOT EXISTS technical_revision_no_update BEFORE UPDATE ON technical_revisions
+ BEGIN SELECT RAISE(ABORT,'Technical revision is immutable'); END;
+CREATE TRIGGER IF NOT EXISTS technical_revision_no_delete BEFORE DELETE ON technical_revisions
+ BEGIN SELECT RAISE(ABORT,'Technical revision is immutable'); END;
+CREATE TRIGGER IF NOT EXISTS technical_decision_no_update BEFORE UPDATE ON technical_decisions
+ BEGIN SELECT RAISE(ABORT,'Technical decision is immutable'); END;
+CREATE TRIGGER IF NOT EXISTS technical_decision_no_delete BEFORE DELETE ON technical_decisions
+ BEGIN SELECT RAISE(ABORT,'Technical decision is immutable'); END;
 CREATE TABLE IF NOT EXISTS payment_roles(
   project TEXT NOT NULL,user TEXT NOT NULL,role TEXT NOT NULL CHECK(role IN
   ('technical_reviewer','finance_reviewer','final_approver','completion_recorder')),
@@ -273,6 +296,12 @@ def inbox(con,uid):
                 CASE p.state WHEN 'technical_review' THEN 'technical_reviewer' WHEN 'finance_review' THEN 'finance_reviewer'
                 WHEN 'approval' THEN 'final_approver' WHEN 'approved' THEN 'completion_recorder' END)
         UNION ALL
+        SELECT 'technical',id,project,title,due FROM technical_cases t
+        WHERE (t.author<>:uid AND t.state='submitted' AND EXISTS(SELECT 1 FROM members
+               WHERE project=t.project AND user=:uid AND role='manager'))
+           OR (t.author=:uid AND t.state='returned' AND EXISTS(SELECT 1 FROM members
+               WHERE project=t.project AND user=:uid))
+        UNION ALL
         SELECT 'proposal',id,project,title,NULL FROM proposals
         WHERE author<>:uid AND state='submitted' AND
             EXISTS(SELECT 1 FROM members WHERE project=proposals.project AND user=:uid AND role='manager')
@@ -301,6 +330,24 @@ def sample_ref(data,key):
     if not re.fullmatch(r"MAU-[A-Z0-9_-]{2,44}",ref):
         bad("Dùng mã thử dạng MAU-…, không dùng mã chứng từ thật.")
     return ref
+
+def technical_view(con,row,role,uid):
+    data=dict(row)
+    data["history"]=[dict(item) for item in con.execute("""
+        SELECT r.revision,r.reference,r.scope,r.evidence,r.submitted_at,d.reviewer,d.outcome,d.reason,d.at AS decided_at
+        FROM technical_revisions r LEFT JOIN technical_decisions d USING(dossier,revision)
+        WHERE r.dossier=? ORDER BY r.revision DESC
+    """,(data["id"],))]
+    data["actions"]=(
+        ["return","approve"] if data["author"]!=uid and role=="manager" and data["state"]=="submitted"
+        else ["resubmit"] if data["author"]==uid and data["state"]=="returned" else []
+    )
+    return data
+
+def technical_revision(con,rid,revision,data,now):
+    con.execute("INSERT INTO technical_revisions VALUES(?,?,?,?,?,?)",
+                (rid,revision,sample_ref(data,"reference"),text_value(data,"scope",1500),
+                 text_value(data,"evidence",1500),now))
 
 def authenticate(con, headers):
     try:
@@ -402,6 +449,70 @@ class Handler(BaseHTTPRequestHandler):
         if method=="GET" and path=="/api/projects":
             rows=con.execute("SELECT projects.id,projects.name,members.role FROM projects JOIN members ON projects.id=members.project WHERE members.user=? ORDER BY projects.id",(uid,))
             return ok(200,[dict(r) for r in rows])
+        m=re.fullmatch(r"/api/projects/([A-Z])/technical",path)
+        if m and method in ("GET","POST"):
+            project=m[1]
+            role=member(con,uid,project)
+            if method=="GET":
+                con.execute("BEGIN")
+                rows=con.execute("""
+                    SELECT * FROM technical_cases WHERE project=? AND (author=? OR ?='manager')
+                    ORDER BY due,id
+                """,(project,uid,role))
+                return ok(200,[technical_view(con,row,role,uid) for row in rows])
+            data=self.read_json()
+            title=text_value(data,"title",150)
+            category=data.get("category")
+            if category not in ("drawing","inspection","acceptance","handover") or not due_date(data.get("due")):
+                bad("Chọn loại hồ sơ và hạn hợp lệ.")
+            rid=secrets.token_hex(12)
+            now=int(time.time())
+            con.execute("INSERT INTO technical_cases VALUES(?,?,?,?,?,?,1,1,'submitted')",
+                        (rid,project,uid,title,category,data["due"]))
+            technical_revision(con,rid,1,data,now)
+            return ok(201,technical_view(con,con.execute("SELECT * FROM technical_cases WHERE id=?",(rid,)).fetchone(),role,uid))
+
+        m=re.fullmatch(r"/api/technical/([a-f0-9]{24})",path)
+        if m and method in ("GET","PATCH"):
+            rid=m[1]
+            data=self.read_json() if method=="PATCH" else None
+            con.execute("BEGIN IMMEDIATE" if data is not None else "BEGIN")
+            row=con.execute("""
+                SELECT t.*,m.role FROM technical_cases t JOIN members m ON m.project=t.project AND m.user=?
+                WHERE t.id=? AND (t.author=? OR m.role='manager')
+            """,(uid,rid,uid)).fetchone()
+            if row is None:
+                not_found()
+            row=dict(row)
+            role=row.pop("role")
+            if method=="GET":
+                return ok(200,technical_view(con,row,role,uid))
+            action=data.get("action")
+            if action not in ("resubmit","return","approve"):
+                bad("Hành động hồ sơ kỹ thuật không hợp lệ.")
+            author=row["author"]==uid
+            if (action=="resubmit" and not author) or (action!="resubmit" and (author or role!="manager")):
+                raise Denied(403,"Người lập trình lại; quản lý khác người lập mới được xét.")
+            version=data.get("version")
+            if type(version) is not int or version<1:
+                bad("Phiên bản không hợp lệ.")
+            if version!=row["version"] or row["state"]!=("returned" if action=="resubmit" else "submitted"):
+                raise Denied(409,"Hồ sơ đã thay đổi hoặc không còn ở bước này. Hãy tải lại.")
+            revision=row["revision"]
+            now=int(time.time())
+            if action=="resubmit":
+                revision+=1
+                technical_revision(con,rid,revision,data,now)
+                state="submitted"
+            else:
+                state="approved" if action=="approve" else "returned"
+                reason=text_value(data,"reason",1000)
+                con.execute("INSERT INTO technical_decisions VALUES(?,?,?,?,?,?)",(rid,revision,uid,state,reason,now))
+            con.execute("UPDATE technical_cases SET state=?,version=?,revision=? WHERE id=?",
+                        (state,version+1,revision,rid))
+            row.update(state=state,version=version+1,revision=revision)
+            return ok(200,technical_view(con,row,role,uid))
+
         m=re.fullmatch(r"/api/projects/([A-Z])/payment-cases",path)
         if m and method in ("GET","POST"):
             project=m[1]

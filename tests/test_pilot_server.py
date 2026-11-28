@@ -474,6 +474,71 @@ class PilotTests(unittest.TestCase):
             with self.assertRaises(sqlite3.IntegrityError):
                 con.execute("DELETE FROM payment_case_events WHERE claim=?",(claim,))
 
+    def test_technical_return_resubmit_preserves_history_and_does_not_book(self):
+        author,pm,outside=[self.login(u) for u in ("site-a","pm-a","site-b")]
+        listing="/api/projects/A/technical"
+        fields={"title":"Nghiệm thu giả","category":"acceptance","due":"2027-03-11",
+                "reference":"MAU-KT-01","scope":"Hạng mục thử","evidence":"Bằng chứng mẫu A"}
+        self.assertEqual(self.request("POST",listing,{**fields,"reference":"chứng từ thật"},author)[0],400)
+        self.assertNotIn(fields["title"],[x["title"] for x in self.request("GET",listing,cookie=author)[1]])
+        status,item,_=self.request("POST",listing,fields,author)
+        self.assertEqual((status,item["state"],item["version"]),(201,"submitted",1))
+        key=item["id"]
+        path="/api/technical/"+key
+        def change(c,action,version,**extra):
+            return self.request("PATCH",path,dict(action=action,version=version,**extra),c)
+        def queued(c):
+            return key in {x["id"] for x in self.request("GET","/api/inbox",cookie=c)[1]}
+        self.assertEqual(self.request("GET",path,cookie=outside)[0],404)
+        self.assertEqual(change(outside,"approve",1,reason="Sai quyền")[0],404)
+        self.assertEqual(change(author,"approve",1,reason="Tự duyệt")[0],403)
+        self.assertEqual(change(pm,"resubmit",1,**fields)[0],403)
+        self.assertTrue(queued(pm))
+        self.assertEqual(change(pm,"return",1,reason="  ")[0],400)
+        returned=change(pm,"return",1,reason="Bổ sung mẫu")[1]
+        self.assertEqual(returned["state"],"returned")
+        self.assertTrue(queued(author))
+        self.assertFalse(queued(pm))
+        revised={**fields,"reference":"MAU-KT-02","evidence":"Bằng chứng mẫu B"}
+        self.assertEqual(change(author,"resubmit",1,**revised)[0],409)
+        self.assertEqual(change(author,"resubmit",2,**revised)[1]["revision"],2)
+        self.assertFalse(queued(author))
+        self.assertTrue(queued(pm))
+        self.assertEqual(change(pm,"approve",2,reason="Bản cũ")[0],409)
+        approved=change(pm,"approve",3,reason="Đủ tiêu chí")[1]
+        self.assertEqual((approved["state"],approved["version"]),("approved",4))
+        self.assertEqual([(x["reference"],x["outcome"],x["evidence"]) for x in approved["history"]],
+                         [("MAU-KT-02","approved","Bằng chứng mẫu B"),("MAU-KT-01","returned","Bằng chứng mẫu A")])
+        self.assertFalse(queued(pm))
+        self.assertEqual(change(author,"resubmit",4,**revised)[0],409)
+        finance=self.request("GET","/api/projects/A/finance",cookie=pm)[1]
+        self.assertFalse(any(x.get("proposal",x["id"])==key for x in finance["eligible"]+finance["obligations"]))
+        with closing(P.db(self.path)) as con,con:
+            for name in ("technical_revisions","technical_decisions"):
+                with self.assertRaises(sqlite3.IntegrityError):
+                    con.execute(f"DELETE FROM {name} WHERE dossier=?",(key,))
+
+    def test_technical_concurrent_decisions_and_author_manager_cannot_self_approve(self):
+        author,manager=self.login("site-a"),self.login("pm-a")
+        path="/api/projects/A/technical"
+        fields={"title":"Bản vẽ thử","category":"drawing","due":"2027-03-12",
+                "reference":"MAU-KT-C2","scope":"Mô tả","evidence":"Bằng chứng giả"}
+        _,own,_=self.request("POST",path,fields,manager)
+        data={"action":"approve","version":1,"reason":"Kiểm tra"}
+        self.assertEqual(self.request("PATCH","/api/technical/"+own["id"],data,manager)[0],403)
+        _,row,_=self.request("POST",path,fields,author)
+        direct="/api/technical/"+row["id"]
+        race=threading.Barrier(2)
+        def decide(action):
+            race.wait(timeout=3)
+            return self.request("PATCH",direct,{**data,"action":action},manager)[0]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertEqual(sorted(pool.map(decide,["approve","return"])),[200,409])
+        latest=self.request("GET",direct,cookie=manager)[1]
+        self.assertEqual(latest["version"],2)
+        self.assertEqual(len(latest["history"]),1)
+        self.assertIn(latest["history"][0]["outcome"],("approved","returned"))
+
     def test_validation_and_static_entry_point(self):
         status,body,headers=self.request("GET","/")
         self.assertEqual(status,200)

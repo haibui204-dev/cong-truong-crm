@@ -15,4 +15,4 @@ summary{cursor:pointer;font-weight:700;padding:4px;min-height:36px}
 #inbox li{margin:6px 0}
 #inbox button{text-align:left;overflow-wrap:anywhere}
 #templates textarea{display:block;width:100%;margin-bottom:8px}
-#payment-cases details{margin:10px 0;padding:10px;border:1px solid #d3e2d9;border-radius:8px}
+#payment-cases details,#technical details{margin:10px 0;padding:10px;border:1px solid #d3e2d9;border-radius:8px}
