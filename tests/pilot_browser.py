@@ -3,6 +3,9 @@ import importlib.util
 import os
 import re
 from pathlib import Path
+import sys
+
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'pilot'))
 import tempfile
 import threading
 
@@ -153,6 +156,30 @@ def exercise(browser, width, height, mobile):
                     expect(page.get_by_label("Xem trước mẫu: Lập phạm vi công việc")).to_have_value(
                         re.compile("Bàn giao"))
                     expect(page.get_by_label("Xem trước mẫu: Rà soát hồ sơ")).not_to_have_value(re.compile("Vật tư E2E"))
+
+                    click("Đăng xuất")
+                    login("site-a")
+                    details("Lập hồ sơ thanh toán mẫu")
+                    label("Tên hồ sơ mẫu","Hồ sơ thanh toán E2E")
+                    label("Mã hóa đơn thử (MAU-…)","MAU-HD-E2E")
+                    label("Mã kỳ thử (MAU-…)","MAU-KY-E2E")
+                    label("Hạn hồ sơ","2027-01-06")
+                    click("Gửi rà soát kỹ thuật")
+                    shown("Đã gửi hồ sơ thanh toán mẫu.")
+                    for actor, decision in (("pm-a","Xác nhận rà soát kỹ thuật"),
+                                            ("finance-a","Xác nhận kiểm tra tài chính"),
+                                            ("director-a","Phê duyệt hồ sơ"),
+                                            ("archive-a","Xác nhận hoàn thành")):
+                        click("Đăng xuất")
+                        login(actor)
+                        click("Hồ sơ thanh toán · Hồ sơ thanh toán E2E · A · 2027-01-06")
+                        flow=card("#payment-cases","Hồ sơ thanh toán E2E")
+                        if actor=="archive-a":
+                            expect(flow).to_contain_text("Đã phê duyệt, chưa hoàn thành")
+                        label("Căn cứ xử lý","Căn cứ thử E2E",flow)
+                        click(decision,flow)
+                        shown("Đã ghi nhận bước xử lý.")
+                    expect(card("#payment-cases","Hồ sơ thanh toán E2E")).to_contain_text("Hoàn thành")
 
                     click("Đăng xuất")
                     login("site-b")

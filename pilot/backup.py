@@ -7,7 +7,8 @@ import sqlite3
 
 REQUIRED = {"users", "projects", "members", "tasks", "audit", "proposals",
             "proposal_revisions", "proposal_decisions", "obligations", "payment_records",
-            "travel_requests", "travel_decisions", "correspondence", "sessions", "suppliers", "intake_samples"}
+            "travel_requests", "travel_decisions", "correspondence", "sessions", "suppliers", "intake_samples",
+            "payment_roles", "payment_cases", "payment_case_events"}
 
 def verify(con):
     tables = {row[0] for row in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}

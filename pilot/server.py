@@ -13,6 +13,8 @@ from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from payment_flow import INITIAL_STATE, ROLE_FOR_STATE, TransitionError, transition
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY, name TEXT NOT NULL, salt BLOB NOT NULL, secret BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY, name TEXT NOT NULL);
@@ -77,6 +79,24 @@ CREATE TABLE IF NOT EXISTS intake_samples(
  kind TEXT NOT NULL CHECK(kind IN ('settlement','contract','technical','advance','payment')),
  observed_state TEXT NOT NULL CHECK(observed_state IN ('approved','completed','cancelled','rejected')),
  PRIMARY KEY(project,ordinal));
+CREATE TABLE IF NOT EXISTS payment_roles(
+  project TEXT NOT NULL,user TEXT NOT NULL,role TEXT NOT NULL CHECK(role IN
+  ('technical_reviewer','finance_reviewer','final_approver','completion_recorder')),
+  PRIMARY KEY(project,user,role),FOREIGN KEY(project,user) REFERENCES members(project,user));
+CREATE TABLE IF NOT EXISTS payment_cases(
+  id TEXT PRIMARY KEY,project TEXT NOT NULL,author TEXT NOT NULL,title TEXT NOT NULL,
+  invoice_ref TEXT NOT NULL,period_ref TEXT NOT NULL,due TEXT NOT NULL,submitted_at INTEGER NOT NULL,
+  state TEXT NOT NULL CHECK(state IN ('technical_review','finance_review','approval','approved',
+  'completed','returned','rejected','cancelled')),version INTEGER NOT NULL CHECK(version>0),
+  FOREIGN KEY(project,author) REFERENCES members(project,user));
+CREATE INDEX IF NOT EXISTS payment_cases_project ON payment_cases(project,state,due);
+CREATE TABLE IF NOT EXISTS payment_case_events(
+  claim TEXT NOT NULL REFERENCES payment_cases(id),version INTEGER NOT NULL,actor TEXT NOT NULL REFERENCES users(id),
+  old_state TEXT,new_state TEXT NOT NULL,reason TEXT NOT NULL,at INTEGER NOT NULL,PRIMARY KEY(claim,version));
+CREATE TRIGGER IF NOT EXISTS payment_case_event_no_update BEFORE UPDATE ON payment_case_events
+  BEGIN SELECT RAISE(ABORT,'Payment case event is immutable'); END;
+CREATE TRIGGER IF NOT EXISTS payment_case_event_no_delete BEFORE DELETE ON payment_case_events
+  BEGIN SELECT RAISE(ABORT,'Payment case event is immutable'); END;
 CREATE TRIGGER IF NOT EXISTS revision_no_update BEFORE UPDATE ON proposal_revisions
  BEGIN SELECT RAISE(ABORT,'Submitted revision is immutable'); END;
 CREATE TRIGGER IF NOT EXISTS revision_no_delete BEFORE DELETE ON proposal_revisions
@@ -87,7 +107,8 @@ CREATE TRIGGER IF NOT EXISTS decision_no_delete BEFORE DELETE ON proposal_decisi
  BEGIN SELECT RAISE(ABORT,'Decision is immutable'); END;
 
 """
-DEMO_USERS = {"pm-a":"Quản lý A","site-a":"Hiện trường A","site-b":"Hiện trường B"}
+DEMO_USERS = {"pm-a":"Quản lý A","site-a":"Hiện trường A","site-b":"Hiện trường B","finance-a":"Rà soát tài chính A",
+              "director-a":"Người duyệt cuối A","archive-a":"Người ghi hoàn thành A"}
 STATES = {"todo","doing","blocked","done"}
 LIFETIME = 3600
 ASSETS = {"/":("index.html","text/html; charset=utf-8"),"/ui.js":("ui.js","text/javascript; charset=utf-8"),
@@ -112,7 +133,11 @@ def init(path):
             salt=secrets.token_bytes(16)
             con.execute("INSERT INTO users VALUES (?,?,?,?)",(u,DEMO_USERS[u],salt,digest(p,salt)))
         con.executemany("INSERT INTO projects VALUES(?,?)",[("A","Công trường mẫu A"),("B","Công trường mẫu B")])
-        con.executemany("INSERT INTO members VALUES(?,?,?)",[("A","pm-a","manager"),("A","site-a","worker"),("B","site-b","worker")])
+        con.executemany("INSERT INTO members VALUES(?,?,?)",[("A","pm-a","manager"),("A","site-a","worker"),("B","site-b","worker"),
+                           ("A","finance-a","worker"),("A","director-a","worker"),("A","archive-a","worker")])
+        con.executemany("INSERT INTO payment_roles VALUES(?,?,?)",[("A","pm-a","technical_reviewer"),
+                           ("A","finance-a","finance_reviewer"),("A","director-a","final_approver"),
+                           ("A","archive-a","completion_recorder")])
         return creds
 
 class Denied(Exception):
@@ -242,11 +267,40 @@ def inbox(con,uid):
             AND user=:uid AND role='manager') AND
             NOT EXISTS(SELECT 1 FROM travel_decisions WHERE request=travel_requests.id)
         UNION ALL
+        SELECT 'payment_case',id,project,title,due FROM payment_cases p
+        WHERE p.author<>:uid AND NOT EXISTS(SELECT 1 FROM payment_case_events e WHERE e.claim=p.id AND e.actor=:uid) AND
+            EXISTS(SELECT 1 FROM payment_roles r WHERE r.project=p.project AND r.user=:uid AND r.role=
+                CASE p.state WHEN 'technical_review' THEN 'technical_reviewer' WHEN 'finance_review' THEN 'finance_reviewer'
+                WHEN 'approval' THEN 'final_approver' WHEN 'approved' THEN 'completion_recorder' END)
+        UNION ALL
         SELECT 'proposal',id,project,title,NULL FROM proposals
         WHERE author<>:uid AND state='submitted' AND
             EXISTS(SELECT 1 FROM members WHERE project=proposals.project AND user=:uid AND role='manager')
     """,{"uid":uid})
     return sorted((dict(r) for r in rows),key=lambda r:(r["due"] is None,r["due"] or "",r["kind"],r["id"]))
+
+def case_roles(con,project,uid):
+    return {r["role"] for r in con.execute("SELECT role FROM payment_roles WHERE project=? AND user=?",(project,uid))}
+
+def case_view(con,row,uid):
+    data=dict(row)
+    data["history"]=[dict(r) for r in con.execute("""
+        SELECT version,actor,old_state,new_state,reason,at FROM payment_case_events
+        WHERE claim=? ORDER BY version
+    """,(data["id"],))]
+    actors={d["actor"] for d in data["history"]}
+    state=data["state"]
+    available=ROLE_FOR_STATE.get(state) in case_roles(con,data["project"],uid) and uid not in actors and uid!=data["author"]
+    data["actions"]=(["advance"]+(["return"] if state!="approved" else [])+
+                     (["reject"] if state=="approval" else [])) if available else (
+                     ["cancel"] if state==INITIAL_STATE and uid==data["author"] else [])
+    return data
+
+def sample_ref(data,key):
+    ref=text_value(data,key,48)
+    if not re.fullmatch(r"MAU-[A-Z0-9_-]{2,44}",ref):
+        bad("Dùng mã thử dạng MAU-…, không dùng mã chứng từ thật.")
+    return ref
 
 def authenticate(con, headers):
     try:
@@ -348,6 +402,63 @@ class Handler(BaseHTTPRequestHandler):
         if method=="GET" and path=="/api/projects":
             rows=con.execute("SELECT projects.id,projects.name,members.role FROM projects JOIN members ON projects.id=members.project WHERE members.user=? ORDER BY projects.id",(uid,))
             return ok(200,[dict(r) for r in rows])
+        m=re.fullmatch(r"/api/projects/([A-Z])/payment-cases",path)
+        if m and method in ("GET","POST"):
+            project=m[1]
+            member(con,uid,project)
+            if method=="GET":
+                con.execute("BEGIN")
+                rows=con.execute("""
+                    SELECT * FROM payment_cases p WHERE p.project=? AND (p.author=? OR
+                        EXISTS(SELECT 1 FROM payment_roles r WHERE r.project=p.project AND r.user=?))
+                    ORDER BY due,id
+                """,(project,uid,uid))
+                return ok(200,[case_view(con,r,uid) for r in rows])
+            data=self.read_json()
+            title=text_value(data,"title",150)
+            invoice,period=sample_ref(data,"invoice_ref"),sample_ref(data,"period_ref")
+            due=data.get("due")
+            if not due_date(due):
+                bad("Hạn không hợp lệ.")
+            cid=secrets.token_hex(12)
+            now=int(time.time())
+            con.execute("INSERT INTO payment_cases VALUES(?,?,?,?,?,?,?,?,?,1)",
+                        (cid,project,uid,title,invoice,period,due,now,INITIAL_STATE))
+            con.execute("INSERT INTO payment_case_events VALUES(?,1,?,NULL,?,?,?)",
+                        (cid,uid,INITIAL_STATE,"Gửi hồ sơ thử",now))
+            return ok(201,case_view(con,con.execute("SELECT * FROM payment_cases WHERE id=?",(cid,)).fetchone(),uid))
+
+        m=re.fullmatch(r"/api/payment-cases/([a-f0-9]{24})",path)
+        if m and method in ("GET","PATCH"):
+            cid=m[1]
+            data=self.read_json() if method=="PATCH" else None
+            con.execute("BEGIN IMMEDIATE" if method=="PATCH" else "BEGIN")
+            row=con.execute("""
+                SELECT p.* FROM payment_cases p JOIN members m ON m.project=p.project AND m.user=?
+                WHERE p.id=? AND (p.author=? OR EXISTS(
+                    SELECT 1 FROM payment_roles r WHERE r.project=p.project AND r.user=?))
+            """,(uid,cid,uid,uid)).fetchone()
+            if row is None:
+                not_found()
+            if method=="GET":
+                return ok(200,case_view(con,row,uid))
+            version=data.get("version")
+            if type(version) is not int or version<1:
+                bad("Phiên bản không hợp lệ.")
+            if version!=row["version"]:
+                raise Denied(409,"Hồ sơ đã thay đổi. Hãy tải lại.")
+            prior={r["actor"] for r in con.execute("SELECT actor FROM payment_case_events WHERE claim=?",(cid,))}
+            reason=text_value(data,"reason",1000)
+            try:
+                state=transition(state=row["state"],roles=case_roles(con,row["project"],uid),author=row["author"],
+                                 actor=uid,prior_actors=prior,action=data.get("action"),reason=reason)
+            except TransitionError as error:
+                raise Denied(error.status,str(error)) from error
+            con.execute("UPDATE payment_cases SET state=?,version=? WHERE id=?",(state,version+1,cid))
+            con.execute("INSERT INTO payment_case_events VALUES(?,?,?,?,?,?,?)",
+                        (cid,version+1,uid,row["state"],state,reason,int(time.time())))
+            return ok(200,case_view(con,con.execute("SELECT * FROM payment_cases WHERE id=?",(cid,)).fetchone(),uid))
+
         m=re.fullmatch(r"/api/projects/([A-Z])/intake-samples",path)
         if m and method=="GET":
             project=m[1]

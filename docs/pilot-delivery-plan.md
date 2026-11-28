@@ -24,3 +24,7 @@ Phụ thuộc: S1 → S2 → S3; S4 dùng quyền S1/S2; S5 chạy trên bản t
 ## Điểm chốt M1
 
 Bàn giao một commit ứng viên trên nhánh riêng, hướng dẫn chạy, biên bản kết quả theo tiêu chí, giới hạn và danh sách điều kiện chuyển sang pilot thật. Nếu chưa thể thử thiết bị vật lý, ghi rõ môi trường giả lập; không mô tả như thiết bị thật. Nếu chưa thể phục hồi hoặc còn lỗi quyền, ghi NO-GO và thực hiện vòng sửa độc lập trước bàn giao.
+
+## Bổ sung sau khi chọn công trường tham chiếu
+
+**S6 · Hồ sơ thanh toán nhiều bước:** tạo mẫu tổng quát từ cấu trúc một công trường. Bốn vai thực hiện lần lượt, có nhật ký, không sai quyền/nhảy bước/duyệt trùng, trạng thái “Đã phê duyệt” khác “Hoàn thành”, không tự ghi thực chi. Chạy kiểm thử chung cùng cổng S5 trên ứng viên mới. Các mẫu hợp đồng, kỹ thuật, tạm ứng và quyết toán/hóa đơn còn ở mức phân loại, chưa vận hành; không lưu hồ sơ nguồn trong repo. Chỉ dừng vòng phát triển sau khi có biên bản S5–S6 hoặc blocker cần xác nhận.

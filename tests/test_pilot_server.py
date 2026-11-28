@@ -5,6 +5,9 @@ import http.client
 import importlib.util
 import json
 from pathlib import Path
+import sys
+
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'pilot'))
 import tempfile
 import threading
 import unittest
@@ -424,6 +427,52 @@ class PilotTests(unittest.TestCase):
                 finally:
                     service.shutdown()
                     t.join(timeout=3)
+
+    def test_payment_case_steps_handoff_and_no_finance_side_effect(self):
+        author,technical,finance,director,archive,outside=[self.login(u) for u in
+            ("site-a","pm-a","finance-a","director-a","archive-a","site-b")]
+        endpoint="/api/projects/A/payment-cases"
+        fields={"title":"Thanh toán mẫu","invoice_ref":"MAU-HD-01","period_ref":"MAU-KY-01","due":"2027-03-01"}
+        self.assertEqual(self.request("POST",endpoint,{**fields,"invoice_ref":"thông tin thật"},author)[0],400)
+        status,data,_=self.request("POST",endpoint,fields,author)
+        self.assertEqual((status,data["state"]),(201,"technical_review"))
+        claim=data["id"]
+        url="/api/payment-cases/"+claim
+        def advance(user,version):
+            return self.request("PATCH",url,{"action":"advance","version":version,"reason":"Có căn cứ thử"},user)
+        def visible(user):
+            return claim in {x["id"] for x in self.request("GET","/api/inbox",cookie=user)[1]}
+        self.assertEqual(self.request("GET",url,cookie=outside)[0],404)
+        self.assertEqual(advance(outside,1)[0],404)
+        self.assertEqual(advance(author,1)[0],403)
+        self.assertEqual(advance(director,1)[0],403)
+        self.assertTrue(visible(technical))
+        self.assertFalse(visible(finance))
+        self.assertEqual(advance(technical,1)[1]["state"],"finance_review")
+        self.assertFalse(visible(technical))
+        self.assertTrue(visible(finance))
+        self.assertEqual(advance(finance,1)[0],409)
+        self.assertEqual(advance(finance,2)[1]["state"],"approval")
+        self.assertEqual(advance(director,3)[1]["state"],"approved")
+        self.assertTrue(visible(archive))
+        book=self.request("GET","/api/projects/A/finance",cookie=technical)[1]
+        self.assertFalse(any(x["proposal"]==claim for x in book["obligations"]))
+        self.assertFalse(any(x["id"]==claim for x in book["eligible"]))
+        self.assertEqual(advance(director,4)[0],403)
+        race=threading.Barrier(2)
+        def finish(_):
+            race.wait(timeout=3)
+            return advance(archive,4)[0]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertEqual(sorted(pool.map(finish,range(2))),[200,409])
+        done=self.request("GET",url,cookie=author)[1]
+        self.assertEqual((done["state"],done["version"]),("completed",5))
+        self.assertFalse(visible(archive))
+        self.assertEqual([x["actor"] for x in done["history"]],
+                         ["site-a","pm-a","finance-a","director-a","archive-a"])
+        with closing(P.db(self.path)) as con,con:
+            with self.assertRaises(sqlite3.IntegrityError):
+                con.execute("DELETE FROM payment_case_events WHERE claim=?",(claim,))
 
     def test_validation_and_static_entry_point(self):
         status,body,headers=self.request("GET","/")
