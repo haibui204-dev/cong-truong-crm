@@ -20,7 +20,7 @@ async function work(e,fn){
 function loggedOut(){
  generation++;identity=null;projects=[];
  $("desk").hidden=true;$("login").hidden=false;
- $("tasks").replaceChildren();$("audit").replaceChildren();clearProposals();
+ $("tasks").replaceChildren();$("audit").replaceChildren();clearProposals();clearFinance();
 }
 async function login(user){
  identity=user; const mine=++generation;
@@ -50,11 +50,11 @@ function taskCard(task,role){
 async function render(selectedProposal){
  const request=++generation,project=projects.find(p=>p.id===$("project").value);
  $("assign").hidden=true;$("audit-box").hidden=true;$("tasks").replaceChildren();$("audit").replaceChildren();
- clearProposals();
+ clearProposals();clearFinance();
  if(!project)return;
  const path="/api/projects/"+project.id;
  const manager=project.role==="manager";
- const [tasks,members,audit,proposals]=await Promise.all([api(path+"/tasks"),manager?api(path+"/members"):[],manager?api(path+"/audit"):[],api(path+"/proposals")]);
+ const [tasks,members,audit,proposals,finance,suppliers]=await Promise.all([api(path+"/tasks"),manager?api(path+"/members"):[],manager?api(path+"/audit"):[],api(path+"/proposals"),manager?api(path+"/finance"):null,manager?api(path+"/suppliers"):[]]);
  if(request!==generation)return;
  $("tasks").replaceChildren(...(tasks.length?tasks.map(t=>taskCard(t,project.role)):[el("p","Chưa có công việc.")]));
  if(manager){
@@ -67,6 +67,7 @@ async function render(selectedProposal){
   ].join(" · "))));
  }
  renderProposals(proposals,project);
+ if(manager)renderFinance(finance,suppliers,project);
  if(selectedProposal && proposals.some(p=>p.id===selectedProposal))await openProposal(selectedProposal,project);
 }
 const proposalStates={draft:"Nháp",submitted:"Chờ duyệt",returned:"Trả bổ sung",approved:"Đã duyệt"};
@@ -168,6 +169,72 @@ async function openProposal(id,project){
   }
  }
  $("proposal-detail").replaceChildren(box);
+}
+function clearFinance(){
+ $("finance-box").hidden=true;
+ $("finance").replaceChildren();
+}
+function selectField(form,title,name,options){
+ const label=el("label",title),select=el("select","");
+ select.name=name;select.required=true;
+ const blank=new Option("Chọn…","",true,true);blank.disabled=true;
+ select.replaceChildren(blank,...options);
+ label.append(select);form.append(label);return select;
+}
+function recordForm(label,submitLabel,path,encode,fields){
+ const details=el("details",""),form=el("form","");
+ fields(form);
+ form.append(el("button",submitLabel));
+ details.append(el("summary",label),form);
+ form.addEventListener("submit",e=>work(e,async()=>{
+  const active=generation;
+  const data=encode(Object.fromEntries(new FormData(form)));
+  try{
+   await api(path,"POST",data);
+   if(active!==generation)return;
+   await render();notice("Đã lưu vào sổ đối soát thử.");
+  }catch(err){if(err.status===409&&active===generation)await render();throw err;}
+ }));
+ return details;
+}
+function renderFinance(data,suppliers,project){
+ $("finance-box").hidden=false;
+ const root=$("finance"),path="/api/projects/"+project.id;
+ root.append(recordForm("Thêm nhà cung cấp","Lưu nhà cung cấp",path+"/suppliers",x=>x,
+  form=>field(form,"Nhà cung cấp mẫu","name","input",undefined,150)));
+ if(data.eligible.length&&suppliers.length){
+  root.append(recordForm("Ghi nghĩa vụ theo bản được duyệt","Ghi nhận nghĩa vụ",path+"/finance",
+   x=>({proposal:x.proposal,supplier:x.supplier,revision:data.eligible.find(r=>r.id===x.proposal).revision}),
+   form=>{
+    selectField(form,"Bản duyệt","proposal",data.eligible.map(r=>new Option(
+     r.title+" · Bản "+r.revision+" · "+vnd.format(r.amount_vnd),r.id)));
+    selectField(form,"Nhà cung cấp","supplier",suppliers.map(s=>new Option(s.name,s.id)));
+   }));
+ } else if(data.eligible.length){
+  root.append(el("p","Thêm nhà cung cấp trước khi ghi nghĩa vụ."));
+ }
+ if(!data.obligations.length)root.append(el("p","Chưa ghi nhận nghĩa vụ nào."));
+ for(const row of data.obligations){
+  const article=el("article","");article.className="task";
+  article.append(el("h3",row.title),el("p",row.supplier_name+" · Bản "+row.revision),
+   el("p","Nghĩa vụ: "+vnd.format(row.amount_vnd)),
+   el("p","Đã ghi thực chi: "+vnd.format(row.paid_vnd)),
+   el("p","Còn phải trả: "+vnd.format(row.balance_vnd)));
+  const vouchers=data.vouchers.filter(v=>v.obligation===row.id);
+  if(vouchers.length){
+   const list=el("ul","");
+   for(const p of vouchers)list.append(el("li",p.voucher+" · "+vnd.format(p.amount_vnd)+" · "+p.actor+
+    " · "+timeVN.format(p.at*1000)));
+   article.append(el("h4","Chứng từ đã ghi"),list);
+  }
+  if(row.balance_vnd>0)article.append(recordForm("Ghi thực chi theo chứng từ","Ghi nhận thực chi",
+   path+"/finance/"+row.id+"/payments",x=>({...x,amount_vnd:Number(x.amount_vnd)}),form=>{
+    field(form,"Mã chứng từ thử","voucher","input",undefined,64);
+    const amount=field(form,"Số thực chi (đồng)","amount_vnd","input");
+    amount.max=String(row.balance_vnd);
+   }));
+  root.append(article);
+ }
 }
 $("login-form").addEventListener("submit",e=>work(e,async()=>{
  const data=Object.fromEntries(new FormData(e.target));const user=await api("/api/login","POST",data);

@@ -43,6 +43,21 @@ CREATE TABLE IF NOT EXISTS proposal_decisions(
  outcome TEXT NOT NULL CHECK(outcome IN ('returned','approved')), reason TEXT NOT NULL,
  decided_at INTEGER NOT NULL, PRIMARY KEY(proposal,revision),
  FOREIGN KEY(proposal,revision) REFERENCES proposal_revisions(proposal,revision));
+CREATE TABLE IF NOT EXISTS suppliers(
+ project TEXT NOT NULL REFERENCES projects(id), id TEXT NOT NULL, name TEXT NOT NULL,
+ PRIMARY KEY(project,id), UNIQUE(project,name));
+CREATE TABLE IF NOT EXISTS obligations(
+ project TEXT NOT NULL, id TEXT NOT NULL, proposal TEXT NOT NULL UNIQUE, revision INTEGER NOT NULL,
+ supplier TEXT NOT NULL, amount_vnd INTEGER NOT NULL CHECK(amount_vnd BETWEEN 1 AND 999999999999),
+ actor TEXT NOT NULL REFERENCES users(id), at INTEGER NOT NULL, PRIMARY KEY(project,id),
+ FOREIGN KEY(project,supplier) REFERENCES suppliers(project,id),
+ FOREIGN KEY(proposal,revision) REFERENCES proposal_decisions(proposal,revision));
+CREATE TABLE IF NOT EXISTS payment_records(
+ project TEXT NOT NULL, obligation TEXT NOT NULL, voucher TEXT NOT NULL,
+ amount_vnd INTEGER NOT NULL CHECK(amount_vnd BETWEEN 1 AND 999999999999),
+ actor TEXT NOT NULL REFERENCES users(id), at INTEGER NOT NULL, PRIMARY KEY(project,voucher),
+ FOREIGN KEY(project,obligation) REFERENCES obligations(project,id));
+CREATE INDEX IF NOT EXISTS payments_obligation ON payment_records(project,obligation);
 CREATE TRIGGER IF NOT EXISTS revision_no_update BEFORE UPDATE ON proposal_revisions
  BEGIN SELECT RAISE(ABORT,'Submitted revision is immutable'); END;
 CREATE TRIGGER IF NOT EXISTS revision_no_delete BEFORE DELETE ON proposal_revisions
@@ -114,11 +129,31 @@ def record(con, task, uid, action, old=None):
     con.execute("INSERT INTO audit(project,task,actor,action,old_status,new_status,version,at) VALUES(?,?,?,?,?,?,?,?)",
                 (task["project"],task["id"],uid,action,old,task["status"],task["version"],int(time.time())))
 
-def proposal_fields(data):
+def positive_vnd(data):
     amount=data.get("amount_vnd")
     if type(amount) is not int or not 1<=amount<=999_999_999_999:
-        bad("Số tiền dự kiến phải là số nguyên dương (đồng).")
-    return text_value(data,"title",150),text_value(data,"justification",2000),amount
+        bad("Số tiền phải là số nguyên dương (đồng).")
+    return amount
+
+def proposal_fields(data):
+    return text_value(data,"title",150),text_value(data,"justification",2000),positive_vnd(data)
+
+def finance_view(con,project,obligation=None):
+    args=(project,) if obligation is None else (project,obligation)
+    rows=con.execute("""
+        SELECT o.*,s.name AS supplier_name,r.title,
+            COALESCE((SELECT SUM(p.amount_vnd) FROM payment_records p
+                      WHERE p.project=o.project AND p.obligation=o.id),0) AS paid_vnd
+        FROM obligations o JOIN suppliers s ON s.project=o.project AND s.id=o.supplier
+        JOIN proposal_revisions r USING(proposal,revision)
+        WHERE o.project=?""" + ("" if obligation is None else " AND o.id=?") + " ORDER BY o.at DESC,o.id",
+        args)
+    return [{**r,"balance_vnd":r["amount_vnd"]-r["paid_vnd"]} for r in rows]
+
+def require_manager(con,uid,project):
+    if member(con,uid,project)!="manager":
+        raise Denied(403,"Chỉ quản lý dự án được ghi nhận và đối soát tiền trong sandbox.")
+
 
 def proposal_view(con, row):
     revisions=con.execute("""
@@ -265,6 +300,80 @@ class Handler(BaseHTTPRequestHandler):
         if method=="GET" and path=="/api/projects":
             rows=con.execute("SELECT projects.id,projects.name,members.role FROM projects JOIN members ON projects.id=members.project WHERE members.user=? ORDER BY projects.id",(uid,))
             return ok(200,[dict(r) for r in rows])
+        m=re.fullmatch(r"/api/projects/([A-Z])/(suppliers|finance)",path)
+        if m and method in ("GET","POST"):
+            project, resource=m.groups()
+            require_manager(con,uid,project)
+            if resource=="suppliers":
+                if method=="GET":
+                    return ok(200,[dict(r) for r in con.execute("SELECT id,name FROM suppliers WHERE project=? ORDER BY name",(project,))])
+                name=text_value(self.read_json(),"name",150)
+                sid=secrets.token_hex(12)
+                if con.execute("INSERT OR IGNORE INTO suppliers VALUES(?,?,?)",(project,sid,name)).rowcount!=1:
+                    raise Denied(409,"Nhà cung cấp đã tồn tại.")
+                return ok(201,{"id":sid,"name":name})
+            if method=="GET":
+                con.execute("BEGIN")
+                rows=finance_view(con,project)
+                eligible=[dict(r) for r in con.execute("""
+                    SELECT p.id,p.revision,r.title,r.amount_vnd FROM proposals p
+                    JOIN proposal_revisions r ON r.proposal=p.id AND r.revision=p.revision
+                    WHERE p.project=? AND p.state='approved' AND NOT EXISTS
+                        (SELECT 1 FROM obligations o WHERE o.proposal=p.id)
+                    ORDER BY p.rowid DESC
+                """,(project,))]
+                vouchers=[dict(r) for r in con.execute("""
+                    SELECT obligation,voucher,amount_vnd,actor,at FROM payment_records
+                    WHERE project=? ORDER BY at DESC, voucher
+                """,(project,))]
+                return ok(200,{"obligations":rows,"eligible":eligible,"vouchers":vouchers})
+            data=self.read_json()
+            pid=text_value(data,"proposal",24)
+            supplier=text_value(data,"supplier",24)
+            revision=data.get("revision")
+            if type(revision) is not int or revision<1:
+                bad("Chọn đúng bản đã duyệt.")
+            con.execute("BEGIN IMMEDIATE")
+            proposal=con.execute("""
+                SELECT p.state,p.revision,r.amount_vnd FROM proposals p
+                LEFT JOIN proposal_revisions r ON r.proposal=p.id AND r.revision=p.revision
+                WHERE p.project=? AND p.id=?
+            """,(project,pid)).fetchone()
+            if proposal is None:
+                not_found()
+            if proposal["state"]!="approved" or revision!=proposal["revision"]:
+                raise Denied(409,"Chỉ được ghi theo đúng bản đã duyệt.")
+            if not con.execute("SELECT 1 FROM suppliers WHERE project=? AND id=?",(project,supplier)).fetchone():
+                bad("Nhà cung cấp phải thuộc công trường này.")
+            if con.execute("SELECT 1 FROM obligations WHERE proposal=?",(pid,)).fetchone():
+                raise Denied(409,"Đề xuất này đã được ghi nhận.")
+            oid=secrets.token_hex(12)
+            con.execute("INSERT INTO obligations VALUES(?,?,?,?,?,?,?,?)",
+                        (project,oid,pid,revision,supplier,proposal["amount_vnd"],uid,int(time.time())))
+            return ok(201,finance_view(con,project,oid)[0])
+
+        m=re.fullmatch(r"/api/projects/([A-Z])/finance/([a-f0-9]{24})/payments",path)
+        if m and method=="POST":
+            project, oid=m.groups()
+            require_manager(con,uid,project)
+            data=self.read_json()
+            voucher=text_value(data,"voucher",64)
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}",voucher):
+                bad("Mã chứng từ chỉ dùng chữ, số, dấu gạch ngang hoặc gạch dưới.")
+            voucher=voucher.upper()
+            amount=positive_vnd(data)
+            con.execute("BEGIN IMMEDIATE")
+            current=finance_view(con,project,oid)
+            if not current:
+                not_found()
+            if con.execute("SELECT 1 FROM payment_records WHERE project=? AND voucher=?",(project,voucher)).fetchone():
+                raise Denied(409,"Mã chứng từ đã được ghi nhận trong công trường này.")
+            if amount>current[0]["balance_vnd"]:
+                raise Denied(409,"Số thực chi vượt số còn phải trả.")
+            con.execute("INSERT INTO payment_records VALUES(?,?,?,?,?,?)",
+                        (project,oid,voucher,amount,uid,int(time.time())))
+            return ok(201,finance_view(con,project,oid)[0])
+
         m=re.fullmatch(r"/api/projects/([A-Z])/proposals",path)
         if m and method in ("GET","POST"):
             project=m[1]

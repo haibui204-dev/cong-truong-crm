@@ -200,6 +200,92 @@ class PilotTests(unittest.TestCase):
                 other.shutdown()
                 t.join(timeout=3)
 
+    def finance_setup(self, name):
+        pm,worker=self.login("pm-a"),self.login("site-a")
+        _,p,_=self.proposal(worker,title=name)
+        _,supplier,_=self.request("POST","/api/projects/A/suppliers",{"name":name+" NCC giả"},pm)
+        return pm,worker,p,supplier
+
+    def finance_approve(self, pm, worker, item):
+        _,submitted,_=self.proposal_action(worker,item,"submit")
+        result=self.proposal_action(pm,submitted,"approve",reason="Đồng ý thử")
+        self.assertEqual(result[0],200)
+        return result[1]
+
+    def obligation(self, cookie, item, vendor, **changes):
+        return self.request("POST","/api/projects/A/finance",{
+            "proposal":item["id"],"revision":item["revision"],"supplier":vendor["id"],**changes
+        },cookie)
+
+    def payment(self, cookie, oid, voucher, amount):
+        return self.request("POST",f"/api/projects/A/finance/{oid}/payments",{
+            "voucher":voucher,"amount_vnd":amount
+        },cookie)
+
+    def test_finance_approving_does_not_book_then_reconcile_and_reopen(self):
+        pm,worker,item,supplier=self.finance_setup("Đối soát 01")
+        self.assertEqual(self.obligation(pm,item,supplier,revision=1)[0],409)
+        approved=self.finance_approve(pm,worker,item)
+        _,before,_=self.request("GET","/api/projects/A/finance",cookie=pm)
+        self.assertIn(approved["id"],[x["id"] for x in before["eligible"]])
+        self.assertNotIn(approved["id"],[x["proposal"] for x in before["obligations"]])
+        self.assertEqual(self.obligation(pm,approved,supplier,revision=2)[0],409)
+        status,o,_=self.obligation(pm,approved,supplier,amount_vnd=5)
+        self.assertEqual((status,o["amount_vnd"],o["paid_vnd"],o["balance_vnd"]),(201,900000,0,900000))
+        self.assertEqual(self.obligation(pm,approved,supplier)[0],409)
+        status,partial,_=self.payment(pm,o["id"],"KT-517-A",400000)
+        self.assertEqual((status,partial["paid_vnd"],partial["balance_vnd"]),(201,400000,500000))
+        self.assertEqual(self.payment(pm,o["id"],"kt-517-a",100)[0],409)
+        self.assertEqual(self.payment(pm,o["id"],"KT-517-B",500001)[0],409)
+        status,paid,_=self.payment(pm,o["id"],"KT-517-B",500000)
+        self.assertEqual((status,paid["paid_vnd"],paid["balance_vnd"]),(201,900000,0))
+        with P.Sandbox(self.path) as other:
+            t=threading.Thread(target=other.serve_forever,daemon=True)
+            t.start()
+            try:
+                port=other.server_port
+                _,book,_=self.request("GET","/api/projects/A/finance",cookie=pm,port=port)
+                saved=next(x for x in book["obligations"] if x["id"]==o["id"])
+                records=[x for x in book["vouchers"] if x["obligation"]==o["id"]]
+                self.assertEqual((saved["paid_vnd"],saved["balance_vnd"]),(900000,0))
+                self.assertEqual(sorted((x["voucher"],x["amount_vnd"]) for x in records),
+                                 [("KT-517-A",400000),("KT-517-B",500000)])
+            finally:
+                other.shutdown()
+                t.join(timeout=3)
+
+    def test_finance_authorization_and_project_scoped_supplier(self):
+        pm,worker,item,supplier=self.finance_setup("Đối soát 02")
+        outside=self.login("site-b")
+        approved=self.finance_approve(pm,worker,item)
+        self.assertEqual(self.request("GET","/api/projects/A/finance",cookie=worker)[0],403)
+        self.assertEqual(self.request("POST","/api/projects/A/suppliers",{"name":"Thử quyền"},worker)[0],403)
+        self.assertEqual(self.request("GET","/api/projects/A/suppliers",cookie=outside)[0],404)
+        self.assertEqual(self.obligation(worker,approved,supplier)[0],403)
+        self.assertEqual(self.obligation(outside,approved,supplier)[0],404)
+        with closing(P.db(self.path)) as con, con:
+            con.execute("INSERT INTO suppliers VALUES('B',?,?)",("b"*24,"NCC B giả"))
+        self.assertEqual(self.obligation(pm,approved,supplier,supplier="b"*24)[0],400)
+        _,o,_=self.obligation(pm,approved,supplier)
+        self.assertEqual(self.payment(worker,o["id"],"KT-518",200)[0],403)
+        self.assertEqual(self.payment(outside,o["id"],"KT-518",200)[0],404)
+        self.assertEqual(self.payment(pm,o["id"],"KT-518",1.5)[0],400)
+
+    def test_finance_two_writes_cannot_overpay(self):
+        pm,worker,item,supplier=self.finance_setup("Đối soát 03")
+        approved=self.finance_approve(pm,worker,item)
+        _,o,_=self.obligation(pm,approved,supplier)
+        barrier=threading.Barrier(2)
+        def pay(voucher):
+            barrier.wait(timeout=3)
+            return self.payment(pm,o["id"],voucher,600000)[0]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertEqual(sorted(pool.map(pay,["KT-519-A","KT-519-B"])),[201,409])
+        _,book,_=self.request("GET","/api/projects/A/finance",cookie=pm)
+        stored=next(x for x in book["obligations"] if x["id"]==o["id"])
+        self.assertEqual((stored["paid_vnd"],stored["balance_vnd"]),(600000,300000))
+        self.assertEqual(len([x for x in book["vouchers"] if x["obligation"]==o["id"]]),1)
+
     def test_validation_and_static_entry_point(self):
         status,body,headers=self.request("GET","/")
         self.assertEqual(status,200)
