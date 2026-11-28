@@ -1,4 +1,6 @@
 import concurrent.futures
+from contextlib import closing
+import sqlite3
 import http.client
 import importlib.util
 import json
@@ -105,6 +107,98 @@ class PilotTests(unittest.TestCase):
             self.assertEqual(sorted(pool.map(update,["doing","blocked"])),[200,409])
         events=self.request("GET","/api/projects/A/audit",cookie=a)[1]
         self.assertEqual(sorted(x["version"] for x in events if x["task"]==task["id"]),[1,2])
+
+    def proposal(self, cookie, **changes):
+        fields={"title":"Cát giả","justification":"Thử luồng trình duyệt","amount_vnd":900000}
+        return self.request("POST","/api/projects/A/proposals",{**fields,**changes},cookie)
+
+    def proposal_action(self, cookie, item, action, **changes):
+        data={"action":action,"version":item["version"]}
+        if action in ("save","submit"):
+            data.update({k:item[k] for k in ("title","justification","amount_vnd")})
+        return self.request("PATCH","/api/proposals/"+item["id"],{**data,**changes},cookie)
+
+    def test_proposal_return_revise_approve_preserves_each_submitted_copy(self):
+        pm,worker=self.login("pm-a"),self.login("site-a")
+        status,p,_=self.proposal(worker)
+        self.assertEqual((status,p["state"],p["history"]),(201,"draft",[]))
+        path="/api/proposals/"+p["id"]
+        self.assertEqual(self.request("GET",path,cookie=pm)[0],404)
+        self.assertNotIn(p["id"],[x["id"] for x in self.request("GET","/api/projects/A/proposals",cookie=pm)[1]])
+        _,submitted,_=self.proposal_action(worker,p,"submit")
+        self.assertEqual((submitted["state"],submitted["revision"]),("submitted",1))
+        self.assertEqual(self.proposal_action(worker,submitted,"save")[0],409)
+        self.assertEqual(self.proposal_action(pm,submitted,"return",reason="   ")[0],400)
+        _,returned,_=self.proposal_action(pm,submitted,"return",reason="Bổ sung căn cứ")
+        self.assertEqual((returned["state"],returned["history"][0]["outcome"]),("returned","returned"))
+        _,saved,_=self.proposal_action(worker,returned,"save",title="Cát thử lần 2",amount_vnd=950000)
+        visible=self.request("GET",path,cookie=pm)[1]
+        self.assertEqual((visible["title"],visible["amount_vnd"]),("Cát giả",900000))
+        visible_list=self.request("GET","/api/projects/A/proposals",cookie=pm)[1]
+        self.assertEqual(next(x["title"] for x in visible_list if x["id"]==p["id"]),"Cát giả")
+        _,new,_=self.proposal_action(worker,saved,"submit")
+        status,end,_=self.proposal_action(pm,new,"approve",reason="Đủ căn cứ mẫu")
+        self.assertEqual((status,end["state"],end["revision"]),(200,"approved",2))
+        self.assertEqual([(x["amount_vnd"],x["outcome"],x["reviewer"],x["reason"]) for x in end["history"]],
+                         [(950000,"approved","pm-a","Đủ căn cứ mẫu"),(900000,"returned","pm-a","Bổ sung căn cứ")])
+        self.assertEqual(self.proposal_action(worker,end,"submit")[0],409)
+        with closing(P.db(self.path)) as con, con:
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM proposal_decisions WHERE proposal=?",(p["id"],)).fetchone()[0],2)
+            for table,col in (("proposal_revisions","amount_vnd"),("proposal_decisions","reason")):
+                with self.assertRaises(sqlite3.IntegrityError):
+                    con.execute(f"UPDATE {table} SET {col}={col} WHERE proposal=?",(p["id"],))
+                with self.assertRaises(sqlite3.IntegrityError):
+                    con.execute(f"DELETE FROM {table} WHERE proposal=?",(p["id"],))
+
+    def test_proposal_scope_and_separation_of_duties(self):
+        pm,worker,outside=[self.login(u) for u in ("pm-a","site-a","site-b")]
+        _,p,_=self.proposal(pm)
+        _,p,_=self.proposal_action(pm,p,"submit")
+        self.assertEqual(self.proposal_action(pm,p,"approve",reason="Không hợp lệ")[0],403)
+        self.assertEqual(self.proposal_action(pm,p,"return",reason="Không hợp lệ")[0],403)
+        for c in (worker,outside):
+            self.assertEqual(self.request("GET","/api/proposals/"+p["id"],cookie=c)[0],404)
+            self.assertEqual(self.proposal_action(c,p,"approve",reason="Không hợp lệ")[0],404)
+        self.assertEqual(self.request("GET","/api/projects/A/proposals",cookie=outside)[0],404)
+        self.assertEqual(self.proposal(outside)[0],404)
+        _,w,_=self.proposal(worker)
+        self.assertEqual(self.proposal_action(worker,w,"approve",reason="Không hợp lệ")[0],403)
+
+    def test_proposal_validates_whole_dong_and_versions(self):
+        worker=self.login("site-a")
+        for amount in (0,-2,True,1.5,"100",1_000_000_000_000):
+            with self.subTest(amount=amount):
+                self.assertEqual(self.proposal(worker,amount_vnd=amount)[0],400)
+        _,p,_=self.proposal(worker)
+        self.assertEqual(self.proposal_action(worker,p,"submit",amount_vnd=1.5)[0],400)
+        self.assertEqual(self.proposal_action(worker,p,"submit",version=True)[0],400)
+        self.assertEqual(self.proposal_action(worker,p,"submit",version=999)[0],409)
+        self.assertEqual(self.proposal_action(worker,p,["submit"])[0],400)
+
+    def test_only_one_of_two_concurrent_proposal_decisions(self):
+        pm,worker=self.login("pm-a"),self.login("site-a")
+        _,p,_=self.proposal(worker)
+        _,p,_=self.proposal_action(worker,p,"submit")
+        barrier=threading.Barrier(2)
+        def decide(action):
+            barrier.wait(timeout=3)
+            return self.proposal_action(pm,p,action,reason="Quyết định thử")[0]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertEqual(sorted(pool.map(decide,["approve","return"])),[200,409])
+        self.assertEqual(self.proposal_action(pm,p,"approve",reason="Thử lại")[0],409)
+        self.assertEqual(P.init(self.path),{})
+        with P.Sandbox(self.path) as other:
+            t=threading.Thread(target=other.serve_forever,daemon=True)
+            t.start()
+            try:
+                port=other.server_port
+                _,result,_=self.request("GET","/api/proposals/"+p["id"],cookie=pm,port=port)
+                self.assertIn(result["state"],("approved","returned"))
+                self.assertEqual(len(result["history"]),1)
+                self.assertEqual(result["history"][0]["outcome"],result["state"])
+            finally:
+                other.shutdown()
+                t.join(timeout=3)
 
     def test_validation_and_static_entry_point(self):
         status,body,headers=self.request("GET","/")

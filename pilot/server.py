@@ -1,4 +1,4 @@
-"""Sprint 1 loopback-only construction CRM sandbox. Synthetic data only."""
+"""Loopback-only construction CRM sandbox. Synthetic data only."""
 import argparse
 import hashlib
 import hmac
@@ -28,6 +28,30 @@ CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, project TEXT NOT NULL R
 CREATE TABLE IF NOT EXISTS sessions(token BLOB PRIMARY KEY, user TEXT NOT NULL REFERENCES users(id), expires INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS tasks_project ON tasks(project,due);
 CREATE INDEX IF NOT EXISTS audit_project ON audit(project,id);
+CREATE TABLE IF NOT EXISTS proposals(
+ id TEXT PRIMARY KEY, project TEXT NOT NULL, author TEXT NOT NULL,
+ title TEXT NOT NULL, justification TEXT NOT NULL, amount_vnd INTEGER NOT NULL CHECK(amount_vnd BETWEEN 1 AND 999999999999),
+ state TEXT NOT NULL CHECK(state IN ('draft','submitted','returned','approved')), version INTEGER NOT NULL CHECK(version>0),
+ revision INTEGER NOT NULL CHECK(revision>=0), FOREIGN KEY(project,author) REFERENCES members(project,user));
+CREATE INDEX IF NOT EXISTS proposals_project ON proposals(project,author,id);
+CREATE TABLE IF NOT EXISTS proposal_revisions(
+ proposal TEXT NOT NULL REFERENCES proposals(id), revision INTEGER NOT NULL CHECK(revision>0),
+ title TEXT NOT NULL, justification TEXT NOT NULL, amount_vnd INTEGER NOT NULL,
+ submitted_at INTEGER NOT NULL, PRIMARY KEY(proposal,revision));
+CREATE TABLE IF NOT EXISTS proposal_decisions(
+ proposal TEXT NOT NULL, revision INTEGER NOT NULL, reviewer TEXT NOT NULL REFERENCES users(id),
+ outcome TEXT NOT NULL CHECK(outcome IN ('returned','approved')), reason TEXT NOT NULL,
+ decided_at INTEGER NOT NULL, PRIMARY KEY(proposal,revision),
+ FOREIGN KEY(proposal,revision) REFERENCES proposal_revisions(proposal,revision));
+CREATE TRIGGER IF NOT EXISTS revision_no_update BEFORE UPDATE ON proposal_revisions
+ BEGIN SELECT RAISE(ABORT,'Submitted revision is immutable'); END;
+CREATE TRIGGER IF NOT EXISTS revision_no_delete BEFORE DELETE ON proposal_revisions
+ BEGIN SELECT RAISE(ABORT,'Submitted revision is immutable'); END;
+CREATE TRIGGER IF NOT EXISTS decision_no_update BEFORE UPDATE ON proposal_decisions
+ BEGIN SELECT RAISE(ABORT,'Decision is immutable'); END;
+CREATE TRIGGER IF NOT EXISTS decision_no_delete BEFORE DELETE ON proposal_decisions
+ BEGIN SELECT RAISE(ABORT,'Decision is immutable'); END;
+
 """
 DEMO_USERS = {"pm-a":"Quản lý A","site-a":"Hiện trường A","site-b":"Hiện trường B"}
 STATES = {"todo","doing","blocked","done"}
@@ -89,6 +113,57 @@ def due_date(value):
 def record(con, task, uid, action, old=None):
     con.execute("INSERT INTO audit(project,task,actor,action,old_status,new_status,version,at) VALUES(?,?,?,?,?,?,?,?)",
                 (task["project"],task["id"],uid,action,old,task["status"],task["version"],int(time.time())))
+
+def proposal_fields(data):
+    amount=data.get("amount_vnd")
+    if type(amount) is not int or not 1<=amount<=999_999_999_999:
+        bad("Số tiền dự kiến phải là số nguyên dương (đồng).")
+    return text_value(data,"title",150),text_value(data,"justification",2000),amount
+
+def proposal_view(con, row):
+    revisions=con.execute("""
+        SELECT r.revision,r.title,r.justification,r.amount_vnd,r.submitted_at,
+               d.reviewer,d.outcome,d.reason,d.decided_at
+        FROM proposal_revisions r LEFT JOIN proposal_decisions d USING(proposal,revision)
+        WHERE r.proposal=? ORDER BY r.revision DESC
+    """,(row["id"],))
+    return {**row,"history":[dict(r) for r in revisions]}
+
+def proposal_change(con,row,role,uid,data):
+    action=data.get("action")
+    if not isinstance(action,str) or action not in ("save","submit","return","approve"):
+        bad("Hành động không hợp lệ.")
+    decision=action in ("return","approve")
+    if decision:
+        if role!="manager" or row["author"]==uid:
+            raise Denied(403,"Phải do quản lý khác người lập quyết định.")
+    elif row["author"]!=uid:
+        raise Denied(403,"Chỉ người lập được sửa hoặc gửi đề xuất.")
+    version=data.get("version")
+    if type(version) is not int or version<1:
+        bad("Phiên bản không hợp lệ.")
+    if version!=row["version"]:
+        raise Denied(409,"Đề xuất vừa thay đổi. Hãy tải lại.")
+    if row["state"] not in (("submitted",) if decision else ("draft","returned")):
+        raise Denied(409,"Trạng thái hiện tại không cho phép thao tác này.")
+
+    pid=row["id"]
+    title,why,amount=row["title"],row["justification"],row["amount_vnd"]
+    state,revision=row["state"],row["revision"]
+    now=int(time.time())
+    if decision:
+        reason=text_value(data,"reason",1000)
+        state="approved" if action=="approve" else "returned"
+        con.execute("INSERT INTO proposal_decisions VALUES(?,?,?,?,?,?)",(pid,revision,uid,state,reason,now))
+    else:
+        title,why,amount=proposal_fields(data)
+        if action=="submit":
+            revision+=1
+            state="submitted"
+            con.execute("INSERT INTO proposal_revisions VALUES(?,?,?,?,?,?)",(pid,revision,title,why,amount,now))
+    con.execute("""UPDATE proposals SET title=?,justification=?,amount_vnd=?,state=?,version=?,revision=? WHERE id=?""",
+                (title,why,amount,state,version+1,revision,pid))
+    return proposal_view(con,con.execute("SELECT * FROM proposals WHERE id=?",(pid,)).fetchone())
 
 def authenticate(con, headers):
     try:
@@ -190,6 +265,47 @@ class Handler(BaseHTTPRequestHandler):
         if method=="GET" and path=="/api/projects":
             rows=con.execute("SELECT projects.id,projects.name,members.role FROM projects JOIN members ON projects.id=members.project WHERE members.user=? ORDER BY projects.id",(uid,))
             return ok(200,[dict(r) for r in rows])
+        m=re.fullmatch(r"/api/projects/([A-Z])/proposals",path)
+        if m and method in ("GET","POST"):
+            project=m[1]
+            role=member(con,uid,project)
+            if method=="GET":
+                rows=con.execute("""
+                    SELECT p.id,p.project,p.author,CASE WHEN p.author=? THEN p.title ELSE r.title END AS title,
+                           p.state,p.revision FROM proposals p
+                    LEFT JOIN proposal_revisions r ON r.proposal=p.id AND r.revision=p.revision
+                    WHERE p.project=? AND (p.author=? OR (?='manager' AND p.state<>'draft'))
+                    ORDER BY CASE WHEN state='submitted' THEN 0 ELSE 1 END, p.rowid DESC
+                """,(uid,project,uid,role))
+                return ok(200,[dict(r) for r in rows])
+            title,why,amount=proposal_fields(self.read_json())
+            row={"id":secrets.token_hex(12),"project":project,"author":uid,"title":title,
+                 "justification":why,"amount_vnd":amount,"state":"draft","version":1,"revision":0}
+            con.execute("""INSERT INTO proposals(id,project,author,title,justification,amount_vnd,state,version,revision)
+                        VALUES(:id,:project,:author,:title,:justification,:amount_vnd,:state,:version,:revision)""",row)
+            return ok(201,{**row,"history":[]})
+
+        m=re.fullmatch(r"/api/proposals/([a-f0-9]{24})",path)
+        if m and method in ("GET","PATCH"):
+            data=self.read_json() if method=="PATCH" else None
+            con.execute("BEGIN IMMEDIATE" if method=="PATCH" else "BEGIN")
+            row=con.execute("""
+                SELECT p.*, m.role FROM proposals p JOIN members m ON m.project=p.project AND m.user=?
+                WHERE p.id=? AND (p.author=? OR (m.role='manager' AND p.state<>'draft'))
+            """,(uid,m[1],uid)).fetchone()
+            if row is None:
+                not_found()
+            row=dict(row)
+            role=row.pop("role")
+            if method=="GET":
+                view=proposal_view(con,row)
+                if row["author"]!=uid and row["state"]=="returned":
+                    last=view["history"][0]
+                    for key in ("title","justification","amount_vnd"):
+                        view[key]=last[key]
+                return ok(200,view)
+            return ok(200,proposal_change(con,row,role,uid,data))
+
         m=re.fullmatch(r"/api/projects/([A-Z])/(tasks|members|audit)",path)
         if m:
             pid, resource=m.groups()
