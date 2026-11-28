@@ -38,6 +38,7 @@ function taskCard(task,role){
    el("p","Phạm vi: "+task.scope),el("p","Hoàn thành khi: "+task.acceptance));
  if(role==="manager"||(task.assignee===identity.user&&task.status!=="done")){
   const form=el("form",""),label=el("label","Trạng thái"),choice=el("select",""),button=el("button","Cập nhật");
+  choice.setAttribute("aria-label","Trạng thái");
   choice.replaceChildren(...Object.entries(states).map(([key,value])=>new Option(value,key,false,key===task.status)));
   label.append(choice);form.append(label,button);article.append(form);
   form.addEventListener("submit",e=>work(e,async()=>{
@@ -177,7 +178,7 @@ function clearFinance(){
 }
 function selectField(form,title,name,options){
  const label=el("label",title),select=el("select","");
- select.name=name;select.required=true;
+ select.name=name;select.required=true;select.setAttribute("aria-label",title);
  const blank=new Option("Chọn…","",true,true);blank.disabled=true;
  select.replaceChildren(blank,...options);
  label.append(select);form.append(label);return select;
@@ -367,6 +368,7 @@ function initTemplates(){
   ["Rà soát hồ sơ",[["materials","Mua vật tư"],["travel","Đi công tác"]],crmTemplates.reviewPrompt]
  ]){
   const section=el("section",""),label=el("label",heading),select=el("select","");
+  select.setAttribute("aria-label",heading);
   select.replaceChildren(...items.map(([v,t])=>new Option(t,v)));label.append(select);
   const preview=el("textarea","");preview.readOnly=true;preview.rows=4;
   preview.setAttribute("aria-label","Xem trước mẫu: "+heading);
