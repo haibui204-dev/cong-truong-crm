@@ -72,6 +72,11 @@ CREATE TABLE IF NOT EXISTS correspondence(
  FOREIGN KEY(project,assigned_by) REFERENCES members(project,user));
 CREATE INDEX IF NOT EXISTS travel_project ON travel_requests(project,author,due);
 CREATE INDEX IF NOT EXISTS correspondence_project ON correspondence(project,assignee,due);
+CREATE TABLE IF NOT EXISTS intake_samples(
+ project TEXT NOT NULL REFERENCES projects(id), ordinal INTEGER NOT NULL CHECK(ordinal BETWEEN 1 AND 50),
+ kind TEXT NOT NULL CHECK(kind IN ('settlement','contract','technical','advance','payment')),
+ observed_state TEXT NOT NULL CHECK(observed_state IN ('approved','completed','cancelled','rejected')),
+ PRIMARY KEY(project,ordinal));
 CREATE TRIGGER IF NOT EXISTS revision_no_update BEFORE UPDATE ON proposal_revisions
  BEGIN SELECT RAISE(ABORT,'Submitted revision is immutable'); END;
 CREATE TRIGGER IF NOT EXISTS revision_no_delete BEFORE DELETE ON proposal_revisions
@@ -342,6 +347,13 @@ class Handler(BaseHTTPRequestHandler):
             return ok(200,{"ok":True},(("Set-Cookie","crm_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"),))
         if method=="GET" and path=="/api/projects":
             rows=con.execute("SELECT projects.id,projects.name,members.role FROM projects JOIN members ON projects.id=members.project WHERE members.user=? ORDER BY projects.id",(uid,))
+            return ok(200,[dict(r) for r in rows])
+        m=re.fullmatch(r"/api/projects/([A-Z])/intake-samples",path)
+        if m and method=="GET":
+            project=m[1]
+            if member(con,uid,project)!="manager":
+                raise Denied(403,"Chỉ quản lý xem được mẫu cấu trúc dự án.")
+            rows=con.execute("SELECT ordinal,kind,observed_state FROM intake_samples WHERE project=? ORDER BY ordinal",(project,))
             return ok(200,[dict(r) for r in rows])
         if method=="GET" and path=="/api/inbox":
             return ok(200,inbox(con,uid))

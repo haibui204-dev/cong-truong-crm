@@ -13,6 +13,10 @@ SPEC=importlib.util.spec_from_file_location("pilot_server",Path(__file__).resolv
 P=importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(P)
 
+BACKUP_SPEC=importlib.util.spec_from_file_location("pilot_backup",Path(__file__).resolve().parents[1]/"pilot"/"backup.py")
+B=importlib.util.module_from_spec(BACKUP_SPEC)
+BACKUP_SPEC.loader.exec_module(B)
+
 class PilotTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -338,6 +342,88 @@ class PilotTests(unittest.TestCase):
         self.assertEqual(queue(w),[task["id"]])
         self.assertEqual(self.request("PATCH","/api/tasks/"+task["id"],{"status":"done","version":1},w)[0],200)
         self.assertEqual(queue(w),[])
+
+    def test_backup_rehydrates_independent_database_and_clears_old_sessions(self):
+        pm,worker,item,supplier=self.finance_setup("Phục hồi thử")
+        approved=self.finance_approve(pm,worker,item)
+        _,o,_=self.obligation(pm,approved,supplier)
+        self.assertEqual(self.payment(pm,o["id"],"RECOVERY-01",400000)[0],201)
+        _,task,_=self.assign(pm,task_title="Việc phục hồi thử")
+        with tempfile.TemporaryDirectory() as directory:
+            directory=Path(directory)
+            copy,restore=directory/"snapshot.db",directory/"restored.db"
+            B.copy_database(self.path,copy)
+            with self.assertRaises(FileExistsError):
+                B.copy_database(self.path,copy)
+            self.assertEqual(copy.stat().st_mode & 0o777,0o600)
+            B.copy_database(copy,restore)
+            # Simulate subsequent writes in source: the restored copy stays independent.
+            self.assertEqual(self.payment(pm,o["id"],"RECOVERY-02",500000)[0],201)
+            with P.Sandbox(restore) as restored:
+                t=threading.Thread(target=restored.serve_forever,daemon=True)
+                t.start()
+                try:
+                    port=restored.server_port
+                    self.assertEqual(self.request("GET","/api/me",cookie=pm,port=port)[0],401)
+                    restored_pm=self.login("pm-a",port)
+                    restored_other=self.login("site-b",port)
+                    self.assertEqual(self.request("GET","/api/projects/A/finance",cookie=restored_other,port=port)[0],404)
+                    _,book,_=self.request("GET","/api/projects/A/finance",cookie=restored_pm,port=port)
+                    row=next(x for x in book["obligations"] if x["id"]==o["id"])
+                    self.assertEqual((row["amount_vnd"],row["paid_vnd"],row["balance_vnd"]),(900000,400000,500000))
+                    self.assertEqual([x["voucher"] for x in book["vouchers"] if x["obligation"]==o["id"]],["RECOVERY-01"])
+                    events=self.request("GET","/api/projects/A/audit",cookie=restored_pm,port=port)[1]
+                    self.assertEqual(next(x for x in events if x["task"]==task["id"])["actor"],"pm-a")
+                finally:
+                    restored.shutdown()
+                    t.join(timeout=3)
+
+    def test_intake_accepts_enums_only_and_never_populates_live_workflow(self):
+        import subprocess, sys
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp=Path(tmp)
+            source=tmp/"fixture.csv"
+            target=tmp/"fixture.db"
+            path=Path(__file__).resolve().parents[1]/"pilot"/"intake_fixture.py"
+            def run():
+                return subprocess.run([sys.executable,"-B",str(path),str(source),str(target)],
+                                      check=False,capture_output=True)
+            for invalid in (
+                "kind,observed_state,name\ntechnical,completed,person\n",
+                "kind,observed_state\ntechnical,free-text\n",
+                "kind,observed_state\n"+"contract,approved\n"*51,
+            ):
+                source.write_text(invalid)
+                self.assertEqual(run().returncode,1)
+                self.assertFalse(target.exists())
+            source.write_text("kind,observed_state\npayment,approved\ntechnical,completed\n")
+            built=run()
+            self.assertEqual(built.returncode,0,built.stderr)
+            self.assertNotIn(b"pm-a:",built.stdout)
+            self.assertEqual(run().returncode,1)
+            with closing(P.db(target)) as con, con:
+                # Bind an existing test session to the fixture to check the HTTP sharing boundary.
+                cookie=self.login("pm-a")
+                sessions=closing(P.db(self.path))
+                with sessions as source_db:
+                    hashed=P.hashlib.sha256(cookie.split("=",1)[1].encode()).digest()
+                    saved=source_db.execute("SELECT * FROM sessions WHERE token=?",(hashed,)).fetchone()
+                    con.execute("INSERT INTO sessions VALUES(?,?,?)",tuple(saved))
+                for table in ("tasks","proposals","obligations","payment_records"):
+                    self.assertEqual(con.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0],0)
+            with P.Sandbox(target) as service:
+                t=threading.Thread(target=service.serve_forever,daemon=True)
+                t.start()
+                try:
+                    port=service.server_port
+                    status,rows,_=self.request("GET","/api/projects/C/intake-samples",cookie=cookie,port=port)
+                    self.assertEqual(status,200)
+                    self.assertEqual([r["observed_state"] for r in rows],["approved","completed"])
+                    self.assertEqual(self.request("GET","/api/projects/C/intake-samples",port=port)[0],401)
+                    self.assertEqual(self.request("GET","/api/projects/A/intake-samples",cookie=cookie,port=port)[1],[])
+                finally:
+                    service.shutdown()
+                    t.join(timeout=3)
 
     def test_validation_and_static_entry_point(self):
         status,body,headers=self.request("GET","/")

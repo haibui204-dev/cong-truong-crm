@@ -54,7 +54,7 @@ async function render(selectedProposal){
  if(!project)return;
  const path="/api/projects/"+project.id;
  const manager=project.role==="manager";
- const [tasks,members,audit,proposals,finance,suppliers,travel,correspondence,inbox]=await Promise.all([api(path+"/tasks"),manager?api(path+"/members"):[],manager?api(path+"/audit"):[],api(path+"/proposals"),manager?api(path+"/finance"):null,manager?api(path+"/suppliers"):[],api(path+"/travel"),api(path+"/correspondence"),api("/api/inbox")]);
+ const [tasks,members,audit,proposals,finance,suppliers,travel,correspondence,inbox,intake]=await Promise.all([api(path+"/tasks"),manager?api(path+"/members"):[],manager?api(path+"/audit"):[],api(path+"/proposals"),manager?api(path+"/finance"):null,manager?api(path+"/suppliers"):[],api(path+"/travel"),api(path+"/correspondence"),api("/api/inbox"),manager?api(path+"/intake-samples"):[]]);
  if(request!==generation)return;
  $("tasks").replaceChildren(...(tasks.length?tasks.map(t=>taskCard(t,project.role)):[el("p","Chưa có công việc.")]));
  if(manager){
@@ -68,7 +68,7 @@ async function render(selectedProposal){
  }
  renderProposals(proposals,project);
  if(manager)renderFinance(finance,suppliers,project);
- renderOffice(travel,correspondence,project,members);renderInbox(inbox);
+ renderOffice(travel,correspondence,project,members);renderInbox(inbox);renderIntake(intake);
  if(selectedProposal && proposals.some(p=>p.id===selectedProposal))await openProposal(selectedProposal,project);
 }
 const proposalStates={draft:"Nháp",submitted:"Chờ duyệt",returned:"Trả bổ sung",approved:"Đã duyệt"};
@@ -241,6 +241,16 @@ function clearOffice(){
  $("office-box").hidden=true;
  $("office").replaceChildren();
  $("inbox").replaceChildren();
+ $("intake-box").hidden=true;
+ $("intake-samples").replaceChildren();
+}
+function renderIntake(rows){
+ if(!rows.length)return;
+ const kinds={settlement:"Thanh quyết toán và hóa đơn",contract:"Hợp đồng hoặc dự toán",
+  technical:"Hồ sơ kỹ thuật",advance:"Tạm ứng",payment:"Thanh toán dự án"};
+ const states={approved:"Đã phê duyệt",completed:"Hoàn thành",cancelled:"Hủy",rejected:"Đã từ chối"};
+ $("intake-samples").replaceChildren(...rows.map(r=>el("li",kinds[r.kind]+" · "+states[r.observed_state])));
+ $("intake-box").hidden=false;
 }
 function renderInbox(rows){
  const labels={task:"Công việc",correspondence:"Công văn",travel:"Đơn công tác",proposal:"Đề xuất vật tư"};
