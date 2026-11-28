@@ -286,12 +286,65 @@ class PilotTests(unittest.TestCase):
         self.assertEqual((stored["paid_vnd"],stored["balance_vnd"]),(600000,300000))
         self.assertEqual(len([x for x in book["vouchers"] if x["obligation"]==o["id"]]),1)
 
+    def test_travel_is_nonfinancial_and_private(self):
+        pm,w,b=[self.login(u) for u in ("pm-a","site-a","site-b")]
+        url="/api/projects/A/travel"
+        data={"title":"Khảo sát giả","purpose":"Kiểm tra hiện trường giả","due":"2027-01-03"}
+        self.assertEqual(self.request("POST",url,{**data,"amount_vnd":1},w)[0],400)
+        status,t,_=self.request("POST",url,data,w)
+        self.assertEqual(status,201)
+        tid=t["id"]
+        path="/api/travel/"+tid
+        ok={"outcome":"approved","reason":"Phù hợp kế hoạch"}
+        self.assertEqual(self.request("GET",path,cookie=b)[0],404)
+        self.assertEqual(self.request("GET",url,cookie=b)[0],404)
+        self.assertEqual(self.request("PATCH",path,ok,b)[0],404)
+        self.assertEqual(self.request("PATCH",path,ok,w)[0],403)
+        _,own,_=self.request("POST",url,data,pm)
+        self.assertEqual(self.request("PATCH","/api/travel/"+own["id"],ok,pm)[0],403)
+        self.assertIn(tid,[r["id"] for r in self.request("GET","/api/inbox",cookie=pm)[1]])
+        self.assertEqual(self.request("PATCH",path,{"outcome":"approved","reason":""},pm)[0],400)
+        self.assertEqual(self.request("PATCH",path,ok,pm)[1]["state"],"approved")
+        self.assertEqual(self.request("PATCH",path,ok,pm)[0],409)
+        self.assertEqual(self.request("GET",path,cookie=w)[1]["reason"],ok["reason"])
+        self.assertNotIn(tid,[r["id"] for r in self.request("GET","/api/inbox",cookie=pm)[1]])
+        self.assertEqual(self.request("POST","/api/projects/A/finance",{
+            "proposal":tid,"revision":1,"supplier":"a"*24},pm)[0],404)
+
+    def test_correspondence_and_personal_inbox(self):
+        pm,w,b=[self.login(u) for u in ("pm-a","site-a","site-b")]
+        url="/api/projects/A/correspondence"
+        data={"title":"Công văn thử","due":"2027-01-02","assignee":"site-a"}
+        self.assertEqual(self.request("POST",url,data,w)[0],403)
+        self.assertEqual(self.request("POST",url,{**data,"assignee":"site-b"},pm)[0],400)
+        status,c,_=self.request("POST",url,data,pm)
+        self.assertEqual(status,201)
+        path="/api/correspondence/"+c["id"]
+        self.assertEqual(self.request("GET",path,cookie=b)[0],404)
+        self.assertEqual(self.request("GET",path,cookie=w)[0],200)
+        self.assertEqual(self.request("PATCH",path,{"action":"process"},pm)[0],403)
+        _,task,_=self.assign(pm,due="2027-01-03")
+        _,p,_=self.proposal(w,title="Đề xuất thử inbox")
+        _,p,_=self.proposal_action(w,p,"submit")
+        ids={task["id"],p["id"],c["id"]}
+        def queue(cookie):
+            return [x["id"] for x in self.request("GET","/api/inbox",cookie=cookie)[1] if x["id"] in ids]
+        self.assertEqual(queue(w),[c["id"],task["id"]])
+        self.assertEqual(queue(pm),[p["id"]])
+        self.assertEqual(queue(b),[])
+        completed=self.request("PATCH",path,{"action":"process"},w)[1]
+        self.assertIsInstance(completed["processed_at"],int)
+        self.assertEqual(self.request("PATCH",path,{"action":"process"},w)[1]["processed_at"],completed["processed_at"])
+        self.assertEqual(queue(w),[task["id"]])
+        self.assertEqual(self.request("PATCH","/api/tasks/"+task["id"],{"status":"done","version":1},w)[0],200)
+        self.assertEqual(queue(w),[])
+
     def test_validation_and_static_entry_point(self):
         status,body,headers=self.request("GET","/")
         self.assertEqual(status,200)
         self.assertIn(b"login-form",body)
         self.assertIn("frame-ancestors 'none'",headers["Content-Security-Policy"])
-        for path in ("/ui.js","/ui.css"):
+        for path in ("/ui.js","/ui.css","/planning.js"):
             self.assertEqual(self.request("GET",path)[0],200)
         a=self.login("pm-a")
         self.assertEqual(self.assign(a,due="2026-02-30")[0],400)

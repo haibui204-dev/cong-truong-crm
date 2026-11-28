@@ -20,7 +20,7 @@ async function work(e,fn){
 function loggedOut(){
  generation++;identity=null;projects=[];
  $("desk").hidden=true;$("login").hidden=false;
- $("tasks").replaceChildren();$("audit").replaceChildren();clearProposals();clearFinance();
+ $("tasks").replaceChildren();$("audit").replaceChildren();clearProposals();clearFinance();clearOffice();
 }
 async function login(user){
  identity=user; const mine=++generation;
@@ -33,7 +33,7 @@ async function login(user){
  await render();
 }
 function taskCard(task,role){
- const article=el("article","");article.className="task";
+ const article=el("article","");article.className="task";article.id="task-"+task.id;
  article.append(el("h3",task.title),el("p",`Hạn: ${task.due} · ${task.assignee} · ${states[task.status]}`),
    el("p","Phạm vi: "+task.scope),el("p","Hoàn thành khi: "+task.acceptance));
  if(role==="manager"||(task.assignee===identity.user&&task.status!=="done")){
@@ -50,11 +50,11 @@ function taskCard(task,role){
 async function render(selectedProposal){
  const request=++generation,project=projects.find(p=>p.id===$("project").value);
  $("assign").hidden=true;$("audit-box").hidden=true;$("tasks").replaceChildren();$("audit").replaceChildren();
- clearProposals();clearFinance();
+ clearProposals();clearFinance();clearOffice();
  if(!project)return;
  const path="/api/projects/"+project.id;
  const manager=project.role==="manager";
- const [tasks,members,audit,proposals,finance,suppliers]=await Promise.all([api(path+"/tasks"),manager?api(path+"/members"):[],manager?api(path+"/audit"):[],api(path+"/proposals"),manager?api(path+"/finance"):null,manager?api(path+"/suppliers"):[]]);
+ const [tasks,members,audit,proposals,finance,suppliers,travel,correspondence,inbox]=await Promise.all([api(path+"/tasks"),manager?api(path+"/members"):[],manager?api(path+"/audit"):[],api(path+"/proposals"),manager?api(path+"/finance"):null,manager?api(path+"/suppliers"):[],api(path+"/travel"),api(path+"/correspondence"),api("/api/inbox")]);
  if(request!==generation)return;
  $("tasks").replaceChildren(...(tasks.length?tasks.map(t=>taskCard(t,project.role)):[el("p","Chưa có công việc.")]));
  if(manager){
@@ -68,6 +68,7 @@ async function render(selectedProposal){
  }
  renderProposals(proposals,project);
  if(manager)renderFinance(finance,suppliers,project);
+ renderOffice(travel,correspondence,project,members);renderInbox(inbox);
  if(selectedProposal && proposals.some(p=>p.id===selectedProposal))await openProposal(selectedProposal,project);
 }
 const proposalStates={draft:"Nháp",submitted:"Chờ duyệt",returned:"Trả bổ sung",approved:"Đã duyệt"};
@@ -181,7 +182,7 @@ function selectField(form,title,name,options){
  select.replaceChildren(blank,...options);
  label.append(select);form.append(label);return select;
 }
-function recordForm(label,submitLabel,path,encode,fields){
+function recordForm(label,submitLabel,path,encode,fields,message="Đã lưu vào sổ đối soát thử."){
  const details=el("details",""),form=el("form","");
  fields(form);
  form.append(el("button",submitLabel));
@@ -192,7 +193,7 @@ function recordForm(label,submitLabel,path,encode,fields){
   try{
    await api(path,"POST",data);
    if(active!==generation)return;
-   await render();notice("Đã lưu vào sổ đối soát thử.");
+   await render();notice(message);
   }catch(err){if(err.status===409&&active===generation)await render();throw err;}
  }));
  return details;
@@ -236,6 +237,98 @@ function renderFinance(data,suppliers,project){
   root.append(article);
  }
 }
+function clearOffice(){
+ $("office-box").hidden=true;
+ $("office").replaceChildren();
+ $("inbox").replaceChildren();
+}
+function renderInbox(rows){
+ const labels={task:"Công việc",correspondence:"Công văn",travel:"Đơn công tác",proposal:"Đề xuất vật tư"};
+ $("inbox").replaceChildren(...(rows.length?rows.map(r=>{
+  const li=el("li",""),button=el("button",labels[r.kind]+" · "+r.title+" · "+r.project+
+   (r.due?" · "+r.due:" · Chưa có hạn riêng"));
+  button.type="button";
+  button.addEventListener("click",e=>work(e,async()=>{
+   $("project").value=r.project;await render(r.kind==="proposal"?r.id:undefined);
+   const target=$(r.kind==="proposal"?"proposal-detail":r.kind+"-"+r.id);
+   if(target){target.tabIndex=-1;target.focus();}
+  }));
+  li.append(button);return li;
+ }):[el("li","Không có mục cần xử lý.")]));
+}
+function datedField(form,label){
+ const date=field(form,label,"due","input",undefined,10);
+ date.type="date";
+ return date;
+}
+function renderOffice(travel,correspondence,project,members){
+ const root=$("office"),path="/api/projects/"+project.id,manager=project.role==="manager";
+ $("office-box").hidden=false;
+ root.append(el("h3","Đơn đi công tác"),recordForm("Lập đơn không kèm chi phí","Gửi đơn",path+"/travel",x=>x,
+  form=>{
+   field(form,"Tên đơn","title","input",undefined,150);
+   field(form,"Mục đích","purpose","textarea",undefined,1500);
+   datedField(form,"Ngày công tác");
+  },"Đã gửi đơn."));
+ for(const t of travel){
+  const card=el("article","");card.className="task";card.id="travel-"+t.id;
+  card.append(el("h4",t.title),el("p",t.due+" · "+t.author+" · "+proposalStates[t.state]),el("p",t.purpose));
+  if(t.reason)card.append(el("p","Quyết định của "+t.reviewer+": "+t.reason));
+  if(manager&&t.author!==identity.user&&t.state==="submitted"){
+   const form=el("form","");
+   const reason=field(form,"Lý do","reason","textarea",undefined,1000);
+   for(const [outcome,label] of [["returned","Trả bổ sung"],["approved","Duyệt đơn"]]){
+    const btn=el("button",label);btn.value=outcome;form.append(btn);
+   }
+   form.addEventListener("submit",e=>work(e,async()=>{
+    if(!e.submitter)return;
+    await api("/api/travel/"+t.id,"PATCH",{outcome:e.submitter.value,reason:reason.value});
+    await render();notice("Đã lưu quyết định về đơn.");
+   }));
+   card.append(form);
+  }
+  root.append(card);
+ }
+ root.append(el("h3","Công văn đến"));
+ if(manager)root.append(recordForm("Giao công văn","Giao xử lý",path+"/correspondence",x=>x,
+  form=>{
+   field(form,"Tên công văn","title","input",undefined,150);
+   datedField(form,"Hạn xử lý");
+   selectField(form,"Người xử lý","assignee",members.map(m=>new Option(m.name,m.user)));
+  },"Đã giao công văn."));
+ for(const item of correspondence){
+  const card=el("article","");card.className="task";card.id="correspondence-"+item.id;
+  card.append(el("h4",item.title),el("p",item.due+" · "+item.assignee+" · "+
+   (item.processed_at?"Đã xử lý lúc "+timeVN.format(item.processed_at*1000):"Cần xử lý")));
+  if(item.assignee===identity.user&&!item.processed_at){
+   const done=el("button","Xác nhận đã xử lý");done.type="button";
+   done.addEventListener("click",e=>work(e,async()=>{
+    await api("/api/correspondence/"+item.id,"PATCH",{action:"process"});
+    await render();notice("Đã đánh dấu công văn xử lý xong.");
+   }));
+   card.append(done);
+  }
+  root.append(card);
+ }
+}
+function initTemplates(){
+ const root=$("templates");
+ for(const [heading,items,generate] of [
+  ["Lập phạm vi công việc",[["installation","Lắp đặt"],["inspection","Kiểm tra chất lượng"],["handover","Bàn giao"]],crmTemplates.planningPrompt],
+  ["Rà soát hồ sơ",[["materials","Mua vật tư"],["travel","Đi công tác"]],crmTemplates.reviewPrompt]
+ ]){
+  const section=el("section",""),label=el("label",heading),select=el("select","");
+  select.replaceChildren(...items.map(([v,t])=>new Option(t,v)));label.append(select);
+  const preview=el("textarea","");preview.readOnly=true;preview.rows=4;
+  preview.setAttribute("aria-label","Xem trước mẫu: "+heading);
+  const sync=()=>{preview.value=generate({category:select.value})||"";};
+  select.addEventListener("change",sync);sync();
+  const copy=el("button","Chọn nội dung để sao chép");copy.type="button";
+  copy.addEventListener("click",()=>{preview.focus();preview.select();notice("Đã chọn mẫu. Hãy sao chép rồi tự dán trên ChatGPT.");});
+  section.append(label,preview,copy);root.append(section);
+ }
+}
+initTemplates();
 $("login-form").addEventListener("submit",e=>work(e,async()=>{
  const data=Object.fromEntries(new FormData(e.target));const user=await api("/api/login","POST",data);
  e.target.reset();await login(user);

@@ -58,6 +58,20 @@ CREATE TABLE IF NOT EXISTS payment_records(
  actor TEXT NOT NULL REFERENCES users(id), at INTEGER NOT NULL, PRIMARY KEY(project,voucher),
  FOREIGN KEY(project,obligation) REFERENCES obligations(project,id));
 CREATE INDEX IF NOT EXISTS payments_obligation ON payment_records(project,obligation);
+CREATE TABLE IF NOT EXISTS travel_requests(
+ id TEXT PRIMARY KEY, project TEXT NOT NULL, author TEXT NOT NULL, title TEXT NOT NULL,
+ purpose TEXT NOT NULL, due TEXT NOT NULL, submitted_at INTEGER NOT NULL,
+ FOREIGN KEY(project,author) REFERENCES members(project,user));
+CREATE TABLE IF NOT EXISTS travel_decisions(
+ request TEXT PRIMARY KEY REFERENCES travel_requests(id), reviewer TEXT NOT NULL REFERENCES users(id),
+ outcome TEXT NOT NULL CHECK(outcome IN ('returned','approved')), reason TEXT NOT NULL, at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS correspondence(
+ id TEXT PRIMARY KEY, project TEXT NOT NULL, title TEXT NOT NULL, due TEXT NOT NULL,
+ assignee TEXT NOT NULL, assigned_by TEXT NOT NULL, assigned_at INTEGER NOT NULL,
+ processed_at INTEGER, FOREIGN KEY(project,assignee) REFERENCES members(project,user),
+ FOREIGN KEY(project,assigned_by) REFERENCES members(project,user));
+CREATE INDEX IF NOT EXISTS travel_project ON travel_requests(project,author,due);
+CREATE INDEX IF NOT EXISTS correspondence_project ON correspondence(project,assignee,due);
 CREATE TRIGGER IF NOT EXISTS revision_no_update BEFORE UPDATE ON proposal_revisions
  BEGIN SELECT RAISE(ABORT,'Submitted revision is immutable'); END;
 CREATE TRIGGER IF NOT EXISTS revision_no_delete BEFORE DELETE ON proposal_revisions
@@ -72,7 +86,7 @@ DEMO_USERS = {"pm-a":"Quản lý A","site-a":"Hiện trường A","site-b":"Hi�
 STATES = {"todo","doing","blocked","done"}
 LIFETIME = 3600
 ASSETS = {"/":("index.html","text/html; charset=utf-8"),"/ui.js":("ui.js","text/javascript; charset=utf-8"),
-          "/ui.css":("ui.css","text/css; charset=utf-8")}
+          "/ui.css":("ui.css","text/css; charset=utf-8"),"/planning.js":("planning.js","text/javascript; charset=utf-8")}
 
 def db(path):
     con=sqlite3.connect(path, timeout=5)
@@ -200,6 +214,35 @@ def proposal_change(con,row,role,uid,data):
                 (title,why,amount,state,version+1,revision,pid))
     return proposal_view(con,con.execute("SELECT * FROM proposals WHERE id=?",(pid,)).fetchone())
 
+def travel_views(con, uid, project, role):
+    return [dict(r) for r in con.execute("""
+        SELECT t.*,COALESCE(d.outcome,'submitted') AS state,d.reviewer,d.reason,d.at AS decided_at
+        FROM travel_requests t LEFT JOIN travel_decisions d ON d.request=t.id
+        WHERE t.project=? AND (t.author=? OR ?='manager') ORDER BY t.due,t.id
+    """,(project,uid,role))]
+
+def inbox(con,uid):
+    # Relative deadlines use ISO dates in Vietnam; items with no deadline are listed after dated work.
+    rows=con.execute("""
+        SELECT 'task' AS kind,id,project,title,due FROM tasks
+        WHERE assignee=:uid AND status<>'done' AND
+            EXISTS(SELECT 1 FROM members WHERE project=tasks.project AND user=:uid)
+        UNION ALL
+        SELECT 'correspondence',id,project,title,due FROM correspondence
+        WHERE assignee=:uid AND processed_at IS NULL AND
+            EXISTS(SELECT 1 FROM members WHERE project=correspondence.project AND user=:uid)
+        UNION ALL
+        SELECT 'travel',id,project,title,due FROM travel_requests
+        WHERE author<>:uid AND EXISTS(SELECT 1 FROM members WHERE project=travel_requests.project
+            AND user=:uid AND role='manager') AND
+            NOT EXISTS(SELECT 1 FROM travel_decisions WHERE request=travel_requests.id)
+        UNION ALL
+        SELECT 'proposal',id,project,title,NULL FROM proposals
+        WHERE author<>:uid AND state='submitted' AND
+            EXISTS(SELECT 1 FROM members WHERE project=proposals.project AND user=:uid AND role='manager')
+    """,{"uid":uid})
+    return sorted((dict(r) for r in rows),key=lambda r:(r["due"] is None,r["due"] or "",r["kind"],r["id"]))
+
 def authenticate(con, headers):
     try:
         c=SimpleCookie(headers.get("Cookie",""))
@@ -300,6 +343,87 @@ class Handler(BaseHTTPRequestHandler):
         if method=="GET" and path=="/api/projects":
             rows=con.execute("SELECT projects.id,projects.name,members.role FROM projects JOIN members ON projects.id=members.project WHERE members.user=? ORDER BY projects.id",(uid,))
             return ok(200,[dict(r) for r in rows])
+        if method=="GET" and path=="/api/inbox":
+            return ok(200,inbox(con,uid))
+        m=re.fullmatch(r"/api/projects/([A-Z])/(travel|correspondence)",path)
+        if m and method in ("GET","POST"):
+            project, resource=m.groups()
+            role=member(con,uid,project)
+            if method=="GET":
+                if resource=="travel":
+                    return ok(200,travel_views(con,uid,project,role))
+                rows=con.execute("""
+                    SELECT * FROM correspondence WHERE project=? AND (assignee=? OR ?='manager') ORDER BY due,id
+                """,(project,uid,role))
+                return ok(200,[dict(r) for r in rows])
+            data=self.read_json()
+            title=text_value(data,"title",150)
+            due=data.get("due")
+            if not due_date(due):
+                bad("Ngày không hợp lệ.")
+            rid=secrets.token_hex(12)
+            now=int(time.time())
+            if resource=="travel":
+                if "amount_vnd" in data:
+                    bad("Đơn này không dùng cho tạm ứng hoặc chi phí.")
+                purpose=text_value(data,"purpose",1500)
+                con.execute("INSERT INTO travel_requests VALUES(?,?,?,?,?,?,?)",(rid,project,uid,title,purpose,due,now))
+                return ok(201,{"id":rid,"state":"submitted"})
+            if role!="manager":
+                raise Denied(403,"Chỉ quản lý được giao công văn.")
+            assignee=text_value(data,"assignee",80)
+            if not con.execute("SELECT 1 FROM members WHERE project=? AND user=?",(project,assignee)).fetchone():
+                bad("Người xử lý phải thuộc dự án.")
+            con.execute("INSERT INTO correspondence VALUES(?,?,?,?,?,?,?,NULL)",(rid,project,title,due,assignee,uid,now))
+            return ok(201,{"id":rid,"processed_at":None})
+
+        m=re.fullmatch(r"/api/(travel|correspondence)/([a-f0-9]{24})",path)
+        if m and method in ("GET","PATCH"):
+            resource,rid=m.groups()
+            data=self.read_json() if method=="PATCH" else None
+            con.execute("BEGIN IMMEDIATE" if method=="PATCH" else "BEGIN")
+            if resource=="travel":
+                row=con.execute("""
+                    SELECT t.*,m.role,COALESCE(d.outcome,'submitted') AS state,d.reviewer,d.reason,d.at AS decided_at
+                    FROM travel_requests t JOIN members m ON m.project=t.project AND m.user=?
+                    LEFT JOIN travel_decisions d ON d.request=t.id
+                    WHERE t.id=? AND (t.author=? OR m.role='manager')
+                """,(uid,rid,uid)).fetchone()
+                if not row:
+                    not_found()
+                result=dict(row)
+                role=result.pop("role")
+                if method=="GET":
+                    return ok(200,result)
+                if role!="manager" or row["author"]==uid:
+                    raise Denied(403,"Quản lý khác người lập mới được quyết định.")
+                if result["state"]!="submitted":
+                    raise Denied(409,"Đơn này đã có quyết định.")
+                outcome=data.get("outcome")
+                if outcome not in ("approved","returned"):
+                    bad("Quyết định không hợp lệ.")
+                reason=text_value(data,"reason",1000)
+                now=int(time.time())
+                con.execute("INSERT INTO travel_decisions VALUES(?,?,?,?,?)",(rid,uid,outcome,reason,now))
+                return ok(200,{**result,"state":outcome,"reviewer":uid,"reason":reason,"decided_at":now})
+            row=con.execute("""
+                SELECT c.* FROM correspondence c JOIN members m ON m.project=c.project AND m.user=?
+                WHERE c.id=? AND (c.assignee=? OR m.role='manager')
+            """,(uid,rid,uid)).fetchone()
+            if not row:
+                not_found()
+            result=dict(row)
+            if method=="GET":
+                return ok(200,result)
+            if result["assignee"]!=uid:
+                raise Denied(403,"Chỉ người được giao mới được xác nhận đã xử lý.")
+            if data.get("action")!="process":
+                bad("Hành động không hợp lệ.")
+            if result["processed_at"] is None:
+                result["processed_at"]=int(time.time())
+                con.execute("UPDATE correspondence SET processed_at=? WHERE id=?",(result["processed_at"],rid))
+            return ok(200,result)
+
         m=re.fullmatch(r"/api/projects/([A-Z])/(suppliers|finance)",path)
         if m and method in ("GET","POST"):
             project, resource=m.groups()

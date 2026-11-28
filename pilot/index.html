@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Công Trường CRM | Sandbox</title><link rel="stylesheet" href="/ui.css"><script defer src="/ui.js"></script></head>
+<title>Công Trường CRM | Sandbox</title><link rel="stylesheet" href="/ui.css"><script defer src="/planning.js"></script><script defer src="/ui.js"></script></head>
 <body><main><header><p class="tag">SANDBOX · DỮ LIỆU GIẢ</p><h1>Công Trường CRM</h1><p>Giao việc và xử lý đề xuất trong đúng phạm vi công trường.</p></header>
 <div id="notice" role="status" aria-live="polite"></div>
 <section id="login"><h2>Đăng nhập sandbox</h2><form id="login-form">
@@ -9,6 +9,7 @@
 <button>Đăng nhập</button></form></section>
 <section id="desk" hidden>
 <div class="row"><strong id="identity"></strong><button id="logout" type="button">Đăng xuất</button></div>
+<section id="inbox-box"><h2>Hộp việc cá nhân</h2><ol id="inbox"></ol></section>
 <label>Công trường <select id="project"></select></label>
 <section id="assign" hidden><h2>Giao việc</h2><form id="assign-form">
 <label>Tên việc <input name="title" maxlength="150" required></label>
@@ -29,4 +30,8 @@
 <h2 id="finance-title">Nghĩa vụ và thực chi</h2>
 <p>Chỉ lưu số đối soát và mã chứng từ thử. Hệ thống không chuyển tiền.</p>
 <div id="finance"></div></section>
+<section id="office-box" hidden><h2>Đơn từ và công văn</h2><div id="office"></div></section>
+<section id="templates-box"><h2>Mẫu dùng với ChatGPT</h2>
+<p>Chỉ dùng loại việc/hồ sơ đã chọn. Không gửi dữ liệu từ CRM sang ChatGPT.</p>
+<div id="templates"></div></section>
 </section></main></body></html>
