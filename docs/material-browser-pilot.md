@@ -26,12 +26,30 @@ Open `http://127.0.0.1:8765` on that machine. The seed prints random passwords f
 
 - `POST /api/session`: JSON `login,password`; rotates existing sandbox session. `GET /api/session`: current identity. `DELETE /api/session`: invalidates that token server-side across listeners. Session expires after one hour. Credentials are salted scrypt verifiers; PostgreSQL stores only session-token hashes. Expiration/revocation is enforced at request start; an already authenticated in-flight operation may finish. Current project membership and actions are still checked by the domain service on every write.
 - `GET /api/projects`: authorized 50-row pages. `GET /api/workspaces/{workspace}/projects/{project}/materials`: 50 by default, max 100; `limit` and signed `after` supported. Both cursor signatures bind actor, route and the page parameters. Two listeners of the same installation need the same key and database.
-- `GET .../materials/{request}`: scoped detail and most recent 20 audit/snapshot entries, with a truncation indicator. `POST .../materials`: existing domain actions, version and caller-generated UUID key; strict field sets, no client identity. The UI keeps an uncertain send in memory and retries with the exact same payload/key. Closing/reloading the tab loses the pending draft; there is no offline-write promise.
+- `GET .../materials/{request}`: scoped detail and most recent 20 audit/snapshot entries, with a truncation indicator. `POST .../materials`: existing domain actions, version and caller-generated UUID key; strict field sets, no client identity. The browser command lifecycle below distinguishes an unknown write outcome, a confirmed save whose display needs refreshing, and a rejected command that needs review.
 - All writes enforce the declared loopback Origin, capped request body, and no cross-origin CORS. Session cookies are HTTP-only and SameSite=Strict. No personal data is collected. This HTTP loopback configuration intentionally does **not** set Secure cookies; HTTPS, Secure cookies and production identity/rate limiting are prerequisites to online use.
 - Waitress is used for the loopback runtime with four workers and finite connection/body/header bounds ([runtime knobs](https://docs.pylonsproject.org/projects/waitress/en/latest/arguments.html)). PostgreSQL connections are opened per request (not pooled); finite local limits are defensive defaults, not a capacity measurement.
+
+## Browser command and recovery contract
+
+A command captures one user intent: the original payload, idempotency key, account/project scope, request ID and observed version where applicable. Its lifecycle is explicit:
+
+| Stage | Browser behavior | Permitted recovery |
+|---|---|---|
+| Editing | The user prepares a temporary draft against the displayed record/version. | Submit once to capture a command. |
+| Sending | Keep the captured command fixed while awaiting its receipt. | Do not replace its payload, key, scope or version, or create another command for the same intent. |
+| Outcome unknown | A lost response, timeout or server failure does not establish whether the write committed. Keep the original command and draft in memory. | Retry the exact captured command so the server can return the original receipt without repeating its effect. |
+| Save confirmed | A successful receipt establishes that the command was saved. Retire the submitted form and command **before** fetching the list or detail. | If a follow-up read fails, show that the save succeeded and retry **GETs only**. Do not offer another submission of the saved form. |
+| Conflict received | HTTP 409 rejects the attempted command. Preserve its temporary draft, original scope and base version for review; do not overwrite them with a refreshed record. | Fetch the latest authorized record separately. The user must review it and explicitly apply retained input before manually submitting a new command, and only if the current action remains permitted. |
+
+A generic HTTP 409 is not permission to silently replace the version or issue a new idempotency key. It can also mean the original key was used with different input. Loading newer data alone must not turn a rejected decision into approval of that newer revision. A permitted new command requires a new, explicit user decision after review; an unknown command retains its original identity until its outcome is known.
+
+Current authorization takes precedence over retaining a draft. A current 403/404 that makes the selected record or project unavailable clears that unavailable content and its retained input. A 401 clears session-scoped records, forms, pending commands and conflict state before returning to login. These drafts and recovery details exist only in the current tab's memory; project/account changes, sign-out, closing the tab or reloading the page discard them. There is no durable draft storage or offline-write guarantee.
 
 ## Evidence and the next release gate
 
 CI keeps the 10 domain tests and adds HTTP and desktop/mobile Chromium journeys against PostgreSQL. Coverage includes cross-listener logout/expiry, cross-project refusal, signed pagination and current revocation, real migration 001→002 with an existing request, and a committed submission retried after the browser loses the response. The two listeners exercise shared state in one test process, not two separately managed production instances. There is no physical iPhone/Safari evidence.
+
+The recovery correction requires browser regressions at 1440×900 and 390×844 covering a successful POST followed by failed list/detail reads, GET-only refresh with no extra command or database effect, a retained draft/base version after 409, explicit review before a permitted new command, and clearing unavailable or expired-session data. The existing lost-response case must continue to prove that the original payload/key is retried. These are required acceptance checks for the correction; a pass must be recorded against its exact tested candidate before being claimed.
 
 Before any online pilot, replace synthetic identity with the approved provider and add production-grade session and admission controls, least-privilege DB grants, metrics and alerts, a bounded connection pool, tested backup/restore, and separately provisioned replicas. Do not merge, deploy or import source data based on this local test.

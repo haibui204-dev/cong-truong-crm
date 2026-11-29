@@ -52,6 +52,21 @@
             <p>Chưa xác nhận được kết quả gửi. Thử lại cùng nội dung để không tạo hồ sơ trùng.</p>
             <button id="retry" type="button">Thử lại lần gửi</button>
           </div>
+          <section id="saved-panel" hidden class="recovery saved" aria-labelledby="saved-heading">
+            <h2 id="saved-heading">Lần gửi đã được lưu</h2>
+            <p id="saved-message" role="status" aria-live="polite"></p>
+            <button id="refresh-saved" type="button">Tải lại hồ sơ</button>
+          </section>
+          <section id="conflict-panel" hidden class="recovery" aria-labelledby="conflict-heading">
+            <h2 id="conflict-heading">Kiểm tra hồ sơ trước khi gửi lại</h2>
+            <p id="conflict-message" role="status" aria-live="polite"></p>
+            <div id="conflict-draft" class="retained-draft"></div>
+            <div class="row">
+              <button id="refresh-conflict" type="button">Tải hồ sơ mới nhất</button>
+              <button id="apply-conflict" type="button" class="primary">Dùng nội dung đang sửa</button>
+              <button id="discard-conflict" type="button">Bỏ nội dung đang sửa</button>
+            </div>
+          </section>
         </section>
       </div>
     </div>

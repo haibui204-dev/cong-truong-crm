@@ -1,5 +1,5 @@
 """HTTP/browser integration across two independent WSGI listeners and one PostgreSQL."""
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 from http.cookiejar import CookieJar
 import json
 import os
@@ -16,10 +16,12 @@ from psycopg import sql
 from waitress import create_server
 
 from foundation.browser_app import App
+from foundation.material_requests import Scope, command
 from foundation.migrate import apply, MIGRATIONS
 from foundation.seed_browser import seed
 
 DSN = os.environ.get("CRM_TEST_DSN")
+VIEWPORTS = ({"width":1440,"height":900},{"width":390,"height":844})
 
 
 class BrowserTests(unittest.TestCase):
@@ -74,6 +76,369 @@ class BrowserTests(unittest.TestCase):
     @staticmethod
     def purchase(title="Mẫu"):
         return {"action":"submit","key":str(uuid4()),"title":title,"justification":"Lắp đặt","estimate":100}
+
+    @contextmanager
+    def chromium(self):
+        with sync_playwright() as playwright:
+            browser=playwright.chromium.launch()
+            try:
+                yield browser
+            finally:
+                browser.close()
+
+    def browser_login(self,page,account):
+        page.goto(self.primary)
+        page.locator("#login-name").fill(account["login"])
+        page.locator("#login-password").fill(account["password"])
+        page.get_by_role("button",name="Đăng nhập",exact=True).click()
+        expect(page.locator("#project")).not_to_have_value("")
+        expect(page.locator("#reload")).to_be_enabled()
+
+    @staticmethod
+    def fill_purchase(page,title,justification="Nội dung đang sửa",estimate="1250"):
+        page.locator("#title").fill(title)
+        page.locator("#justification").fill(justification)
+        page.locator("#estimate").fill(estimate)
+
+    @staticmethod
+    def assert_unavailable(control):
+        # Either hidden or disabled is acceptable; the action must not be usable.
+        if control.is_visible():
+            expect(control).to_be_disabled()
+
+    def watch_posts(self,page):
+        posts=[]
+        def observe(request):
+            if request.method=="POST" and request.url==self.primary+self.path:
+                posts.append(request.post_data_json)
+        page.on("request",observe)
+        return posts
+
+    def domain(self,account,**payload):
+        return command(self.db,Scope(account["workspace"],account["project"],account["account"]),
+                       key=payload.pop("key",uuid4()),**payload)
+
+    def fixture_request(self,*,returned=False,key=None):
+        title="Hồ sơ thử "+uuid4().hex[:12]
+        key=key or uuid4()
+        receipt=self.domain(self.author,key=key,action="submit",title=title,
+                            justification="Bản đã lưu",estimate=1000)
+        if returned:
+            receipt=self.domain(self.manager,action="return",request=receipt["id"],
+                                version=receipt["version"],reason="Cần bổ sung")
+        return {**receipt,"title":title,"key":str(key)}
+
+    def later_returned_revision(self,record):
+        receipt=self.domain(self.author,action="resubmit",request=record["id"],
+                            version=record["version"],title="Bản khác đã lưu",justification="Một lần sửa khác",
+                            estimate=2000)
+        return self.domain(self.manager,action="return",request=record["id"],
+                           version=receipt["version"],reason="Đối chiếu lần nữa")
+
+    def stored_request(self,request_id):
+        return self.db.execute("""SELECT r.state,r.version,r.revision,v.title,v.justification,v.estimate_vnd,
+            (SELECT count(*) FROM material_events e WHERE e.request_id=r.id) AS events,
+            (SELECT count(*) FROM material_commands c WHERE c.request_id=r.id) AS commands
+            FROM material_requests r JOIN material_revisions v ON
+            (v.workspace_id,v.project_id,v.request_id,v.revision)=(r.workspace_id,r.project_id,r.id,r.revision)
+            WHERE r.id=%s""",(request_id,)).fetchone()
+
+    def open_record(self,page,record):
+        page.locator("#records").get_by_role("button",name=record["title"],exact=False).click()
+        expect(page.locator("#detail")).to_contain_text(record["title"])
+
+    def test_acknowledged_refresh_failures_never_repeat_post(self):
+        with self.chromium() as browser:
+            for viewport in VIEWPORTS:
+                for failure in ("list","detail","lost-response-then-list"):
+                    with self.subTest(viewport=viewport,failure=failure), browser.new_context(viewport=viewport) as context:
+                        page=context.new_page()
+                        self.browser_login(page,self.author)
+                        title="Một lần gửi "+uuid4().hex[:12]
+                        self.fill_purchase(page,title)
+                        posts=self.watch_posts(page)
+                        receipts=[]
+                        fault={"armed":False,"injected":False}
+
+                        def intercept(route):
+                            request=route.request
+                            if request.method=="POST":
+                                response=route.fetch()
+                                self.assertEqual(201,response.status)
+                                receipts.append(response.json())
+                                if failure=="lost-response-then-list" and len(receipts)==1:
+                                    route.abort()
+                                    return
+                                fault["armed"]=True
+                                route.fulfill(response=response)
+                                return
+                            detail=request.url.startswith(self.primary+self.path+"/")
+                            selected_failure=detail if failure=="detail" else not detail
+                            if request.method=="GET" and fault["armed"] and not fault["injected"] and selected_failure:
+                                fault["injected"]=True
+                                route.fulfill(status=503,content_type="application/json",
+                                              body=json.dumps({"message":"Lỗi tải giả lập"}))
+                                return
+                            route.continue_()
+
+                        page.route(self.primary+self.path+"**",intercept)
+                        page.get_by_role("button",name="Gửi đề xuất",exact=True).click()
+                        if failure=="lost-response-then-list":
+                            expect(page.locator("#retry")).to_be_visible()
+                            expect(page.locator("#retry")).to_be_enabled()
+                            page.locator("#retry").click()
+                        expect(page.locator("#saved-panel")).to_be_visible()
+                        expect(page.locator("#saved-message")).to_contain_text("Đã lưu")
+                        expect(page.locator("#refresh-saved")).to_be_enabled()
+                        self.assertTrue(fault["injected"])
+                        expect(page.locator("#retry-panel")).to_be_hidden()
+                        self.assert_unavailable(page.locator("#purchase button[type=submit]"))
+                        self.assertEqual(2 if failure=="lost-response-then-list" else 1,len(posts))
+                        if len(posts)==2:
+                            self.assertEqual(posts[0],posts[1],"Uncertain retry must preserve the complete intent")
+                            self.assertEqual(receipts[0],receipts[1])
+                        saved=self.stored_request(receipts[0]["id"])
+                        self.assertEqual((1,1,1),(saved["version"],saved["events"],saved["commands"]))
+                        post_count=len(posts)
+                        page.locator("#refresh-saved").click()
+                        expect(page.locator("#detail")).to_contain_text(title)
+                        expect(page.locator("#records").get_by_role("button",name=title,exact=False)).to_have_count(1)
+                        expect(page.locator("#new")).to_be_enabled()
+                        self.assertEqual(post_count,len(posts),"Refreshing a receipt must issue only GETs")
+                        self.assertEqual(1,self.stored_request(receipts[0]["id"])["events"])
+                        self.assertEqual(1,self.db.execute(
+                            "SELECT count(*) AS n FROM material_revisions WHERE title=%s AND revision=1",(title,)).fetchone()["n"])
+                        if failure=="detail":
+                            page.locator("#new").click()
+                            expect(page.locator("#title")).to_have_value("")
+                            next_title="Yêu cầu mới có chủ ý "+uuid4().hex[:12]
+                            self.fill_purchase(page,next_title)
+                            page.get_by_role("button",name="Gửi đề xuất",exact=True).click()
+                            expect(page.locator("#detail")).to_contain_text(next_title)
+                            self.assertEqual(post_count+1,len(posts))
+                            self.assertNotEqual(posts[0]["key"],posts[-1]["key"])
+                            self.assertNotEqual(receipts[0]["id"],receipts[-1]["id"])
+
+    def test_resubmit_conflict_preserves_draft_and_requires_explicit_new_intent(self):
+        with self.chromium() as browser:
+            for viewport in VIEWPORTS:
+                with self.subTest(viewport=viewport), browser.new_context(viewport=viewport) as context:
+                    record=self.fixture_request(returned=True)
+                    page=context.new_page()
+                    self.browser_login(page,self.author)
+                    self.open_record(page,record)
+                    draft_title="Chỉnh sửa chưa gửi "+str(viewport["width"])
+                    draft_reason="Giữ nguyên phần giải trình đang sửa"
+                    self.fill_purchase(page,draft_title,draft_reason)
+                    latest=self.later_returned_revision(record)
+                    self.assertEqual(4,latest["version"])
+                    posts=self.watch_posts(page)
+                    fault={"armed":False,"injected":False}
+
+                    def fail_first_conflict_read(route):
+                        if route.request.method=="POST":
+                            response=route.fetch()
+                            if response.status==409:
+                                fault["armed"]=True
+                            route.fulfill(response=response)
+                            return
+                        if fault["armed"] and not fault["injected"] and route.request.url.endswith("/"+str(record["id"])):
+                            fault["injected"]=True
+                            route.fulfill(status=503,content_type="application/json",
+                                          body=json.dumps({"message":"Chưa tải được bản mới"}))
+                            return
+                        route.continue_()
+
+                    page.route(self.primary+self.path+"**",fail_first_conflict_read)
+                    page.get_by_role("button",name="Gửi đề xuất",exact=True).click()
+                    expect(page.locator("#conflict-panel")).to_be_visible()
+                    expect(page.locator("#refresh-conflict")).to_be_enabled()
+                    self.assertTrue(fault["injected"])
+                    expect(page.locator("#conflict-draft")).to_contain_text(draft_title)
+                    expect(page.locator("#conflict-draft")).to_contain_text(draft_reason)
+                    self.assert_unavailable(page.locator("#apply-conflict"))
+                    self.assert_unavailable(page.locator("#purchase button[type=submit]"))
+                    self.assertEqual(1,len(posts))
+                    self.assertEqual(2,posts[0]["version"])
+                    page.locator("#refresh-conflict").click()
+                    expect(page.locator("#apply-conflict")).to_be_enabled()
+                    expect(page.locator("#detail")).to_contain_text("Bản khác đã lưu")
+                    expect(page.locator("#conflict-draft")).to_contain_text(draft_title)
+                    self.assertEqual(1,len(posts),"Reading a newer revision must not rebase or submit")
+                    page.locator("#apply-conflict").click()
+                    expect(page.locator("#title")).to_have_value(draft_title)
+                    expect(page.locator("#justification")).to_have_value(draft_reason)
+                    expect(page.locator("#estimate")).to_have_value("1250")
+                    expect(page.locator("#purchase button[type=submit]")).to_be_enabled()
+                    self.assertEqual(1,len(posts),"Applying reviewed values must not itself submit")
+                    self.assertEqual(4,self.stored_request(record["id"])["version"])
+                    page.get_by_role("button",name="Gửi đề xuất",exact=True).click()
+                    expect(page.locator("#detail")).to_contain_text(draft_title)
+                    expect(page.locator("#detail")).to_contain_text("Phiên bản 3")
+                    self.assertEqual(2,len(posts))
+                    self.assertEqual(4,posts[1]["version"])
+                    self.assertNotEqual(posts[0]["key"],posts[1]["key"])
+                    self.assertEqual((draft_title,draft_reason,1250),
+                                     (posts[1]["title"],posts[1]["justification"],posts[1]["estimate"]))
+                    saved=self.stored_request(record["id"])
+                    self.assertEqual(("submitted",5,3,5,5),
+                                     (saved["state"],saved["version"],saved["revision"],saved["events"],saved["commands"]))
+                    self.assertEqual((draft_title,draft_reason,1250),
+                                     (saved["title"],saved["justification"],saved["estimate_vnd"]))
+
+    def test_decision_conflict_requires_review_and_never_reopens_terminal_state(self):
+        with self.chromium() as browser:
+            for state in ("approved","submitted"):
+                with self.subTest(latest_state=state), browser.new_context(viewport=VIEWPORTS[0]) as context:
+                    record=self.fixture_request()
+                    page=context.new_page()
+                    self.browser_login(page,self.manager)
+                    self.open_record(page,record)
+                    reason="Ý kiến người dùng chưa được ghi"
+                    page.locator("#reason").fill(reason)
+                    if state=="approved":
+                        current=self.domain(self.manager,action="approve",request=record["id"],version=1,
+                                            reason="Quyết định đã ghi từ phiên khác")
+                    else:
+                        self.domain(self.manager,action="return",request=record["id"],version=1,reason="Bổ sung bản mới")
+                        current=self.domain(self.author,action="resubmit",request=record["id"],version=2,
+                                            title="Bản mới cần đọc lại",justification="Nội dung đã đổi",estimate=2500)
+                    posts=self.watch_posts(page)
+                    page.get_by_role("button",name="Duyệt nội bộ",exact=True).click()
+                    expect(page.locator("#conflict-panel")).to_be_visible()
+                    expect(page.locator("#refresh-conflict")).to_be_enabled()
+                    expect(page.locator("#conflict-draft")).to_contain_text(reason)
+                    self.assert_unavailable(page.locator("#decision button[value=approve]"))
+                    page.locator("#refresh-conflict").click()
+                    expect(page.locator("#refresh-conflict")).to_be_enabled()
+                    self.assertEqual(1,len(posts))
+                    self.assertEqual((1,"approve",reason),(posts[0]["version"],posts[0]["action"],posts[0]["reason"]))
+                    saved=self.stored_request(record["id"])
+                    self.assertEqual((state,current["version"],current["version"]),
+                                     (saved["state"],saved["version"],saved["events"]))
+                    if state=="approved":
+                        expect(page.locator("#detail")).to_contain_text("Đã duyệt nội bộ")
+                        self.assert_unavailable(page.locator("#apply-conflict"))
+                        page.locator("#discard-conflict").click()
+                        self.assertEqual(1,len(posts),"Discarding a draft must not execute a decision")
+                    else:
+                        expect(page.locator("#detail")).to_contain_text("Bản mới cần đọc lại")
+                        expect(page.locator("#apply-conflict")).to_be_enabled()
+                        page.locator("#apply-conflict").click()
+                        expect(page.locator("#reason")).to_have_value(reason)
+                        expect(page.locator("#decision button[value=approve]")).to_be_enabled()
+                        self.assertEqual(1,len(posts),"Reviewing a newer revision must not itself approve it")
+                        self.assertEqual("submitted",self.stored_request(record["id"])["state"])
+                        page.get_by_role("button",name="Duyệt nội bộ",exact=True).click()
+                        expect(page.locator("#detail")).to_contain_text("Đã duyệt nội bộ")
+                        self.assertEqual(2,len(posts))
+                        self.assertEqual((3,"approve",reason),(posts[1]["version"],posts[1]["action"],posts[1]["reason"]))
+                        self.assertNotEqual(posts[0]["key"],posts[1]["key"])
+                        saved=self.stored_request(record["id"])
+                        self.assertEqual(("approved",4,4),(saved["state"],saved["version"],saved["events"]))
+
+    def test_create_and_same_version_conflicts_do_not_automatically_rekey(self):
+        with self.chromium() as browser:
+            for kind in ("create","same-version"):
+                with self.subTest(kind=kind), browser.new_context(viewport=VIEWPORTS[0]) as context:
+                    collision=uuid4()
+                    record=self.fixture_request(returned=kind=="same-version",key=collision)
+                    # Force a real idempotency collision, rather than fabricating an HTTP 409.
+                    context.add_init_script("Object.defineProperty(crypto,'randomUUID',{value:()=>"+
+                                            json.dumps(str(collision))+"});")
+                    page=context.new_page()
+                    self.browser_login(page,self.author)
+                    if kind=="same-version":
+                        self.open_record(page,record)
+                    title="Giữ bản xung đột "+kind
+                    self.fill_purchase(page,title)
+                    posts=self.watch_posts(page)
+                    page.get_by_role("button",name="Gửi đề xuất",exact=True).click()
+                    expect(page.locator("#conflict-panel")).to_be_visible()
+                    expect(page.locator("#discard-conflict")).to_be_enabled()
+                    expect(page.locator("#conflict-draft")).to_contain_text(title)
+                    self.assert_unavailable(page.locator("#apply-conflict"))
+                    self.assert_unavailable(page.locator("#purchase button[type=submit]"))
+                    self.assertEqual(1,len(posts))
+                    self.assertEqual(str(collision),posts[0]["key"])
+                    if kind=="same-version":
+                        page.locator("#refresh-conflict").click()
+                        expect(page.locator("#refresh-conflict")).to_be_enabled()
+                        self.assert_unavailable(page.locator("#apply-conflict"))
+                    self.assertEqual(1,len(posts))
+                    saved=self.stored_request(record["id"])
+                    self.assertEqual(record["version"],saved["version"])
+                    self.assertEqual(0,self.db.execute(
+                        "SELECT count(*) AS n FROM material_revisions WHERE title=%s",(title,)).fetchone()["n"])
+
+    def test_recovery_access_changes_and_401_clear_account_state(self):
+        with self.chromium() as browser:
+            for phase in ("acknowledged","conflict"):
+                with self.subTest(phase=phase), browser.new_context(viewport=VIEWPORTS[0]) as context:
+                    # The previous subcase deliberately revoked this membership.
+                    self.db.execute("""INSERT INTO project_members VALUES (%s,%s,%s,'member')
+                        ON CONFLICT (workspace_id,project_id,account_id) DO UPDATE SET role='member'""",
+                                    (self.author["workspace"],self.author["project"],self.author["account"]))
+                    record=self.fixture_request(returned=True) if phase=="conflict" else None
+                    page=context.new_page()
+                    self.browser_login(page,self.author)
+                    if record:
+                        self.open_record(page,record)
+                    title="Bản riêng cần xóa "+phase
+                    self.fill_purchase(page,title)
+                    if record:
+                        self.later_returned_revision(record)
+                    posts=self.watch_posts(page)
+                    responses=[]
+
+                    def revoke_after_outcome(route):
+                        if route.request.method=="POST":
+                            response=route.fetch()
+                            self.assertEqual(409 if phase=="conflict" else 201,response.status)
+                            responses.append(response.json())
+                            self.db.execute("DELETE FROM project_members WHERE account_id=%s",(self.author["account"],))
+                            route.fulfill(response=response)
+                            return
+                        route.continue_()
+
+                    page.route(self.primary+self.path+"**",revoke_after_outcome)
+                    page.get_by_role("button",name="Gửi đề xuất",exact=True).click()
+                    refresh="#refresh-saved" if phase=="acknowledged" else "#reload"
+                    if phase=="acknowledged":
+                        expect(page.locator("#saved-panel")).to_be_visible()
+                    else:
+                        # A known access loss clears private draft/detail content;
+                        # only an authorized project reload may reopen a form.
+                        expect(page.locator("#conflict-panel")).to_be_hidden()
+                        expect(page.locator("#conflict-draft")).to_be_empty()
+                    expect(page.locator(refresh)).to_be_enabled()
+                    self.assert_unavailable(page.locator("#purchase button[type=submit]"))
+                    self.assert_unavailable(page.locator("#apply-conflict"))
+                    self.assert_unavailable(page.locator("#new"))
+                    expect(page.locator("#detail")).to_be_empty()
+                    self.assertEqual(1,len(posts))
+                    if phase=="acknowledged":
+                        expect(page.locator("#saved-message")).to_contain_text("Đã lưu")
+                        self.assertEqual(1,self.stored_request(responses[0]["id"])["events"])
+                    page.locator(refresh).click()
+                    expect(page.locator(refresh)).to_be_enabled()
+                    self.assertEqual(1,len(posts),"An authorization failure must not become a new POST")
+                    self.db.execute("DELETE FROM sandbox_sessions WHERE account_id=%s",(self.author["account"],))
+                    page.locator(refresh).click()
+                    expect(page.locator("#login-panel")).to_be_visible()
+                    expect(page.locator("#workspace")).to_be_hidden()
+                    for private_panel in ("#saved-panel","#conflict-panel","#retry-panel"):
+                        expect(page.locator(private_panel)).to_be_hidden()
+                    for field in ("#title","#justification","#estimate","#reason"):
+                        expect(page.locator(field)).to_have_value("")
+                    expect(page.locator("#conflict-draft")).to_be_empty()
+                    page.locator("#login-name").fill(self.outsider["login"])
+                    page.locator("#login-password").fill(self.outsider["password"])
+                    page.get_by_role("button",name="Đăng nhập",exact=True).click()
+                    expect(page.locator("#workspace")).to_be_visible()
+                    expect(page.locator("#reload")).to_be_enabled()
+                    expect(page.locator("#title")).to_have_value("")
+                    expect(page.locator("body")).not_to_contain_text(title)
 
     def test_current_auth_scope_and_signed_cursor_on_second_listener(self):
         author,manager,outsider=map(self.user,(self.author,self.manager,self.outsider))

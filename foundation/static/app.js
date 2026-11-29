@@ -3,7 +3,7 @@ const $ = id => document.getElementById(id);
 const states = {submitted:"Chờ duyệt", returned:"Đã trả lại", approved:"Đã duyệt nội bộ"};
 const vnd = value => new Intl.NumberFormat("vi-VN",{style:"currency",currency:"VND"}).format(value);
 const date = value => new Intl.DateTimeFormat("vi-VN",{dateStyle:"short",timeStyle:"short",timeZone:"Asia/Ho_Chi_Minh"}).format(new Date(value));
-let selection, projectsAfter, recordsAfter, selected, pending, loading = false;
+let selection, projectsAfter, recordsAfter, selected, operation, loading = false;
 const show = (id, on) => { $(id).hidden = !on; };
 function notice(message="") { $("notice").textContent = message; show("notice", Boolean(message)); }
 function element(tag, text) { const node = document.createElement(tag); node.textContent = text; return node; }
@@ -17,14 +17,35 @@ async function api(path, method="GET", data) {
   }
   return response.json();
 }
+function canApplyConflict() {
+  const op = operation;
+  return op?.phase === "conflict" && op.latest &&
+    op.latest.id === op.intent.data.request &&
+    op.latest.version > op.intent.data.version &&
+    op.latest.actions.includes(op.intent.data.action);
+}
 function controls() {
-  for (const id of ["project","projects-more","logout","reload","more","new","retry"]) {
-    $(id).disabled = loading || (Boolean(pending) && id !== "retry");
-  }
+  const phase = operation?.phase;
+  const navigationLocked = loading || Boolean(operation && phase !== "saved" && phase !== "blocked");
+  for (const id of ["project","projects-more","logout"]) $(id).disabled = navigationLocked;
+  $("reload").disabled = loading || Boolean(operation && phase !== "blocked");
+  $("more").disabled = loading || Boolean(operation);
+  $("new").disabled = loading || Boolean(operation && (phase !== "saved" || operation.accessLost));
+  $("retry").disabled = loading || phase !== "unknown";
+  $("refresh-saved").disabled = loading || phase !== "saved";
+  $("refresh-conflict").disabled = loading || phase !== "conflict" || !operation?.intent.data.request;
+  $("apply-conflict").disabled = loading || !canApplyConflict();
+  $("discard-conflict").disabled = loading || phase !== "conflict";
   for (const node of document.querySelectorAll("form button, form input, form textarea, #records button")) {
-    node.disabled = loading || Boolean(pending);
+    node.disabled = loading || Boolean(operation);
   }
-  show("retry-panel",Boolean(pending) && !loading);
+  show("retry-panel",phase === "unknown" && !loading);
+  show("saved-panel",phase === "saved");
+  show("conflict-panel",phase === "conflict");
+  if (["saved","conflict","blocked"].includes(phase)) {
+    show("purchase",false); show("decision",false);
+  }
+  if (phase === "saved") show("new",!operation.accessLost);
 }
 async function work(action) {
   if (loading) return;
@@ -40,8 +61,15 @@ async function work(action) {
     controls();
   }
 }
+function clearOperation() {
+  operation = undefined;
+  $("conflict-draft").replaceChildren();
+  $("conflict-message").textContent = "";
+  $("saved-message").textContent = "";
+}
 function signout() {
-  selection = selected = pending = projectsAfter = recordsAfter = undefined;
+  selection = selected = projectsAfter = recordsAfter = undefined;
+  clearOperation();
   $("records").replaceChildren();
   $("detail").replaceChildren();
   $("project").replaceChildren(new Option("Chọn dự án",""));
@@ -74,8 +102,8 @@ async function loadProjects() {
   } else if (!selection) notice("Tài khoản chưa có dự án được cấp quyền.");
 }
 async function setProject(path) {
+  clearOperation();
   selection = path;
-  $("purchase").reset(); $("decision").reset();
   display(null);
   $("records").replaceChildren();
   recordsAfter = undefined;
@@ -83,15 +111,7 @@ async function setProject(path) {
   show("project-content",Boolean(path));
   if (path) await records(false);
 }
-async function records(append) {
-  let page;
-  try { page = await api(selection + (append ? "?after="+encodeURIComponent(recordsAfter) : "")); }
-  catch (error) {
-    if (error.status===404) {
-      $("records").replaceChildren(); display(null); show("project-content",false); show("more",false);
-    }
-    throw error;
-  }
+function renderRecords(page, append) {
   if (!append) $("records").replaceChildren();
   for (const row of page.items) {
     const li = element("li","");
@@ -101,27 +121,53 @@ async function records(append) {
     button.setAttribute("aria-current",String(selected?.id===row.id));
     const status = element("span",states[row.state]); status.className = "badge";
     button.append(element("span",row.title),status);
-    button.addEventListener("click",() => { if (!pending) void work(() => loadDetail(row.id,true)); });
+    button.addEventListener("click",() => { if (!operation) void work(() => loadDetail(row.id,true)); });
     li.append(button); $("records").append(li);
   }
   if (!$("records").children.length) $("records").append(element("li","Chưa có hồ sơ."));
   recordsAfter = page.after;
   show("more",Boolean(recordsAfter));
+  controls();
+}
+function unavailable(saved) {
+  selected = recordsAfter = undefined;
+  $("records").replaceChildren(); $("detail").replaceChildren();
+  $("purchase").reset(); $("decision").reset();
+  $("conflict-draft").replaceChildren();
+  $("conflict-message").textContent = "";
+  for (const id of ["detail","purchase","decision","more","new"]) show(id,false);
+  if (saved) {
+    // Keep only the acknowledged receipt and read target, not inaccessible input.
+    operation = {phase:"saved",intent:{path:saved.intent.path},receipt:saved.receipt,accessLost:true};
+    $("saved-message").textContent = "Đã lưu. Hiện không thể truy cập hồ sơ. Hãy kiểm tra quyền hoặc tải lại.";
+  } else {
+    clearOperation();
+    operation = {phase:"blocked"};
+  }
+  controls();
+}
+async function records(append) {
+  try {
+    const page = await api(selection + (append ? "?after="+encodeURIComponent(recordsAfter) : ""));
+    renderRecords(page,append);
+  } catch (error) {
+    if (error.status===403 || error.status===404) unavailable();
+    throw error;
+  }
 }
 async function loadDetail(id, focus = false) {
   try { display(await api(selection+"/"+id)); }
-  catch (error) { if (error.status===404) display(null); throw error; }
+  catch (error) {
+    if (error.status===403 || error.status===404) unavailable();
+    throw error;
+  }
   if (focus) $("detail").querySelector("h2").focus();
 }
-function display(row) {
+function renderDetail(row) {
   selected = row;
   for (const button of $("records").querySelectorAll("button")) button.setAttribute("aria-current",String(button.dataset.id===row?.id));
   const panel = $("detail"); panel.replaceChildren();
   show("detail",Boolean(row)); show("new",Boolean(row));
-  show("decision",Boolean(row?.actions.includes("approve")));
-  show("purchase",!row || row.actions.includes("resubmit"));
-  $("purchase").reset(); $("decision").reset();
-  $("form-title").textContent = row ? "Sửa và nộp lại" : "Lập đề xuất mới";
   if (!row) return;
   const heading = element("h2",row.title); heading.tabIndex=-1;
   panel.append(heading,element("p",states[row.state]+" · Phiên bản "+row.revision+" · "+vnd(row.estimate_vnd)),element("p",row.justification));
@@ -136,31 +182,170 @@ function display(row) {
   }
   if (row.history_truncated) history.append(element("p","Hiển thị 20 lần xử lý gần nhất."));
   panel.append(history);
-  if (row.actions.includes("resubmit")) {
+}
+function initializeForm(row) {
+  $("purchase").reset(); $("decision").reset();
+  show("decision",Boolean(row?.actions.includes("approve")));
+  show("purchase",!row || row.actions.includes("resubmit"));
+  $("form-title").textContent = row ? "Sửa và nộp lại" : "Lập đề xuất mới";
+  if (row?.actions.includes("resubmit")) {
     $("title").value=row.title; $("justification").value=row.justification; $("estimate").value=String(row.estimate_vnd);
   }
 }
-async function sendPending() {
-  const intent = pending;
+function display(row) {
+  renderDetail(row);
+  initializeForm(row);
+  controls();
+}
+function captureDraft(action) {
+  const kind = ["submit","resubmit"].includes(action) ? "purchase" : "decision";
+  const ids = kind === "purchase" ? ["title","justification","estimate"] : ["reason"];
+  return Object.freeze({
+    kind, request:selected?.id, baseVersion:selected?.version,
+    values:Object.freeze(Object.fromEntries(ids.map(id => [id,$(id).value])))
+  });
+}
+function restoreDraft(draft) {
+  for (const [id,value] of Object.entries(draft.values)) $(id).value = value;
+}
+function renderConflictDraft(op) {
+  const panel = $("conflict-draft"); panel.replaceChildren();
+  panel.append(element("h3","Nội dung bạn đã nhập"));
+  if (op.draft.kind === "purchase") {
+    panel.append(element("p",op.draft.values.title),element("p",op.draft.values.justification),
+      element("p","Dự toán: "+op.draft.values.estimate+" VND"));
+  } else panel.append(element("p","Ý kiến xử lý: "+op.draft.values.reason));
+}
+async function refreshConflict() {
+  const op = operation;
+  if (op?.phase !== "conflict") return;
+  op.latest = undefined;
+  controls();
+  if (!op.intent.data.request) {
+    $("conflict-message").textContent = "Mã gửi bị xung đột. Nội dung đã nhập được giữ; hệ thống không tự gửi lại bằng mã khác.";
+    return;
+  }
+  try {
+    const row = await api(op.intent.path+"/"+op.intent.data.request);
+    if (operation !== op) return;
+    op.latest = row;
+    renderDetail(row);
+    $("conflict-message").textContent = canApplyConflict()
+      ? "Hồ sơ đã thay đổi. Nội dung bạn sửa vẫn được giữ. Hãy xem bản mới nhất trước khi dùng lại nội dung đang sửa."
+      : "Không thể áp dụng lần gửi này vào hồ sơ hiện tại. Nội dung đã nhập được giữ; hãy kiểm tra phiên bản và thao tác được phép.";
+  } catch (error) {
+    if (error.status===401) throw error;
+    if (error.status===403 || error.status===404) {
+      unavailable();
+      throw error;
+    }
+    $("conflict-message").textContent = "Chưa tải được hồ sơ mới nhất. Nội dung bạn sửa vẫn được giữ. Hãy thử tải lại trước khi tiếp tục.";
+  }
+  controls();
+}
+function applyConflict() {
+  if (loading || !canApplyConflict()) return;
+  const {draft,latest} = operation;
+  clearOperation();
+  display(latest);
+  restoreDraft(draft);
+  notice("Đã dùng nội dung đang sửa trên bản vừa xem. Kiểm tra lại và chủ động gửi hoặc quyết định.");
+  $(draft.kind === "purchase" ? "title" : "reason").focus();
+}
+async function discardConflict() {
+  if (operation?.phase !== "conflict") return;
+  const latest = operation.latest;
+  clearOperation();
+  if (latest) display(latest);
+  else {
+    // Establish current project access before opening a fresh form.
+    unavailable();
+    await records(false);
+    clearOperation();
+    display(null);
+  }
+  notice("Đã bỏ nội dung đang sửa.");
+}
+async function refreshSaved() {
+  const op = operation;
+  if (op?.phase !== "saved") return;
+  const outcomes = await Promise.allSettled([
+    api(op.intent.path+"/"+op.receipt.id),
+    api(op.intent.path)
+  ]);
+  if (operation !== op) return;
+  const errors = outcomes.filter(result => result.status === "rejected").map(result => result.reason);
+  const expired = errors.find(error => error.status===401);
+  if (expired) throw expired;
+  if (errors.some(error => error.status===403 || error.status===404)) {
+    unavailable(op);
+    return;
+  }
+  if (outcomes[0].status === "fulfilled") renderDetail(outcomes[0].value);
+  if (outcomes[1].status === "fulfilled") renderRecords(outcomes[1].value,false);
+  if (errors.length) {
+    $("saved-message").textContent = "Đã lưu đề xuất. Chưa tải đủ thông tin mới nhất. Hãy tải lại hồ sơ.";
+  } else {
+    const row = outcomes[0].value;
+    clearOperation();
+    display(row);
+    notice("Đã lưu. Đang hiển thị hồ sơ mới nhất.");
+    $("detail").querySelector("h2").focus();
+  }
+  controls();
+}
+async function sendOperation() {
+  const op = operation;
+  if (!op || !["sending","unknown"].includes(op.phase)) return;
+  op.phase = "sending";
+  controls();
   let receipt;
   try {
-    receipt = await api(intent.path,"POST",intent.data);
+    receipt = await api(op.intent.path,"POST",op.intent.data);
+    if (!receipt || typeof receipt.id !== "string" || !states[receipt.state] ||
+        !Number.isInteger(receipt.version) || !Number.isInteger(receipt.revision)) {
+      throw new Error("Chưa xác nhận được kết quả gửi. Hãy thử lại lần gửi.");
+    }
   } catch (error) {
-    if (error.status && error.status < 500) {
-      pending = undefined;
-      if (error.status===409 && selected) await loadDetail(selected.id).catch(() => {});
+    if (error.status===401) throw error;
+    if (error.status===403 || error.status===404) {
+      unavailable();
+      throw error;
+    }
+    if (error.status===409) {
+      op.phase = "conflict";
+      renderConflictDraft(op);
+      await refreshConflict();
+      return;
+    }
+    if ([400,413,405].includes(error.status) && !op.wasUnknown) {
+      const draft = op.draft;
+      clearOperation();
+      initializeForm(selected);
+      restoreDraft(draft);
+    } else {
+      // A later refusal cannot establish that an earlier uncertain attempt rolled back.
+      op.phase = "unknown";
+      op.wasUnknown = true;
     }
     throw error;
   }
-  pending = undefined;
-  notice("Đã lưu "+states[receipt.state].toLowerCase()+".");
-  await records(false);
-  await loadDetail(receipt.id,true);
+  // Acknowledgement is final even if any following read fails.
+  op.phase = "saved";
+  op.receipt = Object.freeze({...receipt});
+  op.draft = undefined;
+  $("purchase").reset(); $("decision").reset();
+  $("saved-message").textContent = "Đã lưu. Đang tải thông tin mới nhất.";
+  controls();
+  await refreshSaved();
 }
 function send(data) {
-  if (pending || loading) return;
-  pending = {path:selection,data:{...data,key:crypto.randomUUID()}};
-  void work(sendPending);
+  if (operation || loading || !selection) return;
+  operation = {
+    phase:"sending", wasUnknown:false, draft:captureDraft(data.action),
+    intent:Object.freeze({path:selection,data:Object.freeze({...data,key:crypto.randomUUID()})})
+  };
+  void work(sendOperation);
 }
 $("login").addEventListener("submit",event => {
   event.preventDefault();
@@ -170,12 +355,26 @@ $("login").addEventListener("submit",event => {
 $("project").addEventListener("change",() => void work(() => setProject($("project").value)));
 $("projects-more").addEventListener("click",() => void work(loadProjects));
 $("more").addEventListener("click",() => void work(() => records(true)));
-$("reload").addEventListener("click",() => void work(async () => { await records(false); if (selected) await loadDetail(selected.id); }));
-$("new").addEventListener("click",() => { display(null); $("title").focus(); });
+$("reload").addEventListener("click",() => void work(async () => {
+  const blocked = operation?.phase === "blocked";
+  if (operation && !blocked) return;
+  await records(false);
+  if (blocked) { clearOperation(); display(null); }
+  else if (selected) await loadDetail(selected.id);
+}));
+$("new").addEventListener("click",() => {
+  if (loading || (operation && (operation.phase !== "saved" || operation.accessLost))) return;
+  clearOperation(); display(null); $("title").focus();
+});
 $("logout").addEventListener("click",() => void work(async () => { await api("/api/session","DELETE"); signout(); }));
-$("retry").addEventListener("click",() => void work(sendPending));
+$("retry").addEventListener("click",() => void work(sendOperation));
+$("refresh-saved").addEventListener("click",() => void work(refreshSaved));
+$("refresh-conflict").addEventListener("click",() => void work(refreshConflict));
+$("apply-conflict").addEventListener("click",applyConflict);
+$("discard-conflict").addEventListener("click",() => void work(discardConflict));
 $("purchase").addEventListener("submit",event => {
   event.preventDefault();
+  if (operation || loading) return;
   const value = Number($("estimate").value);
   if (!Number.isSafeInteger(value) || value < 1) { notice("Dự toán phải là số nguyên VND dương."); return; }
   const changes = {title:$("title").value,justification:$("justification").value,estimate:value};
@@ -183,7 +382,7 @@ $("purchase").addEventListener("submit",event => {
 });
 $("decision").addEventListener("submit",event => {
   event.preventDefault();
-  if (!selected || !event.submitter) return;
+  if (operation || loading || !selected || !event.submitter) return;
   send({action:event.submitter.value,request:selected.id,version:selected.version,reason:$("reason").value});
 });
 void work(async () => {
