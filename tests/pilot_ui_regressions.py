@@ -507,12 +507,35 @@ def exercise(browser, width, height, mobile):
                     supplier_search.press("Enter")
                     expect(supplier_select.get_by_role("option", name="Nhà cung cấp phân trang 001", exact=True)).to_have_count(1)
                     expect(supplier_select).to_have_value(selected_supplier)
+                    supplier_summary = supplier_select.locator("xpath=ancestor::div[contains(@class,'remote-field')]").locator(
+                        ".selected-option-summary")
+                    expect(supplier_summary).to_have_text("Đã chọn: Nhà cung cấp phân trang 075")
+                    expect(supplier_summary).to_be_visible()
                     approved_search = recognition.get_by_label("Tìm bản duyệt", exact=True)
                     approved_search.fill("lựa chọn 061")
                     approved_search.press("Enter")
-                    recognition.get_by_label("Bản duyệt", exact=True).select_option(
-                        value=f"{0x3000 + 61:024x}:1")
-                    expect(recognition.get_by_label("Bản duyệt", exact=True)).to_have_value(f"{0x3000 + 61:024x}:1")
+                    approved_select = recognition.get_by_label("Bản duyệt", exact=True)
+                    approved_select.select_option(value=f"{0x3000 + 61:024x}:1")
+                    expect(approved_select).to_have_value(f"{0x3000 + 61:024x}:1")
+                    approved_summary = approved_select.locator("xpath=ancestor::div[contains(@class,'remote-field')]").locator(
+                        ".selected-option-summary")
+                    expect(approved_summary).to_have_text(re.compile(
+                        r"^Đã chọn: Vật tư lựa chọn 061 · Bản 1 · 900\s*₫$"))
+                    expect(approved_summary).to_be_visible()
+                    for summary in (supplier_summary, approved_summary):
+                        layout = summary.evaluate("""element => {
+                            const range = document.createRange();
+                            range.selectNodeContents(element);
+                            const bounds = element.getBoundingClientRect();
+                            const lines = [...range.getClientRects()];
+                            return {lines: lines.length, fits: lines.every(line =>
+                                line.left >= bounds.left - 1 && line.right <= bounds.right + 1 &&
+                                line.top >= bounds.top - 1 && line.bottom <= bounds.bottom + 1 &&
+                                line.left >= 0 && line.right <= innerWidth)};
+                        }""")
+                        assert layout["lines"] and layout["fits"], (
+                            "The complete selected identity must fit or wrap without clipping", layout)
+                    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
                     recognition.scroll_into_view_if_needed()
                     screenshot("finance-options")
                     recognition.get_by_role("button", name="Ghi nhận nghĩa vụ", exact=True).click()

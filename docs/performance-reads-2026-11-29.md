@@ -55,7 +55,7 @@ Live cursor pagination can reflect intervening edits. Changing due dates or stat
 
 ## Navigation recovery review
 
-The review added deferred-request regressions for three user-visible failures: a completed save reopening an older proposal after another was selected; a failed save losing its pending draft after navigation; and an inaccessible pinned record preventing its otherwise authorized list from loading. The intended behavior is to preserve the latest selection, retain unconfirmed draft values until a write succeeds, and recover the list when a selected record is no longer available. Session/project changes still clear private draft state.
+The review added deferred-request regressions for three user-visible failures: a completed save reopening an older proposal after another was selected; a failed save losing its pending draft after navigation; and an inaccessible pinned record preventing its otherwise authorized list from loading. The fixes preserve the latest selection, retain unconfirmed draft values until a write succeeds, and recover the list when a selected record is no longer available. A confirmed write clears only its own pending draft in the same project/session epoch. Session/project changes still clear private draft state.
 
 ## Measurement and verification
 
@@ -80,6 +80,23 @@ First pages and the historical full-list baseline intentionally return different
 
 That distinction is visible in this run: the inbox's median loopback time still grew with the authorized dataset, reaching about 48 ms at the largest fixture, while response size stayed below 10 KB. The plan's later inbox/read-model or indexing work must be driven by realistic workload and cardinality; the small shared-host measurement is not a latency guarantee. Ordinary sampled pages were below the proposed 100 KB budget, but this change enforces row/input limits rather than a universal serialized-byte ceiling.
 
-Functional verification covers the revised page contract, traversal, filters, cursor scope, option visibility, historical permissions, finance balances and query counts, together with existing workflow/browser regression suites. Final measured results and CI evidence are recorded with the review candidate.
+Functional verification covers the revised page contract, traversal, filters, cursor scope, option visibility, historical permissions, finance balances and query counts, together with existing workflow/browser regression suites.
 
 Review also reproduced a valid Unicode cursor edge: 150-character emoji sort values could exceed the token decoder's size limit when JSON escaped each character. Compact UTF-8 cursor serialization fixes it, with an integration regression traversing the affected supplier pages. This retains signatures and scope checks.
+
+## Verification evidence
+
+The initial review candidate `f38fdf3a1cc7877ccf9be93a1c827716c612d9a8` passed [GitHub Actions run 46247502993](https://github.com/haibui204-dev/cong-truong-crm/actions/runs/46247502993):
+
+| Gate | Observed result |
+|---|---|
+| Existing server, authorization and recovery suite | 25 tests passed |
+| Bounded reads, histories, options, cursors and finance | 8 tests passed |
+| Payment workflow policy | 3 tests passed |
+| JavaScript logic and date handling | 7 tests passed; UI syntax check passed |
+| Complete business browser workflow | Passed at 1440×900 and 390×844 |
+| Focused UI recovery and page navigation | Passed at both viewports, including delayed success/failure and unavailable pinned records |
+
+Browser execution used Chromium `159.0.8154.6` with isolated generated fixtures. The workflow saved synthetic screenshots for visual review. This is desktop Chromium and mobile viewport coverage; physical-device and Safari validation remain outside this evidence.
+
+Screenshot review found that native mobile selects clipped the final characters of long supplier and approval labels. The review refinement adds a wrapping full selected-value summary to remote option controls, so the selected identity remains readable after changing the search. Its focused assertion and the full suites run again on the final review candidate. The current candidate's exact commit, final CI run and review status are recorded in [PR #11](https://github.com/haibui204-dev/cong-truong-crm/pull/11); no production capacity is inferred from these correctness checks.

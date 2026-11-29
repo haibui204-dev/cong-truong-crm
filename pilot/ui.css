@@ -112,6 +112,7 @@ ul, ol { margin: 0; padding-left: 22px; }
 .list-search > button { flex-shrink: 0; }
 .remote-field { min-width: 0; }
 .remote-options { margin-top: 8px; min-width: 0; }
+.selected-option-summary { margin: 0 0 9px; color: var(--green-dark); font-size: 13px; font-weight: 500; line-height: 1.55; white-space: normal; overflow-wrap: anywhere; }
 .remote-search { display: flex; align-items: center; gap: 8px; }
 .remote-search input { flex: 1; min-width: 0; }
 .remote-search button { flex-shrink: 0; font-size: 12px; padding: 8px 10px; }

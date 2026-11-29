@@ -3,7 +3,7 @@ const $=id=>document.getElementById(id);
 const states={todo:"Chưa bắt đầu",doing:"Đang thực hiện",blocked:"Có vướng mắc",done:"Hoàn tất"};
 const timeVN=new Intl.DateTimeFormat("vi-VN",{dateStyle:"short",timeStyle:"short",timeZone:"Asia/Ho_Chi_Minh"});
 let identity=null,projects=[],generation=0,sessionGeneration=0,activeSection="inbox-box";
-let viewProject=null,openedProposal=null,renderedSection=null,inboxTimer,draftScope=0;
+let viewProject=null,openedProposal=null,renderedSection=null,inboxTimer,draftScope=0,remoteFieldSequence=0;
 const pendingForms=new WeakMap(),drafts=new Map(),pages=new Map(),readRequests=new Set();
 const remoteFields=new WeakMap(),openedRecords=new Map();
 const pageLimit=50;
@@ -88,6 +88,7 @@ function restoreDrafts(scope=$("desk")){
     if(optionText&&input.matches("select[data-remote]")&&![...input.options].some(option=>option.value===value))
      input.append(new Option(optionText,value));
     input.value=value;
+    remoteFields.get(input)?.updateSelection();
    }
   }
   const details=form.closest("details");
@@ -449,11 +450,17 @@ function remoteSelect(select,title,path,optionFor,settings={}){
  select.dataset.remote="true";
  const state=settings.state||{cursors:[null],index:0,next:null,q:"",count:0};
  const controls=el("div","");controls.className="remote-options";
+ const selection=el("p","");selection.className="selected-option-summary";selection.id="selected-option-"+(++remoteFieldSequence);
+ select.setAttribute("aria-describedby",[select.getAttribute("aria-describedby"),selection.id].filter(Boolean).join(" "));
+ const updateSelection=()=>{
+  const option=select.selectedOptions[0];selection.hidden=!select.value||!option;
+  selection.textContent=selection.hidden?"":"Đã chọn: "+option.textContent;
+ };
  const searchRow=el("div",""),search=el("input",""),find=el("button","Tìm lựa chọn"),status=el("p","Mở danh sách hoặc tìm lựa chọn."),navigation=el("div","");
  searchRow.className="remote-search";search.type="search";search.maxLength=100;search.placeholder="Tìm lựa chọn…";
  search.setAttribute("aria-label","Tìm "+title.toLocaleLowerCase("vi"));search.value=state.q;
  find.type="button";find.className="button-secondary";status.className="option-status";status.setAttribute("role","status");
- searchRow.append(search,find);controls.append(searchRow,status,navigation);
+ searchRow.append(search,find);controls.append(selection,searchRow,status,navigation);
  let wrapper;
  if(settings.container)settings.container.append(controls);
  else{
@@ -467,6 +474,7 @@ function remoteSelect(select,title,path,optionFor,settings={}){
   if(value&&selected&&!options.some(option=>option.value===value))options.unshift(selected);
   if(settings.placeholder!==false){const blank=new Option("Chọn…","",false,!value);blank.disabled=true;options.unshift(blank);}
   select.replaceChildren(...options);if(value)select.value=value;
+  updateSelection();
   settings.onItems?.(rows);loaded=true;
   status.textContent=rows.length?`${rows.length} lựa chọn trên trang ${state.index+1}.`:"Không có lựa chọn phù hợp. Thử đổi từ khóa.";
   navigation.replaceChildren(pager(state,"Lựa chọn "+title,load));
@@ -493,8 +501,11 @@ function remoteSelect(select,title,path,optionFor,settings={}){
  search.addEventListener("keydown",e=>{if(e.key==="Enter"){e.preventDefault();startQuery().catch(showError);}});
  const ensure=()=>{if(!loaded&&!loading)load().catch(showError);};
  select.addEventListener("focus",ensure);
- const binding={ensure,eager:Boolean(settings.eager),destroy(){
-  sequence++;controller?.abort();select.removeEventListener("focus",ensure);controls.remove();
+ select.addEventListener("change",updateSelection);updateSelection();
+ const binding={ensure,updateSelection,eager:Boolean(settings.eager),destroy(){
+  sequence++;controller?.abort();select.removeEventListener("focus",ensure);select.removeEventListener("change",updateSelection);controls.remove();
+  const descriptions=(select.getAttribute("aria-describedby")||"").split(/\s+/).filter(id=>id&&id!==selection.id);
+  if(descriptions.length)select.setAttribute("aria-describedby",descriptions.join(" "));else select.removeAttribute("aria-describedby");
   if(wrapper){const label=select.closest("label");wrapper.before(label);wrapper.remove();}
   delete select.dataset.remote;remoteFields.delete(select);
  }};
@@ -848,6 +859,7 @@ function renderInbox(data){
 }
 function syncNavigation(active){
  if(active)activeSection=active;
+ remoteFields.get($("project"))?.updateSelection();
  const links=[...document.querySelectorAll("[data-section]")];
  const project=currentProject(),restricted=["finance-box","audit-box","intake-box"];
  for(const link of links){
