@@ -50,6 +50,8 @@ def seed(path):
                     (proposal, "A", "site-a", "Vật tư chưa có hạn", "Căn cứ giả", 900))
         con.execute("INSERT INTO proposal_revisions VALUES (?,1,?,?,?,?)",
                     (proposal, "Vật tư chưa có hạn", "Căn cứ giả", 900, 1))
+        con.execute("INSERT INTO proposals VALUES (?,?,?,?,?,?,'draft',1,0)",
+                    ("e" * 24, "A", "pm-a", "Nháp đề xuất của quản lý", "Căn cứ nháp", 1200))
     return passwords
 
 
@@ -186,6 +188,15 @@ def exercise(browser, width, height, mobile):
                     page.get_by_role("button", name="Vật tư chưa có hạn · Chờ duyệt", exact=True).click()
                     proposal_detail = page.locator("#proposal-detail")
                     proposal_detail.get_by_label("Lý do quyết định (bắt buộc)", exact=True).fill("Ý kiến chưa gửi")
+                    # Selecting another proposal is also a view change: keep
+                    # both unsent review text and unsaved author edits by record.
+                    page.get_by_role("button", name="Nháp đề xuất của quản lý · Nháp", exact=True).click()
+                    proposal_detail.get_by_label("Tên đề xuất", exact=True).fill("Nháp đang sửa chưa lưu")
+                    page.get_by_role("button", name="Vật tư chưa có hạn · Chờ duyệt", exact=True).click()
+                    expect(proposal_detail.get_by_label("Lý do quyết định (bắt buộc)", exact=True)).to_have_value("Ý kiến chưa gửi")
+                    page.get_by_role("button", name="Nháp đề xuất của quản lý · Nháp", exact=True).click()
+                    expect(proposal_detail.get_by_label("Tên đề xuất", exact=True)).to_have_value("Nháp đang sửa chưa lưu")
+                    page.get_by_role("button", name="Vật tư chưa có hạn · Chờ duyệt", exact=True).click()
                     section("tasks-box")
                     task = page.locator("#task-000000000000000000000002")
                     task.get_by_label("Trạng thái", exact=True).select_option("blocked")
@@ -199,6 +210,9 @@ def exercise(browser, width, height, mobile):
                     expect(technical_draft).to_have_js_property("open", True)
                     expect(page.locator("#assign-form").get_by_label("Tên việc", exact=True)).to_have_value("Giao việc đang soạn")
                     expect(proposal_detail.get_by_label("Lý do quyết định (bắt buộc)", exact=True)).to_have_value("Ý kiến chưa gửi")
+                    section("proposals-box")
+                    page.get_by_role("button", name="Nháp đề xuất của quản lý · Nháp", exact=True).click()
+                    expect(proposal_detail.get_by_label("Tên đề xuất", exact=True)).to_have_value("Nháp đang sửa chưa lưu")
 
                     # These drafts are temporary and tied to the current project
                     # and session; they must not leak across either boundary.

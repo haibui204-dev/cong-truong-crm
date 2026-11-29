@@ -7,8 +7,8 @@ let viewProject=null,openedProposal=null;
 const pendingForms=new WeakSet(),drafts=new Map();
 function el(tag,text){const e=document.createElement(tag);e.textContent=text;return e;}
 function notice(text=""){ $("notice").textContent=text; }
-function rememberDrafts(){
- for(const form of $("desk").querySelectorAll("form[data-draft-key]")){
+function rememberDrafts(scope=$("desk")){
+ for(const form of scope.querySelectorAll("form[data-draft-key]")){
   const key=form.dataset.draftKey;
   if(pendingForms.has(form)){drafts.delete(key);continue;}
   const values=[...form.querySelectorAll("input[name],textarea[name],select[name]")]
@@ -17,10 +17,9 @@ function rememberDrafts(){
   drafts.set(key,{values,open:form.closest("details")?.open});
  }
 }
-function restoreDrafts(){
- const current=new Set();
- for(const form of $("desk").querySelectorAll("form[data-draft-key]")){
-  const key=form.dataset.draftKey,draft=drafts.get(key);current.add(key);
+function restoreDrafts(scope=$("desk")){
+ for(const form of scope.querySelectorAll("form[data-draft-key]")){
+  const key=form.dataset.draftKey,draft=drafts.get(key);
   if(!draft)continue;
   for(const {name,value} of draft.values){
    const input=form.elements.namedItem(name);
@@ -29,7 +28,8 @@ function restoreDrafts(){
   const details=form.closest("details");
   if(details&&draft.open!==undefined)details.open=draft.open;
  }
- for(const key of drafts.keys())if(!current.has(key))drafts.delete(key);
+ // Keep other record/version drafts until the project or session changes.
+ // Selecting another detail must not discard the unfinished previous record.
 }
 function loadState(text="",retry=false){
  if($("load-state")){$("load-state").textContent=text;$("load-state").hidden=!text;}
@@ -212,6 +212,7 @@ function renderProposals(proposals,project){
 async function openProposal(id,project,reveal=true){
  if(reveal)syncNavigation("proposals-box");
  const request=++detailGeneration, active=generation;
+ rememberDrafts($("proposal-detail"));
  $("proposal-detail").replaceChildren(el("p","Đang tải đề xuất…"));
  let p;
  try{p=await api("/api/proposals/"+id);}
@@ -257,6 +258,7 @@ async function openProposal(id,project,reveal=true){
   }
  }
  $("proposal-detail").replaceChildren(box);
+ restoreDrafts($("proposal-detail"));
 }
 function clearFinance(){
  $("finance-box").hidden=true;
