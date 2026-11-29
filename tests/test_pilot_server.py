@@ -539,6 +539,122 @@ class PilotTests(unittest.TestCase):
         self.assertEqual(len(latest["history"]),1)
         self.assertIn(latest["history"][0]["outcome"],("approved","returned"))
 
+    def commercial_fields(self,kind):
+        return {"kind":kind,"title":"Hồ sơ mẫu "+kind,"due":"2027-04-12","basis":"MAU-HD-GOC",
+                "reference":"MAU-BAN-A","content":"Phạm vi mẫu A","period":"MAU-KY-01",
+                "amount_vnd":300}
+
+    def commercial_change(self,cookie,row,action,**extra):
+        return self.request("PATCH","/api/commercial/"+row["id"],
+                            {"action":action,"reason":"Ý kiến mẫu","version":row["version"],**extra},cookie)
+
+    def test_contract_revision_approval_does_not_change_basis_or_finance(self):
+        pm,a,b=[self.login(u) for u in ("pm-a","site-a","site-b")]
+        path="/api/projects/A/commercial"
+        finance="/api/projects/A/finance"
+        before=self.request("GET",finance,cookie=pm)[1]
+        fields=self.commercial_fields("contract")
+        code,row,_=self.request("POST",path,fields,a)
+        self.assertEqual(code,201)
+        self.assertEqual(self.request("GET","/api/commercial/"+row["id"],cookie=b)[0],404)
+        self.assertEqual(self.commercial_change(a,row,"approve")[0],403)
+        code,returned,_=self.commercial_change(pm,row,"return",reason="Thiếu hạng mục")
+        self.assertEqual(code,200)
+        self.assertIn(row["id"],[r["id"] for r in self.request("GET","/api/inbox",cookie=a)[1]])
+        self.assertEqual(self.commercial_change(a,returned,"resubmit",basis="MAU-HD-KHAC")[0],400)
+        code,revised,_=self.commercial_change(a,returned,"resubmit",reference="MAU-BAN-B",content="Đủ hạng mục")
+        self.assertEqual(code,200)
+        self.assertEqual(self.commercial_change(pm,row,"approve")[0],409)
+        gate=threading.Barrier(2)
+        def approve(_):
+            gate.wait(timeout=3)
+            return self.commercial_change(pm,revised,"approve")[0]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertEqual(sorted(pool.map(approve,range(2))),[200,409])
+        _,readback,_=self.request("GET","/api/commercial/"+row["id"],cookie=a)
+        self.assertEqual((readback["basis"],readback["state"]),("MAU-HD-GOC","approved"))
+        self.assertEqual([v["reference"] for v in readback["history"]],["MAU-BAN-B","MAU-BAN-A"])
+        self.assertEqual([(e["revision"],e["action"],e["reason"]) for e in readback["events"] if e["action"] in ("return","approve")],
+                         [(2,"approve","Ý kiến mẫu"),(1,"return","Thiếu hạng mục")])
+        self.assertEqual(self.request("GET",finance,cookie=pm)[1],before)
+
+    def test_advance_approval_and_completion_leave_financial_totals_unchanged(self):
+        pm,a,fin,dir_,archive,b=[self.login(u) for u in ("pm-a","site-a","finance-a","director-a","archive-a","site-b")]
+        finance="/api/projects/A/finance"
+        before=self.request("GET",finance,cookie=pm)[1]
+        fields=self.commercial_fields("advance")
+        url="/api/projects/A/commercial"
+        self.assertEqual(self.request("POST",url,{**fields,"amount_vnd":True},a)[0],400)
+        _,row,_=self.request("POST",url,fields,a)
+        self.assertEqual(self.request("GET","/api/commercial/"+row["id"],cookie=pm)[0],404)
+        self.assertEqual(self.commercial_change(b,row,"review")[0],404)
+        self.assertEqual(self.commercial_change(dir_,row,"approve")[0],403)
+        self.assertEqual(self.commercial_change(archive,row,"complete")[0],403)
+        _,checked,_=self.commercial_change(fin,row,"review")
+        self.assertEqual(checked["state"],"approval")
+        self.assertEqual(self.commercial_change(fin,checked,"approve")[0],403)
+        _,approved,_=self.commercial_change(dir_,checked,"approve")
+        self.assertEqual(approved["state"],"approved")
+        self.assertEqual(self.request("GET",finance,cookie=pm)[1],before)
+        _,done,_=self.commercial_change(archive,approved,"complete")
+        self.assertEqual(done["state"],"completed")
+        self.assertEqual(self.request("GET",finance,cookie=pm)[1],before)
+
+    def test_settlement_links_only_approved_acceptance_revision_and_keeps_replacement(self):
+        pm,a,fin,dir_,archive,b=[self.login(u) for u in ("pm-a","site-a","finance-a","director-a","archive-a","site-b")]
+        fields={"title":"Nghiệm thu quyết toán mẫu","category":"acceptance","due":"2027-04-10",
+                "reference":"MAU-NT-V1","scope":"Phạm vi mẫu","evidence":"Bằng chứng A"}
+        url="/api/projects/A/technical"
+        _,v1,_=self.request("POST",url,fields,a)
+        tech="/api/technical/"+v1["id"]
+        _,ret,_=self.request("PATCH",tech,{"version":1,"action":"return","reason":"Bổ sung"},pm)
+        _,v2,_=self.request("PATCH",tech,{**fields,"version":ret["version"],"action":"resubmit",
+                                                   "reference":"MAU-NT-V2"},a)
+        options="/api/projects/A/acceptance-options"
+        self.assertNotIn(v1["id"],[v["id"] for v in self.request("GET",options,cookie=a)[1]])
+        self.assertEqual(self.request("PATCH",tech,{"version":v2["version"],"action":"approve","reason":"Đủ"},pm)[0],200)
+        self.assertIn((v1["id"],2),[(v["id"],v["revision"]) for v in self.request("GET",options,cookie=a)[1]])
+        self.assertEqual(self.request("GET",options,cookie=b)[0],404)
+        # Create approved evidence for the other project with synthetic membership in the test database.
+        with closing(P.db(self.path)) as c,c:
+            c.execute("INSERT INTO technical_cases VALUES(?,?,?,?,?,?,1,2,'approved')",
+                      ("b"*24,"B","site-b","B mẫu","acceptance","2027-04-08"))
+            c.execute("INSERT INTO technical_revisions VALUES(?,1,?,?,?,0)",("b"*24,"MAU-NGOAI","Mẫu","Mẫu"))
+            c.execute("INSERT INTO technical_decisions VALUES(?,1,?,'approved',?,0)",("b"*24,"pm-a","Mẫu"))
+        finance="/api/projects/A/finance"
+        before=self.request("GET",finance,cookie=pm)[1]
+        fields={**self.commercial_fields("settlement"),"technical_id":v1["id"],"technical_revision":2,
+                "invoice_ref":"MAU-INV-01","amount_vnd":1000,"replacement_ref":"MAU-INV-02","replacement_amount":900}
+        route="/api/projects/A/commercial"
+        for changes in ({"technical_revision":1},{"technical_id":"b"*24,"technical_revision":1},
+                        {"replacement_ref":"MAU-INV-01"},{"replacement_amount":0}):
+            self.assertEqual(self.request("POST",route,{**fields,**changes},a)[0],400)
+        code,row,_=self.request("POST",route,fields,a)
+        self.assertEqual(code,201)
+        self.assertEqual(self.request("GET","/api/commercial/"+row["id"],cookie=b)[0],404)
+        _,checked,_=self.commercial_change(fin,row,"review")
+        _,approved,_=self.commercial_change(dir_,checked,"approve")
+        _,done,_=self.commercial_change(archive,approved,"complete")
+        self.assertEqual(done["state"],"completed")
+        _,readback,_=self.request("GET","/api/commercial/"+row["id"],cookie=a)
+        saved=readback["history"][0]
+        self.assertEqual((saved["acceptance"]["id"],saved["acceptance"]["revision"],saved["period"]),
+                         (v1["id"],2,"MAU-KY-01"))
+        self.assertEqual((saved["invoice_ref"],saved["replacement_ref"],saved["review_amount_vnd"]),
+                         ("MAU-INV-01","MAU-INV-02",900))
+        self.assertEqual([v["revision"] for v in self.request("GET",tech,cookie=a)[1]["history"]],[2,1])
+        self.assertEqual(self.request("GET",finance,cookie=pm)[1],before)
+        with closing(P.db(self.path)) as c,c:
+            for table in ("commercial_events","commercial_revisions"):
+                with self.assertRaises(sqlite3.IntegrityError):
+                    c.execute(f"DELETE FROM {table} WHERE dossier=?",(row["id"],))
+        restored=Path(self.temp.name)/"s10-restore.db"
+        B.copy_database(self.path,restored)
+        with closing(P.db(restored)) as c:
+            saved=P.commercial.dossier(c,row["id"],"site-a",None)
+            self.assertEqual(saved["history"][0]["review_amount_vnd"],900)
+            self.assertEqual(saved["events"][0]["action"],"complete")
+
     def test_validation_and_static_entry_point(self):
         status,body,headers=self.request("GET","/")
         self.assertEqual(status,200)

@@ -55,7 +55,7 @@ async function render(selectedProposal){
  if(!project)return;
  const path="/api/projects/"+project.id;
  const manager=project.role==="manager";
- const [tasks,members,audit,proposals,finance,suppliers,travel,correspondence,inbox,intake,cases,technical]=await Promise.all([api(path+"/tasks"),manager?api(path+"/members"):[],manager?api(path+"/audit"):[],api(path+"/proposals"),manager?api(path+"/finance"):null,manager?api(path+"/suppliers"):[],api(path+"/travel"),api(path+"/correspondence"),api("/api/inbox"),manager?api(path+"/intake-samples"):[],api(path+"/payment-cases"),api(path+"/technical")]);
+ const [tasks,members,audit,proposals,finance,suppliers,travel,correspondence,inbox,intake,cases,technical,commercial,acceptance]=await Promise.all([api(path+"/tasks"),manager?api(path+"/members"):[],manager?api(path+"/audit"):[],api(path+"/proposals"),manager?api(path+"/finance"):null,manager?api(path+"/suppliers"):[],api(path+"/travel"),api(path+"/correspondence"),api("/api/inbox"),manager?api(path+"/intake-samples"):[],api(path+"/payment-cases"),api(path+"/technical"),api(path+"/commercial"),api(path+"/acceptance-options")]);
  if(request!==generation)return;
  $("tasks").replaceChildren(...(tasks.length?tasks.map(t=>taskCard(t,project.role)):[el("p","Chưa có công việc.")]));
  if(manager){
@@ -69,7 +69,7 @@ async function render(selectedProposal){
  }
  renderProposals(proposals,project);
  if(manager)renderFinance(finance,suppliers,project);
- renderOffice(travel,correspondence,project,members);renderInbox(inbox);renderIntake(intake);renderCases(cases,project);renderTechnical(technical,project);
+ renderOffice(travel,correspondence,project,members);renderInbox(inbox);renderIntake(intake);renderCases(cases,project);renderTechnical(technical,project);renderCommercial(commercial,acceptance,project);
  if(selectedProposal && proposals.some(p=>p.id===selectedProposal))await openProposal(selectedProposal,project);
 }
 const proposalStates={draft:"Nháp",submitted:"Chờ duyệt",returned:"Trả bổ sung",approved:"Đã duyệt"};
@@ -242,6 +242,8 @@ function clearOffice(){
  $("office-box").hidden=true;
  $("office").replaceChildren();
  $("inbox").replaceChildren();
+ $("commercial-box").hidden=true;
+ $("commercial").replaceChildren();
  $("technical-box").hidden=true;
  $("technical").replaceChildren();
  $("payment-cases-box").hidden=true;
@@ -333,6 +335,93 @@ function renderTechnical(items,project){
   root.append(card);
  }
 }
+const commercialKind={contract:"Hợp đồng/dự toán",advance:"Tạm ứng",settlement:"Quyết toán/hóa đơn"};
+function commercialState(kind,state){
+ if(state==="review")return kind==="contract"?"Chờ quản lý rà soát":"Chờ kiểm tra tài chính";
+ if(state==="approved")return kind==="contract"?"Đã duyệt nội bộ":kind==="advance"?"Đã duyệt nội bộ · Cần đối soát":"Đã duyệt nội bộ · Chờ xác nhận";
+ if(state==="completed")return kind==="advance"?"Đã xác nhận đối soát hồ sơ":"Đã hoàn tất xét hồ sơ";
+ return {approval:"Chờ duyệt nội bộ",returned:"Trả bổ sung"}[state];
+}
+function commercialAmount(form,label,name,value,required=true){
+ const input=field(form,label,name,"input",value,12);
+ input.type="number";input.min=1;input.max=999999999999;input.step=1;input.required=required;
+}
+function commercialFields(form,kind,options,current={}){
+ field(form,"Mã phiên bản thử","reference","input",current.reference,48);
+ field(form,kind==="contract"?"Phạm vi và điều khoản mẫu":kind==="advance"?"Mục đích tạm ứng mẫu":"Căn cứ quyết toán mẫu",
+  "content","textarea",current.content,1500);
+ if(kind==="contract")return;
+ field(form,"Mã kỳ hoặc mốc thử","period","input",current.period,48);
+ commercialAmount(form,kind==="advance"?"Giá trị tạm ứng mẫu":"Giá trị hóa đơn gốc mẫu","amount_vnd",current.amount_vnd);
+ if(kind==="settlement"){
+  const select=selectField(form,"Bản nghiệm thu đã duyệt","technical",
+   options.map(v=>new Option(v.title+" · Bản "+v.revision+" · "+v.reference,v.id+":"+v.revision)));
+  if(current.acceptance)select.value=current.acceptance.id+":"+current.acceptance.revision;
+  const id=field(form,"Mã hóa đơn thay thế thử","replacement_ref","input",current.replacement_ref,48);
+  id.required=false;
+  field(form,"Mã hóa đơn gốc thử","invoice_ref","input",current.invoice_ref,48);
+  commercialAmount(form,"Giá trị hóa đơn thay thế mẫu","replacement_amount",current.replacement_amount,false);
+ }
+}
+function commercialWire(data){
+ if("amount_vnd" in data)data.amount_vnd=Number(data.amount_vnd);
+ if(data.replacement_amount)data.replacement_amount=Number(data.replacement_amount);
+ if(data.technical){
+  const [id,revision]=data.technical.split(":");data.technical_id=id;data.technical_revision=Number(revision);
+  delete data.technical;
+ }
+ return data;
+}
+function renderCommercial(items,options,project){
+ const root=$("commercial"),base="/api/projects/"+project.id+"/commercial";
+ $("commercial-box").hidden=false;
+ for(const [kind,label] of Object.entries(commercialKind)){
+  if(kind==="settlement"&&!options.length){root.append(el("p","Cần bản nghiệm thu đã duyệt để trình quyết toán/hóa đơn."));continue;}
+  root.append(recordForm("Lập "+label,"Trình "+label,base,x=>commercialWire({...x,kind}),form=>{
+   field(form,"Tên hồ sơ mẫu","title","input",undefined,150);
+   field(form,kind==="contract"?"Mã hợp đồng gốc thử":"Mã căn cứ gốc thử","basis","input",undefined,48);
+   datedField(form,"Hạn hồ sơ mẫu");
+   commercialFields(form,kind,options);
+  },"Đã trình hồ sơ mẫu."));
+ }
+ for(const item of items){
+  const card=el("article","");card.className="task";card.id=item.kind+"-"+item.id;
+  card.append(el("h3",item.title),el("p",commercialKind[item.kind]+" · "+item.due),
+   el("p","Căn cứ gốc: "+item.basis),el("p",commercialState(item.kind,item.state)));
+  if(item.actions.length){
+   const form=el("form","");
+   if(item.actions.includes("resubmit"))commercialFields(form,item.kind,options,item.history[0]);
+   else field(form,"Ý kiến xử lý nội bộ","reason","textarea",undefined,1000);
+   const labels={resubmit:"Trình lại bản mẫu",return:"Trả bổ sung bản mẫu",review:"Xác nhận kiểm tra tài chính",
+    approve:"Duyệt bản mẫu nội bộ",complete:"Xác nhận hoàn tất hồ sơ mẫu"};
+   for(const action of item.actions){const button=el("button",labels[action]);button.value=action;form.append(button);}
+   form.addEventListener("submit",e=>work(e,async()=>{
+    if(!e.submitter)return;
+    const data=commercialWire(Object.fromEntries(new FormData(form)));
+    try{
+     await api("/api/commercial/"+item.id,"PATCH",{...data,version:item.version,action:e.submitter.value});
+     await render();notice("Đã cập nhật hồ sơ mẫu.");
+    }catch(err){if(err.status===409)await render();throw err;}
+   }));
+   card.append(form);
+  }
+  for(const v of item.history){
+   const d=el("details","");d.open=v.revision===item.revision;
+   d.append(el("summary","Bản "+v.revision+" · "+v.reference),el("p",v.content));
+   if(v.period)d.append(el("p","Kỳ/mốc: "+v.period));
+   if(v.acceptance){
+    d.append(el("p","Nghiệm thu: Bản "+v.acceptance.revision+" · "+v.acceptance.reference),
+      el("p","Hóa đơn gốc: "+v.invoice_ref+" · "+vnd.format(v.amount_vnd)));
+    if(v.replacement_ref)d.append(el("p","Hóa đơn thay thế: "+v.replacement_ref+" · "+vnd.format(v.replacement_amount)));
+    d.append(el("p","Giá trị được xét: "+vnd.format(v.review_amount_vnd)));
+   }else if(v.amount_vnd)d.append(el("p","Giá trị mẫu: "+vnd.format(v.amount_vnd)));
+   for(const event of item.events.filter(e=>e.revision===v.revision))
+    d.append(el("p",commercialState(item.kind,event.state)+" · "+event.actor+" · "+timeVN.format(event.at*1000)+": "+event.reason));
+   card.append(d);
+  }
+  root.append(card);
+ }
+}
 function renderIntake(rows){
  if(!rows.length)return;
  const kinds={settlement:"Thanh quyết toán và hóa đơn",contract:"Hợp đồng hoặc dự toán",
@@ -342,7 +431,7 @@ function renderIntake(rows){
  $("intake-box").hidden=false;
 }
 function renderInbox(rows){
- const labels={task:"Công việc",correspondence:"Công văn",travel:"Đơn công tác",proposal:"Đề xuất vật tư",payment_case:"Hồ sơ thanh toán",technical:"Hồ sơ kỹ thuật"};
+ const labels={task:"Công việc",correspondence:"Công văn",travel:"Đơn công tác",proposal:"Đề xuất vật tư",payment_case:"Hồ sơ thanh toán",technical:"Hồ sơ kỹ thuật",contract:"Hợp đồng/dự toán",advance:"Tạm ứng",settlement:"Quyết toán/hóa đơn"};
  $("inbox").replaceChildren(...(rows.length?rows.map(r=>{
   const li=el("li",""),button=el("button",labels[r.kind]+" · "+r.title+" · "+r.project+
    (r.due?" · "+r.due:" · Chưa có hạn riêng"));

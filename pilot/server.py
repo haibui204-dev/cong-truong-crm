@@ -13,6 +13,7 @@ from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import commercial
 from payment_flow import INITIAL_STATE, ROLE_FOR_STATE, TransitionError, transition
 
 SCHEMA = """
@@ -148,7 +149,7 @@ def digest(password,salt):
 
 def init(path):
     with closing(db(path)) as con, con:
-        con.executescript(SCHEMA)
+        con.executescript(SCHEMA + commercial.SCHEMA)
         if con.execute("SELECT 1 FROM users LIMIT 1").fetchone():
             return {}
         creds = {u: secrets.token_urlsafe(21) for u in DEMO_USERS}
@@ -306,7 +307,7 @@ def inbox(con,uid):
         WHERE author<>:uid AND state='submitted' AND
             EXISTS(SELECT 1 FROM members WHERE project=proposals.project AND user=:uid AND role='manager')
     """,{"uid":uid})
-    return sorted((dict(r) for r in rows),key=lambda r:(r["due"] is None,r["due"] or "",r["kind"],r["id"]))
+    return sorted([*(dict(r) for r in rows),*commercial.inbox_rows(con,uid)],key=lambda r:(r["due"] is None,r["due"] or "",r["kind"],r["id"]))
 
 def case_roles(con,project,uid):
     return {r["role"] for r in con.execute("SELECT role FROM payment_roles WHERE project=? AND user=?",(project,uid))}
@@ -419,7 +420,7 @@ class Handler(BaseHTTPRequestHandler):
                 result=self.route(con,method,self.path)
             # Commit persistence before reporting success.
             return self.reply(*result)
-        except Denied as e:
+        except (Denied,commercial.Error) as e:
             return self.reply(e.status,{"error":e.message})
         except sqlite3.OperationalError:
             return self.reply(503,{"error":"Dữ liệu tạm bận; thử lại."})
@@ -449,6 +450,23 @@ class Handler(BaseHTTPRequestHandler):
         if method=="GET" and path=="/api/projects":
             rows=con.execute("SELECT projects.id,projects.name,members.role FROM projects JOIN members ON projects.id=members.project WHERE members.user=? ORDER BY projects.id",(uid,))
             return ok(200,[dict(r) for r in rows])
+        m=re.fullmatch(r"/api/projects/([A-Z])/(commercial|acceptance-options)",path)
+        if m and method in ("GET","POST"):
+            project,resource=m.groups()
+            con.execute("BEGIN IMMEDIATE" if method=="POST" else "BEGIN")
+            role=member(con,uid,project)
+            if resource=="acceptance-options" and method=="GET":
+                return ok(200,commercial.accessible_technical(con,project,uid,role))
+            if resource=="commercial":
+                if method=="GET":
+                    return ok(200,commercial.list_cases(con,project,role,uid))
+                return ok(201,commercial.create(con,project,role,uid,self.read_json()))
+        m=re.fullmatch(r"/api/commercial/([a-f0-9]{24})",path)
+        if m and method in ("GET","PATCH"):
+            data=self.read_json() if method=="PATCH" else None
+            con.execute("BEGIN IMMEDIATE" if data is not None else "BEGIN")
+            return ok(200,commercial.dossier(con,m[1],uid,data))
+
         m=re.fullmatch(r"/api/projects/([A-Z])/technical",path)
         if m and method in ("GET","POST"):
             project=m[1]
