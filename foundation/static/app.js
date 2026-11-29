@@ -24,7 +24,7 @@ function controls() {
   for (const node of document.querySelectorAll("form button, form input, form textarea, #records button")) {
     node.disabled = loading || Boolean(pending);
   }
-  show("retry-panel",Boolean(pending));
+  show("retry-panel",Boolean(pending) && !loading);
 }
 async function work(action) {
   if (loading) return;
