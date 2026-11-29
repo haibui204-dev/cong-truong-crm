@@ -396,6 +396,8 @@ class Handler(BaseHTTPRequestHandler):
             raise Denied(413,"Dữ liệu gửi vượt giới hạn hoặc trống.")
         try:
             value=json.loads(self.rfile.read(size))
+            # Reject unpaired surrogates in strings or keys before hashing or storage.
+            json.dumps(value,ensure_ascii=False).encode("utf-8")
         except (ValueError,UnicodeError,RecursionError):
             bad("JSON không hợp lệ.")
         if not isinstance(value,dict):
@@ -455,14 +457,18 @@ class Handler(BaseHTTPRequestHandler):
         m=re.fullmatch(r"/api/projects/([A-Z])/(commercial|acceptance-options)",path)
         if m and method in ("GET","POST"):
             project,resource=m.groups()
+            if method=="POST" and resource=="commercial":
+                member(con,uid,project)
+                data=self.read_json()  # Never wait for network input while holding the writer lock.
             con.execute("BEGIN IMMEDIATE" if method=="POST" else "BEGIN")
+            # Recheck access inside the transaction after a potentially slow body read.
             role=member(con,uid,project)
             if resource=="acceptance-options" and method=="GET":
                 return ok(200,commercial.accessible_technical(con,project,uid,role))
             if resource=="commercial":
                 if method=="GET":
                     return ok(200,commercial.list_cases(con,project,role,uid))
-                return ok(201,commercial.create(con,project,role,uid,self.read_json()))
+                return ok(201,commercial.create(con,project,role,uid,data))
         m=re.fullmatch(r"/api/commercial/([a-f0-9]{24})",path)
         if m and method in ("GET","PATCH"):
             data=self.read_json() if method=="PATCH" else None

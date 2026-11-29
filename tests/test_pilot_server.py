@@ -5,6 +5,7 @@ import http.client
 import importlib.util
 import json
 from pathlib import Path
+import socket
 import sys
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'pilot'))
@@ -68,6 +69,31 @@ class PilotTests(unittest.TestCase):
         self.assertEqual(self.request("GET","/api/me",cookie=cookie)[1]["user"],"pm-a")
         self.assertEqual(self.request("POST","/api/logout",{},cookie)[0],200)
         self.assertEqual(self.request("GET","/api/me",cookie=cookie)[0],401)
+
+    def test_json_rejects_unpaired_surrogates_and_accepts_vietnamese_and_emoji(self):
+        for fields in ({"user":"pm-a","password":"\ud800"},
+                       {"user":"\udfff","password":"synthetic"},
+                       {"user":"pm-a","password":"synthetic","\ud800":"invalid key"}):
+            with self.subTest(fields=repr(fields)):
+                self.assertEqual(self.request("POST","/api/login",fields)[0],400)
+
+        manager=self.login("pm-a")
+        path="/api/projects/A/tasks"
+        before=len(self.request("GET",path,cookie=manager)[1])
+        fields={"title":"Kiểm tra công trình 🏗️ — thử nghiệm","scope":"Đủ phạm vi mẫu",
+                "acceptance":"Biên bản đạt ✅","due":"2027-01-07","assignee":"site-a"}
+        for invalid in ({**fields,"title":"Hồ sơ \ud800"},
+                        {**fields,"scope":"Nội dung \udfff"},
+                        {**fields,"extra":{"\udfff":"invalid nested key"}}):
+            with self.subTest(fields=repr(invalid)):
+                self.assertEqual(self.request("POST",path,invalid,manager)[0],400)
+        self.assertEqual(len(self.request("GET",path,cookie=manager)[1]),before)
+
+        # The HTTP helper escapes emoji as paired surrogates; valid pairs must survive.
+        status,task,_=self.request("POST",path,fields,manager)
+        self.assertEqual(status,201)
+        stored=self.request("GET","/api/tasks/"+task["id"],cookie=manager)[1]
+        self.assertEqual((stored["title"],stored["acceptance"]),(fields["title"],fields["acceptance"]))
 
     def test_membership_on_lists_objects_and_audit(self):
         a,b=self.login("pm-a"),self.login("site-b")
@@ -591,6 +617,51 @@ class PilotTests(unittest.TestCase):
     def commercial_change(self,cookie,row,action,**extra):
         return self.request("PATCH","/api/commercial/"+row["id"],
                             {"action":action,"reason":"Ý kiến mẫu","version":row["version"],**extra},cookie)
+
+    def test_incomplete_commercial_body_does_not_hold_database_write_lock(self):
+        author,outside=self.login("site-a"),self.login("site-b")
+        path="/api/projects/A/commercial"
+        self.assertEqual(self.request("POST",path,{},outside)[0],404)
+        self.assertEqual(self.request("POST",path,{})[0],401)
+        body=json.dumps(self.commercial_fields("contract")).encode()
+        reading_body=threading.Event()
+
+        class ProbeHandler(P.Handler):
+            def read_json(self):
+                if self.path==path:
+                    reading_body.set()
+                return super().read_json()
+
+        with P.Sandbox(self.path) as other:
+            other.RequestHandlerClass=ProbeHandler
+            thread=threading.Thread(target=other.serve_forever,daemon=True)
+            thread.start()
+            try:
+                with socket.create_connection(("127.0.0.1",other.server_port),timeout=2) as client:
+                    headers=(f"POST {path} HTTP/1.0\r\nHost: 127.0.0.1:{other.server_port}\r\n"
+                             f"Cookie: {author}\r\nContent-Type: application/json\r\n"
+                             f"Content-Length: {len(body)}\r\n\r\n").encode()
+                    client.sendall(headers+body[:1])
+                    self.assertTrue(reading_body.wait(timeout=2))
+                    lock_error=None
+                    try:
+                        with closing(sqlite3.connect(self.path,timeout=.2)) as writer, writer:
+                            writer.execute("BEGIN IMMEDIATE")
+                            writer.execute("UPDATE projects SET name=name WHERE id='B'")
+                    except sqlite3.OperationalError as exc:
+                        lock_error=str(exc)
+                    finally:
+                        # Finish the one bounded slow-body request even if the assertion will fail.
+                        client.sendall(body[1:])
+                    response=http.client.HTTPResponse(client)
+                    response.begin()
+                    result=json.loads(response.read())
+                    self.assertIsNone(lock_error,"Incomplete body blocked an unrelated write: "+str(lock_error))
+                    self.assertEqual((response.status,result["state"]),(201,"review"))
+                    self.assertEqual(result["history"][0]["reference"],"MAU-BAN-A")
+            finally:
+                other.shutdown()
+                thread.join(timeout=3)
 
     def test_contract_revision_approval_does_not_change_basis_or_finance(self):
         pm,a,b=[self.login(u) for u in ("pm-a","site-a","site-b")]
