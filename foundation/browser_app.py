@@ -1,0 +1,309 @@
+"""Loopback-only WSGI adapter for the synthetic PostgreSQL slice."""
+from base64 import urlsafe_b64encode, urlsafe_b64decode
+from contextlib import closing
+from hashlib import scrypt, sha256
+from hmac import compare_digest, digest
+import json
+from pathlib import Path
+import re
+from secrets import token_urlsafe
+from urllib.parse import parse_qs
+from uuid import UUID
+
+import psycopg
+from psycopg import sql
+from psycopg.rows import dict_row
+
+from .material_requests import MaterialError, Scope, command, list_requests
+
+STATIC = Path(__file__).with_name("static")
+COOKIE = "crm_sandbox"
+TTL = 3600
+MAX_BODY = 8192
+ROOT = r"/api/workspaces/([^/]+)/projects/([^/]+)/materials"
+MESSAGES = {
+    400: "Kiểm tra lại dữ liệu nhập.",
+    401: "Vui lòng đăng nhập bằng tài khoản thử nghiệm.",
+    403: "Bạn không có quyền thực hiện thao tác này.",
+    404: "Không tìm thấy hồ sơ hoặc dự án.",
+    405: "Thao tác không được hỗ trợ.",
+    409: "Hồ sơ đã thay đổi hoặc mã gửi đã được dùng. Hãy tải lại.",
+    413: "Dữ liệu gửi vượt giới hạn.",
+    503: "Hệ thống tạm bận. Bạn có thể thử lại.",
+}
+STATUS = {200:"OK", 201:"Created", 400:"Bad Request", 401:"Unauthorized", 403:"Forbidden",
+          404:"Not Found", 405:"Method Not Allowed", 409:"Conflict", 413:"Payload Too Large",
+          503:"Service Unavailable"}
+
+
+def password_verifier(password, salt):
+    return scrypt(password.encode("utf-8"), salt=bytes(salt), n=2**14, r=8, p=1, dklen=32)
+
+
+def uuid(value):
+    try:
+        if not isinstance(value, str) or len(value) != 36:
+            raise ValueError
+        result = UUID(value)
+        if str(result) != value:
+            raise ValueError
+        return result
+    except ValueError as error:
+        raise MaterialError(400, "Invalid ID") from error
+
+
+def no_duplicate_fields(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate JSON fields")
+    return result
+
+
+def body(env):
+    if env.get("CONTENT_TYPE", "").split(";")[0].strip() != "application/json":
+        raise MaterialError(400, "JSON required")
+    size = env.get("CONTENT_LENGTH") or ""
+    if not re.fullmatch(r"[0-9]{1,8}", size):
+        raise MaterialError(400, "Content length required")
+    size = int(size)
+    if size > MAX_BODY:
+        raise MaterialError(413, "Too large")
+    try:
+        record = json.loads(env["wsgi.input"].read(size).decode("utf-8"),
+                            object_pairs_hook=no_duplicate_fields)
+        if not isinstance(record, dict):
+            raise ValueError
+        return record
+    except (ValueError, RecursionError) as error:
+        raise MaterialError(400, "Invalid JSON") from error
+
+
+def json_default(value):
+    if isinstance(value, UUID):
+        return str(value)
+    return value.isoformat()
+
+
+class App:
+    def __init__(self, dsn, schema, origin, cursor_key):
+        if not re.fullmatch(r"crm_(?:sandbox|test)_[a-z0-9_]{1,40}", schema):
+            raise ValueError("Use a dedicated synthetic schema")
+        if not re.fullmatch(r"http://127\.0\.0\.1:[0-9]{1,5}", origin) or len(cursor_key) < 32:
+            raise ValueError("Use an explicit loopback origin and shared signing key")
+        self.dsn, self.schema = dsn, schema
+        self.origin, self.host, self.cursor_key = origin, origin.removeprefix("http://"), cursor_key
+
+    def connect(self):
+        db = psycopg.connect(self.dsn, autocommit=True, connect_timeout=3, row_factory=dict_row,
+                             options="-c statement_timeout=5000 -c lock_timeout=2000")
+        try:
+            db.execute(sql.SQL("SET search_path TO {},pg_catalog").format(sql.Identifier(self.schema)))
+        except Exception:
+            db.close()
+            raise
+        return db
+
+    def __call__(self, env, respond):
+        headers = [("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"),
+                   ("Referrer-Policy", "no-referrer"),
+                   ("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; "
+                    "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")]
+        mime = "application/json; charset=utf-8"
+        try:
+            if env.get("HTTP_HOST") != self.host:
+                raise MaterialError(403, "Unexpected host")
+            method, path = env["REQUEST_METHOD"], env["PATH_INFO"]
+            if len(path) > 300 or len(env.get("QUERY_STRING", "")) > 1024:
+                raise MaterialError(400, "URI too long")
+            asset = {"/":("index.html","text/html"), "/app.js":("app.js","text/javascript"),
+                     "/style.css":("style.css","text/css")}.get(path)
+            if asset and method == "GET":
+                filename, media = asset
+                status, payload, mime = 200, (STATIC / filename).read_bytes(), media + "; charset=utf-8"
+            else:
+                if method in {"POST", "DELETE"} and env.get("HTTP_ORIGIN") != self.origin:
+                    raise MaterialError(403, "Unexpected origin")
+                status, result, extra = self.api(env, method, path)
+                headers += extra
+                payload = json.dumps(result, ensure_ascii=False, default=json_default).encode()
+        except MaterialError as error:
+            status = error.status
+            payload = json.dumps({"message":MESSAGES[status]}, ensure_ascii=False).encode()
+        except (psycopg.OperationalError, psycopg.errors.QueryCanceled, psycopg.errors.LockNotAvailable):
+            status = 503
+            payload = json.dumps({"message":MESSAGES[status]}, ensure_ascii=False).encode()
+        respond(f"{status} {STATUS[status]}", headers + [("Content-Type",mime),("Content-Length",str(len(payload)))])
+        return [payload]
+
+    def token_hash(self, env):
+        m = re.search(rf"(?:^|;\s*){COOKIE}=([A-Za-z0-9_-]{{43}})(?=;|$)",
+                      env.get("HTTP_COOKIE",""))
+        return sha256(m[1].encode()).digest() if m else None
+
+    def set_cookie(self, token="", age=0):
+        # Deliberately HTTP loopback only. Production needs HTTPS and Secure cookies.
+        return [("Set-Cookie",f"{COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={age}")]
+
+    def login(self, db, env):
+        record = body(env)
+        if set(record) != {"login","password"}:
+            raise MaterialError(400,"Invalid login payload")
+        login, password = record["login"], record["password"]
+        if not isinstance(login,str) or not re.fullmatch(r"[a-z0-9_-]{1,40}",login):
+            raise MaterialError(401,"Login failed")
+        if not isinstance(password,str) or not 1 <= len(password) <= 128:
+            raise MaterialError(401,"Login failed")
+        try:
+            password.encode("utf-8")
+        except UnicodeEncodeError as error:
+            raise MaterialError(401,"Login failed") from error
+        row = db.execute("SELECT account_id,salt,verifier FROM sandbox_credentials WHERE login=%s AND enabled",
+                         (login,)).fetchone()
+        check = password_verifier(password, row["salt"] if row else b"\0"*16)
+        if not compare_digest(check, bytes(row["verifier"]) if row else b"\0"*32) or not row:
+            raise MaterialError(401,"Login failed")
+        token = token_urlsafe(32)
+        db.execute("""INSERT INTO sandbox_sessions VALUES (%s,%s,clock_timestamp()+make_interval(secs=>%s))
+            ON CONFLICT (account_id) DO UPDATE SET token_hash=EXCLUDED.token_hash, expires_at=EXCLUDED.expires_at""",
+                   (row["account_id"],sha256(token.encode()).digest(),TTL))
+        return 200, {"ok":True}, self.set_cookie(token,TTL)
+
+    def identity(self, db, env):
+        row = db.execute("""SELECT c.account_id AS id,c.display_name FROM sandbox_sessions s
+            JOIN sandbox_credentials c USING (account_id) WHERE s.token_hash=%s AND c.enabled
+            AND s.expires_at > clock_timestamp()""", (self.token_hash(env),)).fetchone()
+        if not row:
+            raise MaterialError(401,"Session required")
+        return row
+
+    def cursor(self, binding, anchor=None, token=None, size=16):
+        binding = binding.encode()
+        if token is None:
+            if anchor is None:
+                return None
+            return urlsafe_b64encode(anchor + digest(self.cursor_key,binding+anchor,"sha256")).decode().rstrip("=")
+        encoded_size = ((size + 32) * 8 + 5) // 6
+        if not re.fullmatch(r"[A-Za-z0-9_-]{"+str(encoded_size)+r"}",token):
+            raise MaterialError(400,"Invalid cursor")
+        raw = urlsafe_b64decode(token + "=" * (-len(token)%4))
+        if not compare_digest(raw[size:], digest(self.cursor_key,binding+raw[:size],"sha256")):
+            raise MaterialError(400,"Invalid cursor")
+        return raw[:size]
+
+    def api(self, env, method, path):
+        query = env.get("QUERY_STRING","")
+        if path != "/api/projects" and not re.fullmatch(ROOT, path) and query:
+            raise MaterialError(400,"Unexpected query")
+        with closing(self.connect()) as db:
+            if path == "/api/session" and method == "POST":
+                return self.login(db,env)
+            if path == "/api/session" and method == "DELETE":
+                db.execute("DELETE FROM sandbox_sessions WHERE token_hash=%s",(self.token_hash(env),))
+                return 200,{"ok":True},self.set_cookie()
+            identity = self.identity(db,env)
+            if path == "/api/session" and method == "GET":
+                result = identity
+            elif path == "/api/projects" and method == "GET":
+                # Discover at most 50 per page; never silently truncate accessible projects.
+                try:
+                    parts = parse_qs(query,keep_blank_values=True,max_num_fields=2)
+                except ValueError as error:
+                    raise MaterialError(400,"Invalid project page") from error
+                if set(parts) not in (set(),{"after"}) or any(len(v)!=1 for v in parts.values()):
+                    raise MaterialError(400,"Invalid project page")
+                anchor = parts.get("after",[None])[0]
+                args = (identity["id"],)
+                where = ""
+                if anchor is not None:
+                    raw = self.cursor(f"projects/{identity['id']}/50/",token=anchor,size=32)
+                    args += (UUID(bytes=raw[:16]), UUID(bytes=raw[16:]))
+                    where = " AND (p.workspace_id,p.id)>(%s,%s)"
+                rows = db.execute("""SELECT p.workspace_id,p.id,p.name,m.role FROM project_members m
+                    JOIN projects p ON (p.workspace_id,p.id)=(m.workspace_id,m.project_id)
+                    WHERE m.account_id=%s""" + where + " ORDER BY p.workspace_id,p.id LIMIT 51",args).fetchall()
+                next_key = rows[49]["workspace_id"].bytes + rows[49]["id"].bytes if len(rows)>50 else None
+                result = {"items":rows[:50],"after":self.cursor(f"projects/{identity['id']}/50/",anchor=next_key)}
+            elif match := re.fullmatch(ROOT,path):
+                scope = Scope(uuid(match[1]),uuid(match[2]),identity["id"])
+                if method == "POST":
+                    if query:
+                        raise MaterialError(400,"Unexpected query")
+                    return self.execute(db,scope,env)
+                if method != "GET":
+                    raise MaterialError(405,"Unsupported")
+                try:
+                    fields = parse_qs(query,keep_blank_values=True,max_num_fields=2)
+                    if set(fields)-{"limit","after"} or any(len(v)!=1 for v in fields.values()):
+                        raise ValueError
+                    size = fields.get("limit",["50"])[0]
+                    if not re.fullmatch(r"[0-9]{1,3}",size) or not 1<=int(size)<=100:
+                        raise ValueError
+                    limit = int(size)
+                except ValueError as error:
+                    raise MaterialError(400,"Invalid page") from error
+                token = fields.get("after",[None])[0]
+                binding = f"materials/{scope.workspace}/{scope.project}/{scope.actor}/{limit}/"
+                anchor = UUID(bytes=self.cursor(binding,token=token)) if token is not None else None
+                result = list_requests(db,scope,limit=limit,after=anchor)
+                after = result["after"]
+                result["after"] = self.cursor(binding,anchor=after.bytes if after else None)
+            elif match := re.fullmatch(ROOT+r"/([^/]+)",path):
+                if method != "GET":
+                    raise MaterialError(405,"Unsupported")
+                result = detail(db,Scope(uuid(match[1]),uuid(match[2]),identity["id"]),uuid(match[3]))
+            else:
+                raise MaterialError(404,"Unknown page")
+        return 200, result, []
+
+    def execute(self, db, scope, env):
+        record = body(env)
+        action = record.get("action")
+        submit = {"title","justification","estimate"}
+        target = {"request","version"}
+        if action == "submit":
+            required = submit
+        elif action == "resubmit":
+            required = submit | target
+        elif action in ("approve","return"):
+            required = target | {"reason"}
+        else:
+            raise MaterialError(400,"Unknown action")
+        if set(record) != required | {"action","key"}:
+            raise MaterialError(400,"Unexpected fields")
+        record["key"] = uuid(record["key"])
+        if "request" in record:
+            record["request"] = uuid(record["request"])
+        result = command(db,scope,**record)
+        return (201 if action=="submit" else 200),result,[]
+
+
+def detail(db, scope, request):
+    # One snapshot, at most 20 immutable events plus continuation indication.
+    with db.transaction():
+        db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        match = db.execute("""SELECT r.id,r.author_id,r.state,r.version,r.revision,v.title,v.justification,v.estimate_vnd,
+            m.role
+            FROM material_requests r JOIN project_members m
+                ON (m.workspace_id,m.project_id)=(r.workspace_id,r.project_id)
+            JOIN material_revisions v ON (v.workspace_id,v.project_id,v.request_id,v.revision)
+                =(r.workspace_id,r.project_id,r.id,r.revision)
+            WHERE r.workspace_id=%s AND r.project_id=%s AND r.id=%s AND m.account_id=%s
+            AND (m.role='manager' OR r.author_id=m.account_id)""",
+                           (scope.workspace,scope.project,request,scope.actor)).fetchone()
+        if match is None:
+            raise MaterialError(404,"Unknown request")
+        own = match.pop("author_id")==scope.actor
+        role = match.pop("role")
+        match["actions"] = (["resubmit"] if own and match["state"]=="returned" else
+                            ["approve","return"] if not own and role=="manager" and match["state"]=="submitted" else [])
+        rows = db.execute("""SELECT e.version,e.revision,e.state,e.reason,e.occurred_at,e.policy_version,
+            COALESCE(c.display_name,'Tài khoản cũ') AS actor,
+            v.title,v.justification,v.estimate_vnd FROM material_events e JOIN material_revisions v
+            ON (v.workspace_id,v.project_id,v.request_id,v.revision)
+              =(e.workspace_id,e.project_id,e.request_id,e.revision)
+            LEFT JOIN sandbox_credentials c ON c.account_id=e.actor_id
+            WHERE e.workspace_id=%s AND e.project_id=%s AND e.request_id=%s
+            ORDER BY e.version DESC LIMIT 21""",(scope.workspace,scope.project,request)).fetchall()
+        match["history"] = rows[:20]
+        match["history_truncated"] = len(rows)>20
+        return match

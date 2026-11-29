@@ -2,6 +2,8 @@
 from hashlib import sha256
 from pathlib import Path
 
+from psycopg.rows import tuple_row
+
 MIGRATIONS = Path(__file__).with_name("migrations")
 
 
@@ -14,7 +16,8 @@ def apply(connection, directory=MIGRATIONS):
         connection.execute("""CREATE TABLE IF NOT EXISTS schema_migrations (
             name text PRIMARY KEY, sha256 text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now()
         )""")
-        applied = dict(connection.execute("SELECT name, sha256 FROM schema_migrations").fetchall())
+        with connection.cursor(row_factory=tuple_row) as cursor:
+            applied = dict(cursor.execute("SELECT name, sha256 FROM schema_migrations").fetchall())
         paths = sorted(directory.glob("[0-9][0-9][0-9]_*.sql"))
         if set(applied) - {path.name for path in paths}:
             raise RuntimeError("Unknown previously applied migration")

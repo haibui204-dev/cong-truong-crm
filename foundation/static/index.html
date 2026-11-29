@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Đề xuất mua vật tư · Công Trường CRM</title>
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header><strong>Công Trường CRM</strong><span class="tag">Môi trường giả lập</span></header>
+<main>
+  <div class="intro"><p class="overline">VẬT TƯ / MUA HÀNG</p><h1>Đề xuất mua vật tư</h1><p>Duyệt nội bộ. Không xuất kho, không ghi công nợ và không thanh toán.</p></div>
+  <p id="notice" role="status" aria-live="polite" hidden></p>
+  <section id="login-panel" class="card narrow">
+    <h2>Đăng nhập</h2>
+    <p>Dùng tài khoản được cấp cho môi trường thử nghiệm.</p>
+    <form id="login">
+      <label>Tài khoản<input id="login-name" name="login" required maxlength="40" autocomplete="username"></label>
+      <label>Mật khẩu<input id="login-password" name="password" type="password" maxlength="128" required autocomplete="current-password"></label>
+      <button type="submit" class="primary">Đăng nhập</button>
+    </form>
+  </section>
+  <section id="workspace" hidden>
+    <div class="card toolbar">
+      <label>Dự án<select id="project"><option value="">Chọn dự án</option></select></label>
+      <button id="projects-more" type="button" hidden>Thêm dự án</button>
+      <div class="account"><span id="account"></span><button id="logout" type="button">Đăng xuất</button></div>
+    </div>
+    <div id="project-content" hidden>
+      <div class="columns">
+        <section class="card">
+          <div class="row"><h2>Hồ sơ</h2><button id="reload" type="button">Tải lại</button></div>
+          <ul id="records" aria-label="Danh sách hồ sơ"></ul>
+          <button id="more" type="button" hidden>Tải thêm hồ sơ</button>
+        </section>
+        <section class="card">
+          <div id="detail" hidden></div>
+          <button id="new" type="button" hidden>Quay lại lập đề xuất mới</button>
+          <form id="purchase">
+            <h2 id="form-title">Lập đề xuất mới</h2>
+            <label>Tên đề xuất<input id="title" required maxlength="120"></label>
+            <label>Lý do mua<textarea id="justification" required maxlength="1000"></textarea></label>
+            <label>Dự toán (VND)<input id="estimate" required inputmode="numeric" pattern="[0-9]{1,16}" maxlength="16"></label>
+            <button class="primary" type="submit">Gửi đề xuất</button>
+          </form>
+          <form id="decision" hidden>
+            <label>Ý kiến xử lý<textarea id="reason" required maxlength="1000"></textarea></label>
+            <div class="row"><button type="submit" value="return">Trả lại</button><button class="primary" type="submit" value="approve">Duyệt nội bộ</button></div>
+          </form>
+          <div id="retry-panel" hidden class="retry">
+            <p>Chưa xác nhận được kết quả gửi. Thử lại cùng nội dung để không tạo hồ sơ trùng.</p>
+            <button id="retry" type="button">Thử lại lần gửi</button>
+          </div>
+        </section>
+      </div>
+    </div>
+  </section>
+</main>
+</body>
+</html>
