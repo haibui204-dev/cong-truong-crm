@@ -6,12 +6,15 @@ Từ thư mục gốc checkout, dùng Python 3.12 và Node:
 
 ```sh
 python3 -B tests/test_pilot_server.py -v
+python3 -B tests/test_pilot_reads.py -v
 python3 -B tests/test_payment_flow.py -v
 node --test tests/*.test.js
 node --check pilot/ui.js
 ```
 
 Các bài HTTP tạo database giả riêng, kiểm tra phân quyền, lịch sử bất biến, ghi đồng thời, đối soát, khôi phục và vòng trình/trả/trình lại của đề xuất trong hộp việc.
+
+`test_pilot_reads.py` dùng database riêng cho các trang dữ liệu lớn: giới hạn trang, cursor gắn với tài khoản/phạm vi/bộ lọc, quyền sau thu hồi, tìm kiếm không dấu, tổng hộp việc trên mọi trang, lịch sử phân trang và số dư tính từ toàn bộ chứng từ. Bộ này so sánh số câu SELECT ở 100 và 1.000 bản ghi; không dùng thời gian chạy làm cam kết năng lực production.
 
 Kiểm thử trình duyệt cần Playwright và Chromium (CI cài trong môi trường tạm riêng):
 
@@ -22,7 +25,9 @@ python3 -B tests/pilot_ui_regressions.py
 
 `pilot_browser.py` đi qua toàn bộ luồng nghiệp vụ. `pilot_ui_regressions.py` kiểm tra điều hướng từng nghiệp vụ, lọc theo ngày Việt Nam, tìm kiếm không dấu, giữ bản soạn trong cùng công trường, xóa bản soạn khi đổi công trường/đăng xuất, khôi phục sau lỗi tải, hết phiên và phản hồi đến chậm. Hai bộ chạy Chromium desktop 1440×900 và viewport điện thoại 390×844. Đây không phải kiểm thử Safari hoặc thiết bị iPhone thật.
 
-Có thể đặt `CRM_CHROMIUM` thành đường dẫn Chromium đã cài. Đặt `CRM_SCREENSHOTS` thành thư mục tạm để lưu ảnh giao diện giả từ bộ hồi quy; CI đính kèm ảnh trong artifact `crm-ui-screenshots`. Không đưa dữ liệu hay mật khẩu thật vào kiểm thử. Nếu chưa có browser hoặc không tải được, ghi chưa xác minh; kiểm tra cú pháp không thay thế kết quả browser.
+Các hồi quy tải từng nghiệp vụ kiểm tra số request, trang trước/sau, mở hồ sơ ngoài trang đầu trực tiếp từ hộp việc, giữ bản soạn qua đổi trang, tìm lựa chọn ngoài trang đầu và tải chứng từ theo yêu cầu. GET cũ có thể bị hủy khi đổi màn hình; PATCH đã gửi vẫn phải hoàn thành và được đọc lại đúng.
+
+Có thể đặt `CRM_CHROMIUM` thành đường dẫn Chromium đã cài. Đặt `CRM_SCREENSHOTS` thành thư mục tạm để lưu ảnh giao diện giả và ảnh tại bước lỗi của cả hai bộ browser; CI đính kèm ảnh trong artifact `crm-ui-screenshots`. Không lưu trace chứa thông tin đăng nhập. Không đưa dữ liệu hay mật khẩu thật vào kiểm thử. Nếu chưa có browser hoặc không tải được, ghi chưa xác minh; kiểm tra cú pháp không thay thế kết quả browser.
 
 ## Audit backend và đo tải có giới hạn
 

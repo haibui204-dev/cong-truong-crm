@@ -20,6 +20,7 @@ Giao diện bắt đầu tại **Việc của tôi**. Tìm hoặc lọc theo h�
 - [Báo cáo audit và đối chiếu UI FastCons](docs/ui-audit-2026-11-29.md)
 - [Audit backend, dữ liệu và kết quả đo có giới hạn](docs/backend-production-audit-2026-11-29.md)
 - [Kế hoạch production, năng lực tải và vận hành](docs/production-capacity-plan.md)
+- [PROD-02: tải theo nghiệp vụ và phân trang có giới hạn](docs/performance-reads-2026-11-29.md)
 - [Kế hoạch và giới hạn pilot](docs/pilot-delivery-plan.md)
 - [Các luồng Sprint 08–10](docs/sprint-08-10.md)
 - [Lệnh kiểm thử](tests/README.md)

@@ -239,6 +239,8 @@ def run_scale(P, scale, repeats, recorder, budget):
                     for resource in resources:
                         endpoint = "/api/inbox" if resource == "inbox" else "/api/projects/A/" + resource
                         result, body, plans = measure(server, endpoint, cookies["pm-a"], recorder, repeats)
+                        if isinstance(body, dict) and "items" in body and "next_cursor" in body:
+                            raise ValueError("This probe targets the historical full-list API. Use bounded_reads.py for the paginated API, or pass the pinned baseline checkout to --repo.")
                         results["manager_" + resource] = result
                         examples.update(plans)
                         if resource == "finance":

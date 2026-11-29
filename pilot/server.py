@@ -8,12 +8,13 @@ import secrets
 import sqlite3
 import time
 from contextlib import closing
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import commercial
+import read_pages
 from payment_flow import INITIAL_STATE, ROLE_FOR_STATE, TransitionError, transition
 
 SCHEMA = """
@@ -30,6 +31,7 @@ CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, project TEXT NOT NULL R
  old_status TEXT, new_status TEXT NOT NULL, version INTEGER NOT NULL, at INTEGER NOT NULL, UNIQUE(task,version));
 CREATE TABLE IF NOT EXISTS sessions(token BLOB PRIMARY KEY, user TEXT NOT NULL REFERENCES users(id), expires INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS tasks_project ON tasks(project,due);
+CREATE INDEX IF NOT EXISTS tasks_due_page ON tasks(project,due,id);
 CREATE INDEX IF NOT EXISTS audit_project ON audit(project,id);
 CREATE TABLE IF NOT EXISTS proposals(
  id TEXT PRIMARY KEY, project TEXT NOT NULL, author TEXT NOT NULL,
@@ -61,6 +63,7 @@ CREATE TABLE IF NOT EXISTS payment_records(
  actor TEXT NOT NULL REFERENCES users(id), at INTEGER NOT NULL, PRIMARY KEY(project,voucher),
  FOREIGN KEY(project,obligation) REFERENCES obligations(project,id));
 CREATE INDEX IF NOT EXISTS payments_obligation ON payment_records(project,obligation);
+CREATE INDEX IF NOT EXISTS payment_voucher_page ON payment_records(project,obligation,at DESC,voucher);
 CREATE TABLE IF NOT EXISTS travel_requests(
  id TEXT PRIMARY KEY, project TEXT NOT NULL, author TEXT NOT NULL, title TEXT NOT NULL,
  purpose TEXT NOT NULL, due TEXT NOT NULL, submitted_at INTEGER NOT NULL,
@@ -87,6 +90,7 @@ CREATE TABLE IF NOT EXISTS technical_cases(
  state TEXT NOT NULL CHECK(state IN ('submitted','returned','approved')),
  FOREIGN KEY(project,author) REFERENCES members(project,user));
 CREATE INDEX IF NOT EXISTS technical_cases_project ON technical_cases(project,state,due);
+CREATE INDEX IF NOT EXISTS technical_due_page ON technical_cases(project,due,id);
 CREATE TABLE IF NOT EXISTS technical_revisions(
  dossier TEXT NOT NULL REFERENCES technical_cases(id), revision INTEGER NOT NULL CHECK(revision>0),
  reference TEXT NOT NULL, scope TEXT NOT NULL, evidence TEXT NOT NULL, submitted_at INTEGER NOT NULL,
@@ -114,9 +118,11 @@ CREATE TABLE IF NOT EXISTS payment_cases(
   'completed','returned','rejected','cancelled')),version INTEGER NOT NULL CHECK(version>0),
   FOREIGN KEY(project,author) REFERENCES members(project,user));
 CREATE INDEX IF NOT EXISTS payment_cases_project ON payment_cases(project,state,due);
+CREATE INDEX IF NOT EXISTS payment_cases_due_page ON payment_cases(project,due,id);
 CREATE TABLE IF NOT EXISTS payment_case_events(
   claim TEXT NOT NULL REFERENCES payment_cases(id),version INTEGER NOT NULL,actor TEXT NOT NULL REFERENCES users(id),
   old_state TEXT,new_state TEXT NOT NULL,reason TEXT NOT NULL,at INTEGER NOT NULL,PRIMARY KEY(claim,version));
+CREATE INDEX IF NOT EXISTS payment_case_actors ON payment_case_events(claim,actor);
 CREATE TRIGGER IF NOT EXISTS payment_case_event_no_update BEFORE UPDATE ON payment_case_events
   BEGIN SELECT RAISE(ABORT,'Payment case event is immutable'); END;
 CREATE TRIGGER IF NOT EXISTS payment_case_event_no_delete BEFORE DELETE ON payment_case_events
@@ -138,10 +144,14 @@ LIFETIME = 3600
 ASSETS = {"/":("index.html","text/html; charset=utf-8"),"/ui.js":("ui.js","text/javascript; charset=utf-8"),
           "/ui.css":("ui.css","text/css; charset=utf-8"),"/planning.js":("planning.js","text/javascript; charset=utf-8")}
 
+def vietnam_today():
+    return datetime.now(timezone(timedelta(hours=7))).date().isoformat()
+
 def db(path):
     con=sqlite3.connect(path, timeout=5)
     con.row_factory=sqlite3.Row
     con.execute("PRAGMA foreign_keys=ON")
+    con.create_function("search_fold",1,read_pages.folded,deterministic=True)
     return con
 
 def digest(password,salt):
@@ -223,16 +233,19 @@ def require_manager(con,uid,project):
         raise Denied(403,"Chỉ quản lý dự án được ghi nhận và đối soát tiền trong sandbox.")
 
 
-def proposal_view(con, row):
-    revisions=con.execute("""
+def proposal_history(con, rid, page):
+    return page.select(con,"""
         SELECT r.revision,r.title,r.justification,r.amount_vnd,r.submitted_at,
                d.reviewer,d.outcome,d.reason,d.decided_at
         FROM proposal_revisions r LEFT JOIN proposal_decisions d USING(proposal,revision)
-        WHERE r.proposal=? ORDER BY r.revision DESC
-    """,(row["id"],))
-    return {**row,"history":[dict(r) for r in revisions]}
+        WHERE r.proposal=?
+    """,(rid,),(("revision",True),))
 
-def proposal_change(con,row,role,uid,data):
+def proposal_view(con,row,uid,key=None):
+    page=read_pages.Page({},uid,"/api/proposals/"+row["id"]+"/history",key,allowed=())
+    return {**row,**read_pages.history_fields(proposal_history(con,row["id"],page))}
+
+def proposal_change(con,row,role,uid,data,key=None):
     action=data.get("action")
     if not isinstance(action,str) or action not in ("save","submit","return","approve"):
         bad("Hành động không hợp lệ.")
@@ -266,18 +279,9 @@ def proposal_change(con,row,role,uid,data):
             con.execute("INSERT INTO proposal_revisions VALUES(?,?,?,?,?,?)",(pid,revision,title,why,amount,now))
     con.execute("""UPDATE proposals SET title=?,justification=?,amount_vnd=?,state=?,version=?,revision=? WHERE id=?""",
                 (title,why,amount,state,version+1,revision,pid))
-    return proposal_view(con,con.execute("SELECT * FROM proposals WHERE id=?",(pid,)).fetchone())
+    return proposal_view(con,con.execute("SELECT * FROM proposals WHERE id=?",(pid,)).fetchone(),uid,key)
 
-def travel_views(con, uid, project, role):
-    return [dict(r) for r in con.execute("""
-        SELECT t.*,COALESCE(d.outcome,'submitted') AS state,d.reviewer,d.reason,d.at AS decided_at
-        FROM travel_requests t LEFT JOIN travel_decisions d ON d.request=t.id
-        WHERE t.project=? AND (t.author=? OR ?='manager') ORDER BY t.due,t.id
-    """,(project,uid,role))]
-
-def inbox(con,uid):
-    # Relative deadlines use ISO dates in Vietnam; items with no deadline are listed after dated work.
-    rows=con.execute("""
+INBOX_SQL="""
         SELECT 'task' AS kind,id,project,title,due FROM tasks
         WHERE assignee=:uid AND status<>'done' AND
             EXISTS(SELECT 1 FROM members WHERE project=tasks.project AND user=:uid)
@@ -308,24 +312,72 @@ def inbox(con,uid):
                WHERE project=proposals.project AND user=:uid AND role='manager'))
            OR (author=:uid AND state='returned' AND EXISTS(SELECT 1 FROM members
                WHERE project=proposals.project AND user=:uid))
-    """,{"uid":uid})
-    return sorted([*(dict(r) for r in rows),*commercial.inbox_rows(con,uid)],key=lambda r:(r["due"] is None,r["due"] or "",r["kind"],r["id"]))
+    """+" UNION ALL "+commercial.INBOX_SQL
+
+def inbox(con,uid,page,today):
+    # All sources have one visibility/action predicate and one shared live snapshot.
+    union=INBOX_SQL.replace(":uid","?")
+    base="""SELECT i.*,p.name AS project_name,
+        CASE i.kind WHEN 'task' THEN 'Công việc' WHEN 'correspondence' THEN 'Công văn'
+          WHEN 'travel' THEN 'Đơn công tác' WHEN 'payment_case' THEN 'Hồ sơ thanh toán'
+          WHEN 'technical' THEN 'Hồ sơ kỹ thuật' WHEN 'proposal' THEN 'Đề xuất vật tư'
+          WHEN 'contract' THEN 'Hợp đồng/dự toán' WHEN 'advance' THEN 'Tạm ứng'
+          WHEN 'settlement' THEN 'Quyết toán/hóa đơn' END AS _cursor_label,
+        CASE WHEN i.due IS NULL THEN 1 ELSE 0 END AS _cursor_undated,
+        COALESCE(i.due,'') AS _cursor_due
+        FROM ("""+union+") i JOIN projects p ON p.id=i.project"
+    args=(uid,)*INBOX_SQL.count(":uid")
+    conditions=[]
+    filtered=[]
+    if page.q:
+        conditions.append("instr(search_fold(title || ' ' || _cursor_label || ' ' || project_name || ' ' || project),?)>0")
+        filtered.append(read_pages.folded(page.q))
+    if page.due=="undated":
+        conditions.append("due IS NULL")
+    elif page.due=="overdue":
+        conditions.append("due<?")
+        filtered.append(today)
+    elif page.due=="today":
+        conditions.append("due=?")
+        filtered.append(today)
+    elif page.due=="week":
+        conditions.append("due>=? AND due<?")
+        filtered.extend((today,(date.fromisoformat(today)+timedelta(days=7)).isoformat()))
+    condition=" AND ".join(conditions) or "1"
+    counts=con.execute("WITH inbox AS ("+base+") SELECT COUNT(*) AS total,"
+                       "COALESCE(SUM(due<?),0) AS overdue,COALESCE(SUM(due=?),0) AS today,"
+                       "COALESCE(SUM(CASE WHEN "+condition+" THEN 1 ELSE 0 END),0) AS matched FROM inbox",
+                       (*args,today,today,*filtered)).fetchone()
+    result=page.select(con,"SELECT * FROM ("+base+") WHERE "+condition,(*args,*filtered),
+                       (("_cursor_undated",False),("_cursor_due",False),("kind",False),("id",False)))
+    result.update(summary={key:counts[key] for key in ("total","overdue","today")},
+                  matched=counts["matched"],business_date=today)
+    return result
 
 def case_roles(con,project,uid):
     return {r["role"] for r in con.execute("SELECT role FROM payment_roles WHERE project=? AND user=?",(project,uid))}
 
-def case_view(con,row,uid):
-    data=dict(row)
-    data["history"]=[dict(r) for r in con.execute("""
+def case_history(con,cid,page):
+    return page.select(con,"""
         SELECT version,actor,old_state,new_state,reason,at FROM payment_case_events
-        WHERE claim=? ORDER BY version
-    """,(data["id"],))]
-    actors={d["actor"] for d in data["history"]}
+        WHERE claim=?
+    """,(cid,),(("version",False),))
+
+def case_actions(data,uid,roles,acted):
     state=data["state"]
-    available=ROLE_FOR_STATE.get(state) in case_roles(con,data["project"],uid) and uid not in actors and uid!=data["author"]
+    available=ROLE_FOR_STATE.get(state) in roles and not acted and uid!=data["author"]
     data["actions"]=(["advance"]+(["return"] if state!="approved" else [])+
                      (["reject"] if state=="approval" else [])) if available else (
                      ["cancel"] if state==INITIAL_STATE and uid==data["author"] else [])
+    return data
+
+def case_view(con,row,uid,key=None):
+    data=dict(row)
+    # Separation of duties checks all events, independently of the displayed page.
+    acted=con.execute("SELECT 1 FROM payment_case_events WHERE claim=? AND actor=? LIMIT 1",(data["id"],uid)).fetchone()
+    case_actions(data,uid,case_roles(con,data["project"],uid),acted is not None)
+    page=read_pages.Page({},uid,"/api/payment-cases/"+data["id"]+"/history",key,allowed=())
+    data.update(read_pages.history_fields(case_history(con,data["id"],page)))
     return data
 
 def sample_ref(data,key):
@@ -334,23 +386,176 @@ def sample_ref(data,key):
         bad("Dùng mã thử dạng MAU-…, không dùng mã chứng từ thật.")
     return ref
 
-def technical_view(con,row,role,uid):
-    data=dict(row)
-    data["history"]=[dict(item) for item in con.execute("""
+def technical_history(con,rid,page):
+    return page.select(con,"""
         SELECT r.revision,r.reference,r.scope,r.evidence,r.submitted_at,d.reviewer,d.outcome,d.reason,d.at AS decided_at
         FROM technical_revisions r LEFT JOIN technical_decisions d USING(dossier,revision)
-        WHERE r.dossier=? ORDER BY r.revision DESC
-    """,(data["id"],))]
+        WHERE r.dossier=?
+    """,(rid,),(("revision",True),))
+
+def technical_actions(data,role,uid):
     data["actions"]=(
         ["return","approve"] if data["author"]!=uid and role=="manager" and data["state"]=="submitted"
         else ["resubmit"] if data["author"]==uid and data["state"]=="returned" else []
     )
     return data
 
+def technical_view(con,row,role,uid,key=None):
+    data=technical_actions(dict(row),role,uid)
+    page=read_pages.Page({},uid,"/api/technical/"+data["id"]+"/history",key,allowed=())
+    data.update(read_pages.history_fields(technical_history(con,data["id"],page)))
+    return data
+
 def technical_revision(con,rid,revision,data,now):
     con.execute("INSERT INTO technical_revisions VALUES(?,?,?,?,?,?)",
                 (rid,revision,sample_ref(data,"reference"),text_value(data,"scope",1500),
                  text_value(data,"evidence",1500),now))
+
+def collection_view(con,uid,path,params,key,business_date):
+    """Read bounded pages with visibility applied before pagination."""
+    def page(allowed=("q",),extra_scope=None):
+        return read_pages.Page(params,uid,path,key,allowed,extra_scope)
+    def searched(p,sql,args,fields,order,transform=None):
+        sql,extra=read_pages.search(sql,fields,p.q)
+        return p.select(con,sql,(*args,*extra),order,transform)
+    if path=="/api/projects":
+        p=page()
+        return searched(p,"""SELECT p.id,p.name,m.role FROM projects p
+            JOIN members m ON m.project=p.id WHERE m.user=?""",(uid,),
+            ("name","id"),(("id",False),))
+    if path=="/api/inbox":
+        today=business_date()
+        p=page(("q","due"),today)
+        con.execute("BEGIN")
+        return inbox(con,uid,p,today)
+    m=re.fullmatch(r"/api/projects/([A-Z])",path)
+    if m:
+        if params:
+            raise read_pages.Error()
+        row=con.execute("""SELECT p.id,p.name,m.role FROM projects p JOIN members m ON m.project=p.id
+            WHERE p.id=? AND m.user=?""",(m[1],uid)).fetchone()
+        if row is None:
+            not_found()
+        return dict(row)
+    m=re.fullmatch(r"/api/projects/([A-Z])/finance/([a-f0-9]{24})(/payments)?",path)
+    if m:
+        project,oid,payments=m.groups()
+        require_manager(con,uid,project)
+        con.execute("BEGIN")
+        if not payments:
+            if params:
+                raise read_pages.Error()
+            rows=finance_view(con,project,oid)
+            if not rows:
+                not_found()
+            return rows[0]
+        if con.execute("SELECT 1 FROM obligations WHERE project=? AND id=?",(project,oid)).fetchone() is None:
+            not_found()
+        p=page()
+        return searched(p,"""SELECT obligation,voucher,amount_vnd,actor,at FROM payment_records
+            WHERE project=? AND obligation=?""",(project,oid),("voucher","actor"),
+            (("at",True),("voucher",False)))
+    m=re.fullmatch(r"/api/projects/([A-Z])/(tasks|members|audit|proposals|technical|payment-cases|travel|correspondence|suppliers|finance|finance/eligible|commercial|acceptance-options|intake-samples)",path)
+    if m is None:
+        return None
+    project,resource=m.groups()
+    role=member(con,uid,project)
+    if resource in ("members","audit","suppliers","finance","finance/eligible","intake-samples") and role!="manager":
+        raise Denied(403,"Chỉ quản lý dự án có quyền này.")
+    p=page()
+    # Multi-query summary/role reads share one snapshot within this response.
+    con.execute("BEGIN")
+    dated=(("due",False),("id",False))
+    if resource=="tasks":
+        return searched(p,"SELECT * FROM tasks WHERE project=?",(project,),
+                        ("title","assignee"),dated)
+    if resource=="members":
+        return searched(p,"""SELECT m.user,u.name FROM members m JOIN users u ON u.id=m.user
+            WHERE m.project=?""",(project,),("name","user"),(("user",False),))
+    if resource=="audit":
+        return searched(p,"SELECT * FROM audit WHERE project=?",(project,),
+                        ("actor","action"),(("id",True),))
+    if resource=="proposals":
+        sql="""SELECT p.id,p.project,p.author,CASE WHEN p.author=? THEN p.title ELSE r.title END AS title,
+            p.state,p.revision,CASE WHEN p.state='submitted' THEN 0 ELSE 1 END AS _cursor_priority,
+            p.rowid AS _cursor_rowid FROM proposals p
+            LEFT JOIN proposal_revisions r ON r.proposal=p.id AND r.revision=p.revision
+            WHERE p.project=? AND (p.author=? OR (?='manager' AND p.state<>'draft'))"""
+        return searched(p,sql,(uid,project,uid,role),("title",),
+                        (("_cursor_priority",False),("_cursor_rowid",True)))
+    if resource=="technical":
+        sql="""SELECT t.*,r.reference,r.scope,r.evidence,r.submitted_at,
+            d.reviewer,d.outcome,d.reason,d.at AS decided_at
+            FROM technical_cases t JOIN technical_revisions r ON r.dossier=t.id AND r.revision=t.revision
+            LEFT JOIN technical_decisions d ON d.dossier=t.id AND d.revision=t.revision
+            WHERE t.project=? AND (t.author=? OR ?='manager')"""
+        def summary(row):
+            row["latest"]={"revision":row["revision"],**{name:row.pop(name) for name in
+                ("reference","scope","evidence","submitted_at","reviewer","outcome","reason","decided_at")}}
+            return technical_actions(row,role,uid)
+        return searched(p,sql,(project,uid,role),("title","reference"),dated,summary)
+    if resource=="payment-cases":
+        roles=case_roles(con,project,uid)
+        sql="""SELECT p.*,EXISTS(SELECT 1 FROM payment_case_events e WHERE e.claim=p.id AND e.actor=?) AS acted
+            FROM payment_cases p WHERE p.project=? AND (p.author=? OR
+                EXISTS(SELECT 1 FROM payment_roles r WHERE r.project=p.project AND r.user=?))"""
+        return searched(p,sql,(uid,project,uid,uid),("title","invoice_ref","period_ref"),dated,
+                        lambda row:case_actions(row,uid,roles,bool(row.pop("acted"))))
+    if resource=="travel":
+        return searched(p,"""SELECT t.*,COALESCE(d.outcome,'submitted') AS state,d.reviewer,d.reason,d.at AS decided_at
+            FROM travel_requests t LEFT JOIN travel_decisions d ON d.request=t.id
+            WHERE t.project=? AND (t.author=? OR ?='manager')""",(project,uid,role),("title",),dated)
+    if resource=="correspondence":
+        return searched(p,"SELECT * FROM correspondence WHERE project=? AND (assignee=? OR ?='manager')",
+                        (project,uid,role),("title","assignee"),dated)
+    if resource=="suppliers":
+        return searched(p,"SELECT id,name FROM suppliers WHERE project=?",(project,),
+                        ("name","id"),(("name",False),("id",False)))
+    if resource=="finance/eligible":
+        return searched(p,"""SELECT p.id,p.revision,r.title,r.amount_vnd,p.rowid AS _cursor_rowid
+            FROM proposals p JOIN proposal_revisions r ON r.proposal=p.id AND r.revision=p.revision
+            WHERE p.project=? AND p.state='approved' AND NOT EXISTS
+                (SELECT 1 FROM obligations o WHERE o.proposal=p.id)""",(project,),
+            ("title","id"),(("_cursor_rowid",True),))
+    if resource=="finance":
+        # The page restricts obligations, never the allocations used for a balance.
+        sql="""SELECT o.*,s.name AS supplier_name,r.title,
+            COALESCE((SELECT SUM(p.amount_vnd) FROM payment_records p
+              WHERE p.project=o.project AND p.obligation=o.id),0) AS paid_vnd
+            FROM obligations o JOIN suppliers s ON s.project=o.project AND s.id=o.supplier
+            JOIN proposal_revisions r USING(proposal,revision) WHERE o.project=?"""
+        return searched(p,sql,(project,),("title","supplier_name","id"),(("at",True),("id",False)),
+                        lambda row:{**row,"balance_vnd":row["amount_vnd"]-row["paid_vnd"]})
+    if resource=="commercial":
+        return commercial.list_cases(con,project,role,uid,p)
+    if resource=="acceptance-options":
+        return commercial.accessible_technical(con,project,uid,role,p)
+    if resource=="intake-samples":
+        return searched(p,"SELECT ordinal,kind,observed_state FROM intake_samples WHERE project=?",
+                        (project,),("kind","observed_state"),(("ordinal",False),))
+
+def history_view(con,uid,path,params,key):
+    m=re.fullmatch(r"/api/(proposals|technical|payment-cases|commercial)/([a-f0-9]{24})/(history|events)",path)
+    if m is None:
+        return None
+    resource,rid,part=m.groups()
+    if part=="events" and resource!="commercial":
+        not_found()
+    con.execute("BEGIN")
+    p=read_pages.Page(params,uid,path,key,allowed=())
+    if resource=="commercial":
+        commercial.authorized(con,rid,uid)
+        return commercial.history(con,rid,p) if part=="history" else commercial.events(con,rid,p)
+    table={"proposals":"proposals","technical":"technical_cases","payment-cases":"payment_cases"}[resource]
+    condition=("(r.author=? OR (m.role='manager' AND r.state<>'draft'))" if resource=="proposals" else
+               "(r.author=? OR m.role='manager')" if resource=="technical" else
+               "(r.author=? OR EXISTS(SELECT 1 FROM payment_roles pr WHERE pr.project=r.project AND pr.user=?))")
+    args=(uid,rid,uid,uid) if resource=="payment-cases" else (uid,rid,uid)
+    row=con.execute("SELECT r.id FROM "+table+" r JOIN members m ON m.project=r.project AND m.user=? WHERE r.id=? AND "+condition,args).fetchone()
+    if row is None:
+        not_found()
+    functions={"proposals":proposal_history,"technical":technical_history,"payment-cases":case_history}
+    return functions[resource](con,rid,p)
 
 def authenticate(con, headers):
     try:
@@ -424,13 +629,16 @@ class Handler(BaseHTTPRequestHandler):
                 result=self.route(con,method,self.path)
             # Commit persistence before reporting success.
             return self.reply(*result)
-        except (Denied,commercial.Error) as e:
+        except (Denied,commercial.Error,read_pages.Error) as e:
             return self.reply(e.status,{"error":e.message})
         except sqlite3.OperationalError:
             return self.reply(503,{"error":"Dữ liệu tạm bận; thử lại."})
 
     def route(self,con,method,path):
         ok=lambda status,data,headers=(): (status,data,"application/json; charset=utf-8",headers)
+        path,params=read_pages.request_target(path)
+        if method!="GET" and params:
+            raise read_pages.Error()
         if method=="POST" and path=="/api/login":
             data=self.read_json()
             uid=text_value(data,"user",80)
@@ -445,15 +653,21 @@ class Handler(BaseHTTPRequestHandler):
             return ok(200,{"user":uid,"name":row["name"]},(("Set-Cookie",f"crm_session={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={LIFETIME}"),))
         identity, session=authenticate(con,self.headers)
         uid=identity["user"]
+        if method=="GET":
+            result=collection_view(con,uid,path,params,self.server.cursor_key,self.server.business_date)
+            if result is not None:
+                return ok(200,result)
+            result=history_view(con,uid,path,params,self.server.cursor_key)
+            if result is not None:
+                return ok(200,result)
+            if params:
+                raise read_pages.Error()
         if method=="GET" and path=="/api/me":
             return ok(200,dict(identity))
         if method=="POST" and path=="/api/logout":
             self.read_json()
             con.execute("DELETE FROM sessions WHERE token=?",(session,))
             return ok(200,{"ok":True},(("Set-Cookie","crm_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"),))
-        if method=="GET" and path=="/api/projects":
-            rows=con.execute("SELECT projects.id,projects.name,members.role FROM projects JOIN members ON projects.id=members.project WHERE members.user=? ORDER BY projects.id",(uid,))
-            return ok(200,[dict(r) for r in rows])
         m=re.fullmatch(r"/api/projects/([A-Z])/(commercial|acceptance-options)",path)
         if m and method in ("GET","POST"):
             project,resource=m.groups()
@@ -463,29 +677,18 @@ class Handler(BaseHTTPRequestHandler):
             con.execute("BEGIN IMMEDIATE" if method=="POST" else "BEGIN")
             # Recheck access inside the transaction after a potentially slow body read.
             role=member(con,uid,project)
-            if resource=="acceptance-options" and method=="GET":
-                return ok(200,commercial.accessible_technical(con,project,uid,role))
             if resource=="commercial":
-                if method=="GET":
-                    return ok(200,commercial.list_cases(con,project,role,uid))
-                return ok(201,commercial.create(con,project,role,uid,data))
+                return ok(201,commercial.create(con,project,role,uid,data,self.server.cursor_key))
         m=re.fullmatch(r"/api/commercial/([a-f0-9]{24})",path)
         if m and method in ("GET","PATCH"):
             data=self.read_json() if method=="PATCH" else None
             con.execute("BEGIN IMMEDIATE" if data is not None else "BEGIN")
-            return ok(200,commercial.dossier(con,m[1],uid,data))
+            return ok(200,commercial.dossier(con,m[1],uid,data,self.server.cursor_key))
 
         m=re.fullmatch(r"/api/projects/([A-Z])/technical",path)
         if m and method in ("GET","POST"):
             project=m[1]
             role=member(con,uid,project)
-            if method=="GET":
-                con.execute("BEGIN")
-                rows=con.execute("""
-                    SELECT * FROM technical_cases WHERE project=? AND (author=? OR ?='manager')
-                    ORDER BY due,id
-                """,(project,uid,role))
-                return ok(200,[technical_view(con,row,role,uid) for row in rows])
             data=self.read_json()
             title=text_value(data,"title",150)
             category=data.get("category")
@@ -496,7 +699,7 @@ class Handler(BaseHTTPRequestHandler):
             con.execute("INSERT INTO technical_cases VALUES(?,?,?,?,?,?,1,1,'submitted')",
                         (rid,project,uid,title,category,data["due"]))
             technical_revision(con,rid,1,data,now)
-            return ok(201,technical_view(con,con.execute("SELECT * FROM technical_cases WHERE id=?",(rid,)).fetchone(),role,uid))
+            return ok(201,technical_view(con,con.execute("SELECT * FROM technical_cases WHERE id=?",(rid,)).fetchone(),role,uid,self.server.cursor_key))
 
         m=re.fullmatch(r"/api/technical/([a-f0-9]{24})",path)
         if m and method in ("GET","PATCH"):
@@ -512,7 +715,7 @@ class Handler(BaseHTTPRequestHandler):
             row=dict(row)
             role=row.pop("role")
             if method=="GET":
-                return ok(200,technical_view(con,row,role,uid))
+                return ok(200,technical_view(con,row,role,uid,self.server.cursor_key))
             action=data.get("action")
             if action not in ("resubmit","return","approve"):
                 bad("Hành động hồ sơ kỹ thuật không hợp lệ.")
@@ -537,20 +740,12 @@ class Handler(BaseHTTPRequestHandler):
             con.execute("UPDATE technical_cases SET state=?,version=?,revision=? WHERE id=?",
                         (state,version+1,revision,rid))
             row.update(state=state,version=version+1,revision=revision)
-            return ok(200,technical_view(con,row,role,uid))
+            return ok(200,technical_view(con,row,role,uid,self.server.cursor_key))
 
         m=re.fullmatch(r"/api/projects/([A-Z])/payment-cases",path)
         if m and method in ("GET","POST"):
             project=m[1]
             member(con,uid,project)
-            if method=="GET":
-                con.execute("BEGIN")
-                rows=con.execute("""
-                    SELECT * FROM payment_cases p WHERE p.project=? AND (p.author=? OR
-                        EXISTS(SELECT 1 FROM payment_roles r WHERE r.project=p.project AND r.user=?))
-                    ORDER BY due,id
-                """,(project,uid,uid))
-                return ok(200,[case_view(con,r,uid) for r in rows])
             data=self.read_json()
             title=text_value(data,"title",150)
             invoice,period=sample_ref(data,"invoice_ref"),sample_ref(data,"period_ref")
@@ -563,7 +758,7 @@ class Handler(BaseHTTPRequestHandler):
                         (cid,project,uid,title,invoice,period,due,now,INITIAL_STATE))
             con.execute("INSERT INTO payment_case_events VALUES(?,1,?,NULL,?,?,?)",
                         (cid,uid,INITIAL_STATE,"Gửi hồ sơ thử",now))
-            return ok(201,case_view(con,con.execute("SELECT * FROM payment_cases WHERE id=?",(cid,)).fetchone(),uid))
+            return ok(201,case_view(con,con.execute("SELECT * FROM payment_cases WHERE id=?",(cid,)).fetchone(),uid,self.server.cursor_key))
 
         m=re.fullmatch(r"/api/payment-cases/([a-f0-9]{24})",path)
         if m and method in ("GET","PATCH"):
@@ -578,7 +773,7 @@ class Handler(BaseHTTPRequestHandler):
             if row is None:
                 not_found()
             if method=="GET":
-                return ok(200,case_view(con,row,uid))
+                return ok(200,case_view(con,row,uid,self.server.cursor_key))
             version=data.get("version")
             if type(version) is not int or version<1:
                 bad("Phiên bản không hợp lệ.")
@@ -594,28 +789,12 @@ class Handler(BaseHTTPRequestHandler):
             con.execute("UPDATE payment_cases SET state=?,version=? WHERE id=?",(state,version+1,cid))
             con.execute("INSERT INTO payment_case_events VALUES(?,?,?,?,?,?,?)",
                         (cid,version+1,uid,row["state"],state,reason,int(time.time())))
-            return ok(200,case_view(con,con.execute("SELECT * FROM payment_cases WHERE id=?",(cid,)).fetchone(),uid))
+            return ok(200,case_view(con,con.execute("SELECT * FROM payment_cases WHERE id=?",(cid,)).fetchone(),uid,self.server.cursor_key))
 
-        m=re.fullmatch(r"/api/projects/([A-Z])/intake-samples",path)
-        if m and method=="GET":
-            project=m[1]
-            if member(con,uid,project)!="manager":
-                raise Denied(403,"Chỉ quản lý xem được mẫu cấu trúc dự án.")
-            rows=con.execute("SELECT ordinal,kind,observed_state FROM intake_samples WHERE project=? ORDER BY ordinal",(project,))
-            return ok(200,[dict(r) for r in rows])
-        if method=="GET" and path=="/api/inbox":
-            return ok(200,inbox(con,uid))
         m=re.fullmatch(r"/api/projects/([A-Z])/(travel|correspondence)",path)
         if m and method in ("GET","POST"):
             project, resource=m.groups()
             role=member(con,uid,project)
-            if method=="GET":
-                if resource=="travel":
-                    return ok(200,travel_views(con,uid,project,role))
-                rows=con.execute("""
-                    SELECT * FROM correspondence WHERE project=? AND (assignee=? OR ?='manager') ORDER BY due,id
-                """,(project,uid,role))
-                return ok(200,[dict(r) for r in rows])
             data=self.read_json()
             title=text_value(data,"title",150)
             due=data.get("due")
@@ -689,28 +868,11 @@ class Handler(BaseHTTPRequestHandler):
             project, resource=m.groups()
             require_manager(con,uid,project)
             if resource=="suppliers":
-                if method=="GET":
-                    return ok(200,[dict(r) for r in con.execute("SELECT id,name FROM suppliers WHERE project=? ORDER BY name",(project,))])
                 name=text_value(self.read_json(),"name",150)
                 sid=secrets.token_hex(12)
                 if con.execute("INSERT OR IGNORE INTO suppliers VALUES(?,?,?)",(project,sid,name)).rowcount!=1:
                     raise Denied(409,"Nhà cung cấp đã tồn tại.")
                 return ok(201,{"id":sid,"name":name})
-            if method=="GET":
-                con.execute("BEGIN")
-                rows=finance_view(con,project)
-                eligible=[dict(r) for r in con.execute("""
-                    SELECT p.id,p.revision,r.title,r.amount_vnd FROM proposals p
-                    JOIN proposal_revisions r ON r.proposal=p.id AND r.revision=p.revision
-                    WHERE p.project=? AND p.state='approved' AND NOT EXISTS
-                        (SELECT 1 FROM obligations o WHERE o.proposal=p.id)
-                    ORDER BY p.rowid DESC
-                """,(project,))]
-                vouchers=[dict(r) for r in con.execute("""
-                    SELECT obligation,voucher,amount_vnd,actor,at FROM payment_records
-                    WHERE project=? ORDER BY at DESC, voucher
-                """,(project,))]
-                return ok(200,{"obligations":rows,"eligible":eligible,"vouchers":vouchers})
             data=self.read_json()
             pid=text_value(data,"proposal",24)
             supplier=text_value(data,"supplier",24)
@@ -762,21 +924,12 @@ class Handler(BaseHTTPRequestHandler):
         if m and method in ("GET","POST"):
             project=m[1]
             role=member(con,uid,project)
-            if method=="GET":
-                rows=con.execute("""
-                    SELECT p.id,p.project,p.author,CASE WHEN p.author=? THEN p.title ELSE r.title END AS title,
-                           p.state,p.revision FROM proposals p
-                    LEFT JOIN proposal_revisions r ON r.proposal=p.id AND r.revision=p.revision
-                    WHERE p.project=? AND (p.author=? OR (?='manager' AND p.state<>'draft'))
-                    ORDER BY CASE WHEN state='submitted' THEN 0 ELSE 1 END, p.rowid DESC
-                """,(uid,project,uid,role))
-                return ok(200,[dict(r) for r in rows])
             title,why,amount=proposal_fields(self.read_json())
             row={"id":secrets.token_hex(12),"project":project,"author":uid,"title":title,
                  "justification":why,"amount_vnd":amount,"state":"draft","version":1,"revision":0}
             con.execute("""INSERT INTO proposals(id,project,author,title,justification,amount_vnd,state,version,revision)
                         VALUES(:id,:project,:author,:title,:justification,:amount_vnd,:state,:version,:revision)""",row)
-            return ok(201,{**row,"history":[]})
+            return ok(201,{**row,"history":[],"history_next_cursor":None,"history_limit":50})
 
         m=re.fullmatch(r"/api/proposals/([a-f0-9]{24})",path)
         if m and method in ("GET","PATCH"):
@@ -791,29 +944,20 @@ class Handler(BaseHTTPRequestHandler):
             row=dict(row)
             role=row.pop("role")
             if method=="GET":
-                view=proposal_view(con,row)
+                view=proposal_view(con,row,uid,self.server.cursor_key)
                 if row["author"]!=uid and row["state"]=="returned":
                     last=view["history"][0]
                     for key in ("title","justification","amount_vnd"):
                         view[key]=last[key]
                 return ok(200,view)
-            return ok(200,proposal_change(con,row,role,uid,data))
+            return ok(200,proposal_change(con,row,role,uid,data,self.server.cursor_key))
 
         m=re.fullmatch(r"/api/projects/([A-Z])/(tasks|members|audit)",path)
         if m:
             pid, resource=m.groups()
             role=member(con,uid,pid)
-            if method=="GET" and resource=="tasks":
-                rows=con.execute("SELECT * FROM tasks WHERE project=? ORDER BY due,id",(pid,))
-                return ok(200,[dict(r) for r in rows])
             if role!="manager":
                 raise Denied(403,"Chỉ quản lý dự án có quyền này.")
-            if method=="GET" and resource=="members":
-                rows=con.execute("SELECT members.user,users.name FROM members JOIN users ON users.id=members.user WHERE project=? ORDER BY members.user",(pid,))
-                return ok(200,[dict(r) for r in rows])
-            if method=="GET" and resource=="audit":
-                rows=con.execute("SELECT * FROM audit WHERE project=? ORDER BY id DESC LIMIT 100",(pid,))
-                return ok(200,[dict(r) for r in rows])
             if method=="POST" and resource=="tasks":
                 data=self.read_json()
                 assignee=text_value(data,"assignee",80)
@@ -860,8 +1004,10 @@ class Handler(BaseHTTPRequestHandler):
 
 class Sandbox(ThreadingHTTPServer):
     daemon_threads=True
-    def __init__(self,path,port=0):
+    def __init__(self,path,port=0,business_date=None):
         self.database=path
+        self.cursor_key=secrets.token_bytes(32)
+        self.business_date=business_date or vietnam_today
         super().__init__(("127.0.0.1",port),Handler)
 
 def main():

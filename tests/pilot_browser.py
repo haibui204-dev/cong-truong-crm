@@ -10,6 +10,7 @@ import tempfile
 import threading
 
 from playwright.sync_api import sync_playwright, expect
+from pilot_browser_support import failure_screenshot
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location("sandbox", ROOT / "pilot/server.py")
@@ -25,7 +26,7 @@ def exercise(browser, width, height, mobile):
             worker.start()
             try:
                 with browser.new_context(viewport={"width": width, "height": height}, is_mobile=mobile,
-                                         has_touch=mobile, locale="vi-VN") as ctx:
+                                         has_touch=mobile, locale="vi-VN") as ctx, failure_screenshot(ctx, "workflow", width, height):
                     url = f"http://127.0.0.1:{server.server_port}"
                     page = ctx.new_page()
                     errors, outbound = [], []
@@ -38,14 +39,20 @@ def exercise(browser, width, height, mobile):
                             route.abort()
                     ctx.route("**/*", allow_only_local)
 
-                    def reveal(target):
-                        section = target.evaluate("element => element.closest('.panel')?.id || null")
-                        if section and not page.locator("#" + section).is_visible():
+                    def section(name):
+                        panel = page.locator("#" + name)
+                        if not panel.is_visible():
                             if mobile:
-                                page.locator("#section-switcher").select_option(section)
+                                page.locator("#section-switcher").select_option(name)
                             else:
-                                page.locator('[data-section="' + section + '"]').click()
-                            expect(page.locator("#" + section)).to_be_visible()
+                                page.locator('[data-section="' + name + '"]').click()
+                        expect(panel).to_be_visible()
+                        expect(panel).to_have_attribute("data-load-state", "ready")
+
+                    def reveal(target):
+                        owner = target.evaluate("element => element.closest('.panel')?.id || null")
+                        if owner:
+                            section(owner)
                     def click(name, area=page):
                         target = area.get_by_role("button", name=name, exact=True, include_hidden=True)
                         reveal(target)
@@ -70,9 +77,9 @@ def exercise(browser, width, height, mobile):
                         label("Tài khoản thử", user)
                         label("Mật khẩu sinh lúc khởi tạo", passwords[user])
                         click("Đăng nhập")
-                        expect(page.locator("#tasks")).not_to_be_empty()
                         expect(page.locator("#inbox")).not_to_be_empty()
                         expect(page.locator("#inbox-box")).to_be_visible()
+                        expect(page.locator("#inbox-box")).to_have_attribute("data-load-state", "ready")
                         expect(page.locator(".workspace-content > .panel:visible")).to_have_count(1)
                     def details(name, area=page):
                         target = area.get_by_text(name, exact=True)
@@ -83,6 +90,7 @@ def exercise(browser, width, height, mobile):
 
                     page.goto(url)
                     login("pm-a")
+                    section("tasks-box")
                     assign = page.locator("#assign-form")
                     label("Tên việc","Việc E2E",assign)
                     take("Người nhận","site-a",assign)
@@ -98,8 +106,10 @@ def exercise(browser, width, height, mobile):
                     take("Trạng thái","done",task)
                     click("Cập nhật",task)
                     shown("Đã cập nhật.")
+                    section("inbox-box")
                     expect(page.locator("#inbox")).not_to_contain_text("Việc E2E")
 
+                    section("proposals-box")
                     details("Lập đề xuất mới")
                     draft=page.locator("#proposal-new")
                     label("Tên đề xuất","Vật tư E2E",draft)
@@ -109,6 +119,7 @@ def exercise(browser, width, height, mobile):
                     shown("Đã lưu.")
                     click("Gửi duyệt",page.locator("#proposal-detail"))
                     shown("Đã gửi quản lý duyệt.")
+                    section("office-box")
                     details("Lập đơn không kèm chi phí")
                     label("Tên đơn","Đi công tác E2E")
                     label("Mục đích","Kiểm tra mẫu")
@@ -122,6 +133,7 @@ def exercise(browser, width, height, mobile):
                     label("Lý do quyết định (bắt buộc)","Bổ sung căn cứ mẫu",proposal)
                     click("Trả bổ sung",proposal)
                     shown("Đã trả bổ sung.")
+                    section("office-box")
                     travel=card("#office","Đi công tác E2E")
                     label("Lý do","Duyệt công tác mẫu",travel)
                     click("Duyệt đơn",travel)
@@ -137,20 +149,24 @@ def exercise(browser, width, height, mobile):
                     click("Công văn · Công văn E2E · A · 2027-01-04")
                     click("Xác nhận đã xử lý",card("#office","Công văn E2E"))
                     shown("Đã đánh dấu công văn xử lý xong.")
+                    section("inbox-box")
                     click("Đề xuất vật tư · Vật tư E2E · A · Chưa có hạn riêng")
                     label("Nhu cầu và căn cứ","Căn cứ mẫu lần hai",proposal)
                     click("Gửi duyệt",proposal)
                     shown("Đã gửi quản lý duyệt.")
                     click("Đăng xuất")
                     login("pm-a")
+                    section("proposals-box")
                     click("Vật tư E2E · Chờ duyệt")
                     label("Lý do quyết định (bắt buộc)","Đủ căn cứ mẫu",proposal)
                     click("Duyệt đề xuất",proposal)
                     shown("Đã ghi nhận quyết định duyệt.")
-                    history=proposal.locator("details")
+                    details("Các bản đã trình",proposal)
+                    history=proposal.locator("summary").filter(has_text=re.compile(r"^Bản [12]\b"))
                     expect(history).to_have_count(2)
-                    history.nth(1).locator("summary").click()
-                    expect(history.nth(1)).to_contain_text("Bổ sung căn cứ mẫu")
+                    proposal.locator("summary").filter(has_text=re.compile(r"^Bản 1\b")).click()
+                    expect(proposal).to_contain_text("Bổ sung căn cứ mẫu")
+                    section("finance-box")
                     shown("Chưa ghi nhận nghĩa vụ nào.")
                     details("Thêm nhà cung cấp")
                     label("Nhà cung cấp mẫu","NCC E2E")
@@ -169,8 +185,12 @@ def exercise(browser, width, height, mobile):
                         shown("Đã lưu vào sổ đối soát thử.")
                         expect(card("#finance","Vật tư E2E")).to_contain_text("Còn phải trả: "+balance)
                     page.reload()
+                    expect(page.locator("#inbox-box")).to_have_attribute("data-load-state", "ready")
+                    section("finance-box")
+                    details("Chứng từ đã ghi",card("#finance","Vật tư E2E"))
                     expect(card("#finance","Vật tư E2E")).to_contain_text("E2E-02")
 
+                    section("templates-box")
                     take("Lập phạm vi công việc","handover")
                     expect(page.get_by_label("Xem trước mẫu: Lập phạm vi công việc")).to_have_value(
                         re.compile("Bàn giao"))
@@ -178,6 +198,7 @@ def exercise(browser, width, height, mobile):
 
                     click("Đăng xuất")
                     login("site-a")
+                    section("payment-cases-box")
                     details("Lập hồ sơ thanh toán mẫu")
                     label("Tên hồ sơ mẫu","Hồ sơ thanh toán E2E")
                     label("Mã hóa đơn thử (MAU-…)","MAU-HD-E2E")
@@ -202,6 +223,7 @@ def exercise(browser, width, height, mobile):
 
                     click("Đăng xuất")
                     login("site-a")
+                    section("technical-box")
                     details("Lập hồ sơ kỹ thuật")
                     label("Tên hồ sơ kỹ thuật","Hồ sơ kỹ thuật E2E")
                     take("Loại hồ sơ kỹ thuật","acceptance")
@@ -227,9 +249,11 @@ def exercise(browser, width, height, mobile):
                     shown("Đã cập nhật hồ sơ kỹ thuật.")
                     click("Đăng xuất")
                     login("pm-a")
+                    section("technical-box")
                     label("Lý do xét kỹ thuật","Đủ minh chứng",tech)
                     click("Duyệt hồ sơ kỹ thuật",tech)
                     shown("Đã cập nhật hồ sơ kỹ thuật.")
+                    details("Các bản đã trình",tech)
                     details("Bản 1 · MAU-KT-E2E-1",tech)
                     expect(tech).to_contain_text("Bổ sung minh chứng")
                     expect(tech).to_contain_text("Đủ minh chứng")
@@ -238,6 +262,7 @@ def exercise(browser, width, height, mobile):
 
                     click("Đăng xuất")
                     login("site-a")
+                    section("commercial-box")
                     root=page.locator("#commercial")
                     def commercial_new(kind,title,ref):
                         details("Lập "+kind,root)
@@ -281,15 +306,19 @@ def exercise(browser, width, height, mobile):
                     commercial_do("Trả bổ sung bản mẫu",contract,"Thiếu phạm vi mẫu")
                     click("Đăng xuất")
                     login("site-a")
+                    section("commercial-box")
                     label("Mã phiên bản thử","MAU-PL-B",contract)
                     label("Phạm vi và điều khoản mẫu","Phạm vi B",contract)
                     click("Trình lại bản mẫu",contract)
                     shown("Đã cập nhật hồ sơ mẫu.")
                     click("Đăng xuất")
                     login("pm-a")
+                    section("commercial-box")
                     commercial_do("Duyệt bản mẫu nội bộ",contract)
                     expect(contract).to_contain_text("MAU-HDGOC")
+                    details("Các bản đã trình",contract)
                     details("Bản 1 · MAU-PL-A",contract)
+                    details("Nhật ký xử lý",contract)
                     expect(contract).to_contain_text("Thiếu phạm vi mẫu")
                     click("Đăng xuất")
                     login("finance-a")
@@ -298,15 +327,18 @@ def exercise(browser, width, height, mobile):
                     commercial_do("Xác nhận kiểm tra tài chính",settlement)
                     click("Đăng xuất")
                     login("director-a")
+                    section("commercial-box")
                     commercial_do("Duyệt bản mẫu nội bộ",advance)
                     expect(advance).to_contain_text("Cần đối soát")
                     commercial_do("Duyệt bản mẫu nội bộ",settlement)
                     click("Đăng xuất")
                     login("archive-a")
+                    section("commercial-box")
                     commercial_do("Xác nhận hoàn tất hồ sơ mẫu",advance)
                     commercial_do("Xác nhận hoàn tất hồ sơ mẫu",settlement)
                     click("Đăng xuất")
                     login("site-a")
+                    section("commercial-box")
                     expect(settlement).to_contain_text("Nghiệm thu: Bản 2 · MAU-KT-E2E-2")
                     expect(settlement).to_contain_text(re.compile(r"Giá trị được xét: 900\b"))
                     expect(settlement).to_contain_text("MAU-QT-HD-A")
@@ -319,7 +351,9 @@ def exercise(browser, width, height, mobile):
                     expect(page.locator("#inbox")).to_have_text("Không có mục cần xử lý.")
                     expect(page.locator("#finance-box")).to_be_hidden()
                     assert not page.locator("#desk").get_by_text("Vật tư E2E", exact=True).count()
+                    section("technical-box")
                     assert not page.locator("#technical").get_by_text("Hồ sơ kỹ thuật E2E", exact=True).count()
+                    section("commercial-box")
                     expect(page.locator("#commercial article")).to_have_count(0)
                     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
                     assert not errors, errors

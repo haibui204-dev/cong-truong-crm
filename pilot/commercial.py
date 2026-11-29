@@ -4,6 +4,7 @@ import re
 import secrets
 import time
 from datetime import date
+import read_pages
 
 KINDS=("contract","advance","settlement")
 SCHEMA="""
@@ -23,6 +24,7 @@ CREATE TABLE IF NOT EXISTS commercial_events(
  actor TEXT NOT NULL REFERENCES users(id), action TEXT NOT NULL, reason TEXT NOT NULL,
  state TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(dossier,version),
  FOREIGN KEY(dossier,revision) REFERENCES commercial_revisions(dossier,revision));
+CREATE INDEX IF NOT EXISTS commercial_revision_actors ON commercial_events(dossier,revision,actor);
 CREATE TRIGGER IF NOT EXISTS commercial_revision_no_update BEFORE UPDATE ON commercial_revisions
  BEGIN SELECT RAISE(ABORT,'Commercial revision is immutable'); END;
 CREATE TRIGGER IF NOT EXISTS commercial_revision_no_delete BEFORE DELETE ON commercial_revisions
@@ -58,14 +60,16 @@ def valid_amount(data,key):
         invalid("Giá trị mẫu phải là số nguyên dương.")
     return v
 
-def accessible_technical(con,project,uid,role):
-    return [dict(r) for r in con.execute("""
+ACCEPTANCE_SQL="""
         SELECT t.id,t.title,t.revision,r.reference FROM technical_cases t
         JOIN technical_revisions r ON r.dossier=t.id AND r.revision=t.revision
         JOIN technical_decisions d ON d.dossier=t.id AND d.revision=t.revision AND d.outcome='approved'
         WHERE t.project=? AND t.category='acceptance' AND t.state='approved' AND (t.author=? OR ?='manager')
-        ORDER BY t.title,t.id
-    """,(project,uid,role))]
+    """
+
+def accessible_technical(con,project,uid,role,page):
+    sql,search_args=read_pages.search(ACCEPTANCE_SQL,("title","reference","id"),page.q)
+    return page.select(con,sql,(project,uid,role,*search_args),(("title",False),("id",False)))
 
 def payload(con,row,data,uid,role):
     out={"reference":ref(data,"reference"),"content":info(data,"content",1500)}
@@ -77,13 +81,14 @@ def payload(con,row,data,uid,role):
         rev=data.get("technical_revision")
         if not isinstance(candidate,str) or type(rev) is not int:
             invalid("Chọn đúng bản nghiệm thu đã duyệt trong dự án.")
-        approved=next((v for v in accessible_technical(con,row["project"],uid,role)
-                       if v["id"]==candidate and v["revision"]==rev),None)
+        # Write validation is an exact authorized lookup, never the current option page.
+        approved=con.execute(ACCEPTANCE_SQL+" AND t.id=? AND t.revision=?",
+                             (row["project"],uid,role,candidate,rev)).fetchone()
         if approved is None:
             invalid("Không xác minh được đúng bản nghiệm thu đã duyệt trong dự án.")
         original=ref(data,"invoice_ref")
         original_amount=valid_amount(data,"amount_vnd")
-        out.update(period=ref(data,"period"),acceptance=approved,invoice_ref=original,
+        out.update(period=ref(data,"period"),acceptance=dict(approved),invoice_ref=original,
                    amount_vnd=original_amount,review_amount_vnd=original_amount)
         if data.get("replacement_ref") not in (None,"") or data.get("replacement_amount") not in (None,""):
             replacement=ref(data,"replacement_ref")
@@ -119,33 +124,57 @@ def actions(row,role,uid,rs,prior):
     return []
 
 def current_actions(con,row,role,uid,rs):
-    prior={v["actor"] for v in con.execute("SELECT actor FROM commercial_events WHERE dossier=? AND revision=?",
-                                            (row["id"],row["revision"]))}
+    acted=con.execute("SELECT 1 FROM commercial_events WHERE dossier=? AND revision=? AND actor=? LIMIT 1",
+                      (row["id"],row["revision"],uid)).fetchone()
+    prior={uid} if acted is not None else set()
     return actions(row,role,uid,rs,prior)
 
-def view(con,row,role,uid,rs):
+def history(con,rid,page):
+    return page.select(con,"SELECT revision,created_at,payload FROM commercial_revisions WHERE dossier=?",
+                       (rid,),(("revision",True),),
+                       lambda r:{"revision":r["revision"],"created_at":r["created_at"],**json.loads(r["payload"])})
+
+def events(con,rid,page):
+    return page.select(con,"""SELECT version,revision,actor,action,reason,state,at
+        FROM commercial_events WHERE dossier=?""",(rid,),(("version",True),))
+
+def view(con,row,role,uid,rs,key=None):
     out=dict(row)
     out["actions"]=current_actions(con,row,role,uid,rs)
-    out["history"]=[{"revision":r["revision"],"created_at":r["created_at"],**json.loads(r["payload"])}
-                    for r in con.execute("SELECT * FROM commercial_revisions WHERE dossier=? ORDER BY revision DESC",(row["id"],))]
-    out["events"]=[dict(r) for r in con.execute(
-        "SELECT version,revision,actor,action,reason,state,at FROM commercial_events WHERE dossier=? ORDER BY version DESC",(row["id"],))]
+    path="/api/commercial/"+row["id"]
+    out.update(read_pages.history_fields(history(con,row["id"],read_pages.Page({},uid,path+"/history",key,allowed=()))))
+    out.update(read_pages.history_fields(events(con,row["id"],read_pages.Page({},uid,path+"/events",key,allowed=())),"events"))
     return out
 
-def list_cases(con,project,role,uid):
+def list_cases(con,project,role,uid,page):
     rs=roles(con,project,uid)
-    return [view(con,r,role,uid,rs) for r in con.execute(
-        "SELECT * FROM commercial_cases WHERE project=? ORDER BY due,id",(project,)) if may_view(r,role,uid,rs)]
+    sql="""SELECT c.*,r.payload,r.created_at,
+        EXISTS(SELECT 1 FROM commercial_events e WHERE e.dossier=c.id AND e.revision=c.revision AND e.actor=?) AS acted
+        FROM commercial_cases c JOIN commercial_revisions r ON r.dossier=c.id AND r.revision=c.revision
+        WHERE c.project=? AND (c.author=? OR (c.kind='contract' AND ?='manager') OR (c.kind<>'contract' AND ?))"""
+    # Filtering precedes LIMIT; invisible rows must not consume a visible page.
+    sql,args=read_pages.search(sql,("title","basis","json_extract(payload,'$.reference')"),page.q)
+    def summary(row):
+        prior={uid} if row.pop("acted") else set()
+        row["actions"]=actions(row,role,uid,rs,prior)
+        row["latest"]={"revision":row["revision"],"created_at":row.pop("created_at"),**json.loads(row.pop("payload"))}
+        return row
+    return page.select(con,sql,(uid,project,uid,role,bool(rs & {"finance_reviewer","final_approver","completion_recorder"}),*args),
+                       (("due",False),("id",False)),summary)
 
-def inbox_rows(con,uid):
-    # Only actionable rows (including a return to the author) may appear in any inbox.
-    rows=con.execute("""
-        SELECT c.*,m.role FROM commercial_cases c
-        JOIN members m ON m.project=c.project AND m.user=?
+# One authorized set query, rather than role/event reads for every candidate.
+INBOX_SQL="""
+        SELECT c.kind,c.id,c.project,c.title,c.due FROM commercial_cases c
+        JOIN members m ON m.project=c.project AND m.user=:uid
         WHERE c.state IN ('review','approval','returned','approved')
-    """,(uid,))
-    return [{"kind":r["kind"],"id":r["id"],"project":r["project"],"title":r["title"],"due":r["due"]}
-            for r in rows if current_actions(con,r,r["role"],uid,roles(con,r["project"],uid))]
+        AND ((c.author=:uid AND c.state='returned') OR (c.author<>:uid AND (
+          (c.kind='contract' AND c.state='review' AND m.role='manager') OR
+          (c.kind<>'contract' AND NOT EXISTS(SELECT 1 FROM commercial_events e
+            WHERE e.dossier=c.id AND e.revision=c.revision AND e.actor=:uid) AND
+           EXISTS(SELECT 1 FROM payment_roles r WHERE r.project=c.project AND r.user=:uid AND r.role=
+             CASE c.state WHEN 'review' THEN 'finance_reviewer' WHEN 'approval' THEN 'final_approver'
+             WHEN 'approved' THEN 'completion_recorder' END)))))
+    """
 
 def save_revision(con,row,data,uid,role,at):
     material=payload(con,row,data,uid,role)
@@ -156,7 +185,7 @@ def event(con,row,uid,action,reason,at):
     con.execute("INSERT INTO commercial_events VALUES(?,?,?,?,?,?,?,?)",
                 (row["id"],row["version"],row["revision"],uid,action,reason,row["state"],at))
 
-def create(con,project,role,uid,data):
+def create(con,project,role,uid,data,key=None):
     kind=data.get("kind")
     if kind not in KINDS:
         invalid()
@@ -173,9 +202,9 @@ def create(con,project,role,uid,data):
                    :basis,:state,:revision,:version)""",row)
     save_revision(con,row,data,uid,role,at)
     event(con,row,uid,"submit","Trình bản mẫu",at)
-    return view(con,row,role,uid,roles(con,project,uid))
+    return view(con,row,role,uid,roles(con,project,uid),key)
 
-def dossier(con,rid,uid,data):
+def authorized(con,rid,uid):
     r=con.execute("""
         SELECT c.*,m.role FROM commercial_cases c JOIN members m ON m.project=c.project AND m.user=?
         WHERE c.id=?
@@ -187,8 +216,12 @@ def dossier(con,rid,uid,data):
     rs=roles(con,row["project"],uid)
     if not may_view(row,role,uid,rs):
         raise Error(404,"Không tìm thấy hồ sơ.")
+    return row,role,rs
+
+def dossier(con,rid,uid,data,key=None):
+    row,role,rs=authorized(con,rid,uid)
     if data is None:
-        return view(con,row,role,uid,rs)
+        return view(con,row,role,uid,rs,key)
     version=data.get("version")
     action=data.get("action")
     if type(version) is not int or version<1 or action not in ("resubmit","return","review","approve","complete"):
@@ -212,4 +245,4 @@ def dossier(con,rid,uid,data):
     con.execute("UPDATE commercial_cases SET state=?,version=?,revision=? WHERE id=?",
                 (row["state"],row["version"],row["revision"],rid))
     event(con,row,uid,action,reason,at)
-    return view(con,row,role,uid,rs)
+    return view(con,row,role,uid,rs,key)

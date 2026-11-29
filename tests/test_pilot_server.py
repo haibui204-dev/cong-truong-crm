@@ -12,6 +12,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'pilot'))
 import tempfile
 import threading
 import unittest
+from urllib.parse import urlencode
 
 SPEC=importlib.util.spec_from_file_location("pilot_server",Path(__file__).resolve().parent.parent/"pilot"/"server.py")
 P=importlib.util.module_from_spec(SPEC)
@@ -59,6 +60,43 @@ class PilotTests(unittest.TestCase):
         self.assertIn("SameSite=Strict",head["Set-Cookie"])
         return head["Set-Cookie"].split(";")[0]
 
+    def collection(self,path,cookie,port=None):
+        """Read all explicit pages for a workflow assertion, validating each envelope.
+
+        Pagination bounds and query costs have their own isolated regression suite;
+        this helper keeps workflow assertions independent of a record's page.
+        """
+        items,seen,cursor=[],set(),None
+        while True:
+            query={"limit":50}
+            if cursor:
+                query["cursor"]=cursor
+            status,page,_=self.request("GET",path+("&" if "?" in path else "?")+urlencode(query),
+                                       cookie=cookie,port=port)
+            self.assertEqual(status,200,page)
+            self.assertIsInstance(page,dict)
+            self.assertIsInstance(page["items"],list)
+            self.assertEqual(page["limit"],50)
+            self.assertLessEqual(len(page["items"]),50)
+            items.extend(page["items"])
+            cursor=page["next_cursor"]
+            if cursor is None:
+                return items
+            self.assertIsInstance(cursor,str)
+            self.assertNotIn(cursor,seen,"A continuation cursor must make progress")
+            seen.add(cursor)
+
+    def finance_book(self,cookie,port=None):
+        """Reconcile the separate bounded finance resources for existing workflows."""
+        obligations=self.collection("/api/projects/A/finance",cookie,port)
+        return {
+            "obligations":obligations,
+            "eligible":self.collection("/api/projects/A/finance/eligible",cookie,port),
+            "vouchers":[payment for obligation in obligations
+                        for payment in self.collection(
+                            "/api/projects/A/finance/"+obligation["id"]+"/payments",cookie,port)],
+        }
+
     def assign(self,cookie,task_title="Nghiệm thu mô phỏng",assignee="site-a",due="2027-01-07"):
         return self.request("POST","/api/projects/A/tasks",{"title":task_title,"scope":"Hệ thống giả","acceptance":"Biên bản giả","due":due,"assignee":assignee},cookie)
 
@@ -79,7 +117,7 @@ class PilotTests(unittest.TestCase):
 
         manager=self.login("pm-a")
         path="/api/projects/A/tasks"
-        before=len(self.request("GET",path,cookie=manager)[1])
+        before=len(self.collection(path,manager))
         fields={"title":"Kiểm tra công trình 🏗️ — thử nghiệm","scope":"Đủ phạm vi mẫu",
                 "acceptance":"Biên bản đạt ✅","due":"2027-01-07","assignee":"site-a"}
         for invalid in ({**fields,"title":"Hồ sơ \ud800"},
@@ -87,7 +125,7 @@ class PilotTests(unittest.TestCase):
                         {**fields,"extra":{"\udfff":"invalid nested key"}}):
             with self.subTest(fields=repr(invalid)):
                 self.assertEqual(self.request("POST",path,invalid,manager)[0],400)
-        self.assertEqual(len(self.request("GET",path,cookie=manager)[1]),before)
+        self.assertEqual(len(self.collection(path,manager)),before)
 
         # The HTTP helper escapes emoji as paired surrogates; valid pairs must survive.
         status,task,_=self.request("POST",path,fields,manager)
@@ -99,7 +137,7 @@ class PilotTests(unittest.TestCase):
         a,b=self.login("pm-a"),self.login("site-b")
         status,task,_=self.assign(a)
         self.assertEqual(status,201)
-        self.assertEqual([x["id"] for x in self.request("GET","/api/projects",cookie=b)[1]],["B"])
+        self.assertEqual([x["id"] for x in self.collection("/api/projects",b)],["B"])
         for path in ("/api/projects/A/tasks","/api/projects/A/members","/api/projects/A/audit","/api/tasks/"+task["id"]):
             self.assertEqual(self.request("GET",path,cookie=b)[0],404)
         self.assertEqual(self.request("PATCH","/api/tasks/"+task["id"],{"status":"done","version":1},b)[0],404)
@@ -121,7 +159,7 @@ class PilotTests(unittest.TestCase):
                 port=other.server_port
                 again=self.login("pm-a",port)
                 self.assertEqual(self.request("GET",path,cookie=again,port=port)[1]["version"],4)
-                events=self.request("GET","/api/projects/A/audit",cookie=again,port=port)[1]
+                events=self.collection("/api/projects/A/audit",again,port)
                 self.assertEqual([(x["actor"],x["version"]) for x in reversed(events) if x["task"]==task["id"]],
                                  [("pm-a",1),("site-a",2),("site-a",3),("pm-a",4)])
             finally:
@@ -138,7 +176,7 @@ class PilotTests(unittest.TestCase):
             return self.request("PATCH",path,{"status":status,"version":1},w)[0]
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             self.assertEqual(sorted(pool.map(update,["doing","blocked"])),[200,409])
-        events=self.request("GET","/api/projects/A/audit",cookie=a)[1]
+        events=self.collection("/api/projects/A/audit",a)
         self.assertEqual(sorted(x["version"] for x in events if x["task"]==task["id"]),[1,2])
 
     def proposal(self, cookie, **changes):
@@ -157,7 +195,7 @@ class PilotTests(unittest.TestCase):
         self.assertEqual((status,p["state"],p["history"]),(201,"draft",[]))
         path="/api/proposals/"+p["id"]
         self.assertEqual(self.request("GET",path,cookie=pm)[0],404)
-        self.assertNotIn(p["id"],[x["id"] for x in self.request("GET","/api/projects/A/proposals",cookie=pm)[1]])
+        self.assertNotIn(p["id"],[x["id"] for x in self.collection("/api/projects/A/proposals",pm)])
         _,submitted,_=self.proposal_action(worker,p,"submit")
         self.assertEqual((submitted["state"],submitted["revision"]),("submitted",1))
         self.assertEqual(self.proposal_action(worker,submitted,"save")[0],409)
@@ -167,7 +205,7 @@ class PilotTests(unittest.TestCase):
         _,saved,_=self.proposal_action(worker,returned,"save",title="Cát thử lần 2",amount_vnd=950000)
         visible=self.request("GET",path,cookie=pm)[1]
         self.assertEqual((visible["title"],visible["amount_vnd"]),("Cát giả",900000))
-        visible_list=self.request("GET","/api/projects/A/proposals",cookie=pm)[1]
+        visible_list=self.collection("/api/projects/A/proposals",pm)
         self.assertEqual(next(x["title"] for x in visible_list if x["id"]==p["id"]),"Cát giả")
         _,new,_=self.proposal_action(worker,saved,"submit")
         status,end,_=self.proposal_action(pm,new,"approve",reason="Đủ căn cứ mẫu")
@@ -190,8 +228,7 @@ class PilotTests(unittest.TestCase):
         path="/api/proposals/"+item["id"]
 
         def queued(cookie):
-            status,rows,_=self.request("GET","/api/inbox",cookie=cookie)
-            self.assertEqual(status,200)
+            rows=self.collection("/api/inbox",cookie)
             return [row for row in rows if row["id"]==item["id"]]
 
         for cookie in (pm,author,peer,outside):
@@ -203,8 +240,9 @@ class PilotTests(unittest.TestCase):
 
         status,item,_=self.proposal_action(pm,item,"return",reason="Bổ sung căn cứ mẫu")
         self.assertEqual((status,item["state"]),(200,"returned"))
+        project_name=self.request("GET","/api/projects/A",cookie=author)[1]["name"]
         self.assertEqual(queued(author),[{"kind":"proposal","id":item["id"],"project":"A",
-                                         "title":item["title"],"due":None}])
+                                         "project_name":project_name,"title":item["title"],"due":None}])
         for cookie in (pm,peer,outside):
             self.assertEqual(queued(cookie),[])
         for cookie in (peer,outside):
@@ -303,7 +341,7 @@ class PilotTests(unittest.TestCase):
         pm,worker,item,supplier=self.finance_setup("Đối soát 01")
         self.assertEqual(self.obligation(pm,item,supplier,revision=1)[0],409)
         approved=self.finance_approve(pm,worker,item)
-        _,before,_=self.request("GET","/api/projects/A/finance",cookie=pm)
+        before=self.finance_book(pm)
         self.assertIn(approved["id"],[x["id"] for x in before["eligible"]])
         self.assertNotIn(approved["id"],[x["proposal"] for x in before["obligations"]])
         self.assertEqual(self.obligation(pm,approved,supplier,revision=2)[0],409)
@@ -321,7 +359,7 @@ class PilotTests(unittest.TestCase):
             t.start()
             try:
                 port=other.server_port
-                _,book,_=self.request("GET","/api/projects/A/finance",cookie=pm,port=port)
+                book=self.finance_book(pm,port)
                 saved=next(x for x in book["obligations"] if x["id"]==o["id"])
                 records=[x for x in book["vouchers"] if x["obligation"]==o["id"]]
                 self.assertEqual((saved["paid_vnd"],saved["balance_vnd"]),(900000,0))
@@ -358,7 +396,7 @@ class PilotTests(unittest.TestCase):
             return self.payment(pm,o["id"],voucher,600000)[0]
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
             self.assertEqual(sorted(pool.map(pay,["KT-519-A","KT-519-B"])),[201,409])
-        _,book,_=self.request("GET","/api/projects/A/finance",cookie=pm)
+        book=self.finance_book(pm)
         stored=next(x for x in book["obligations"] if x["id"]==o["id"])
         self.assertEqual((stored["paid_vnd"],stored["balance_vnd"]),(600000,300000))
         self.assertEqual(len([x for x in book["vouchers"] if x["obligation"]==o["id"]]),1)
@@ -379,12 +417,12 @@ class PilotTests(unittest.TestCase):
         self.assertEqual(self.request("PATCH",path,ok,w)[0],403)
         _,own,_=self.request("POST",url,data,pm)
         self.assertEqual(self.request("PATCH","/api/travel/"+own["id"],ok,pm)[0],403)
-        self.assertIn(tid,[r["id"] for r in self.request("GET","/api/inbox",cookie=pm)[1]])
+        self.assertIn(tid,[r["id"] for r in self.collection("/api/inbox",pm)])
         self.assertEqual(self.request("PATCH",path,{"outcome":"approved","reason":""},pm)[0],400)
         self.assertEqual(self.request("PATCH",path,ok,pm)[1]["state"],"approved")
         self.assertEqual(self.request("PATCH",path,ok,pm)[0],409)
         self.assertEqual(self.request("GET",path,cookie=w)[1]["reason"],ok["reason"])
-        self.assertNotIn(tid,[r["id"] for r in self.request("GET","/api/inbox",cookie=pm)[1]])
+        self.assertNotIn(tid,[r["id"] for r in self.collection("/api/inbox",pm)])
         self.assertEqual(self.request("POST","/api/projects/A/finance",{
             "proposal":tid,"revision":1,"supplier":"a"*24},pm)[0],404)
 
@@ -405,7 +443,7 @@ class PilotTests(unittest.TestCase):
         _,p,_=self.proposal_action(w,p,"submit")
         ids={task["id"],p["id"],c["id"]}
         def queue(cookie):
-            return [x["id"] for x in self.request("GET","/api/inbox",cookie=cookie)[1] if x["id"] in ids]
+            return [x["id"] for x in self.collection("/api/inbox",cookie) if x["id"] in ids]
         self.assertEqual(queue(w),[c["id"],task["id"]])
         self.assertEqual(queue(pm),[p["id"]])
         self.assertEqual(queue(b),[])
@@ -441,11 +479,11 @@ class PilotTests(unittest.TestCase):
                     restored_pm=self.login("pm-a",port)
                     restored_other=self.login("site-b",port)
                     self.assertEqual(self.request("GET","/api/projects/A/finance",cookie=restored_other,port=port)[0],404)
-                    _,book,_=self.request("GET","/api/projects/A/finance",cookie=restored_pm,port=port)
+                    book=self.finance_book(restored_pm,port)
                     row=next(x for x in book["obligations"] if x["id"]==o["id"])
                     self.assertEqual((row["amount_vnd"],row["paid_vnd"],row["balance_vnd"]),(900000,400000,500000))
                     self.assertEqual([x["voucher"] for x in book["vouchers"] if x["obligation"]==o["id"]],["RECOVERY-01"])
-                    events=self.request("GET","/api/projects/A/audit",cookie=restored_pm,port=port)[1]
+                    events=self.collection("/api/projects/A/audit",restored_pm,port)
                     self.assertEqual(next(x for x in events if x["task"]==task["id"])["actor"],"pm-a")
                 finally:
                     restored.shutdown()
@@ -489,11 +527,10 @@ class PilotTests(unittest.TestCase):
                 t.start()
                 try:
                     port=service.server_port
-                    status,rows,_=self.request("GET","/api/projects/C/intake-samples",cookie=cookie,port=port)
-                    self.assertEqual(status,200)
+                    rows=self.collection("/api/projects/C/intake-samples",cookie,port)
                     self.assertEqual([r["observed_state"] for r in rows],["approved","completed"])
                     self.assertEqual(self.request("GET","/api/projects/C/intake-samples",port=port)[0],401)
-                    self.assertEqual(self.request("GET","/api/projects/A/intake-samples",cookie=cookie,port=port)[1],[])
+                    self.assertEqual(self.collection("/api/projects/A/intake-samples",cookie,port),[])
                 finally:
                     service.shutdown()
                     t.join(timeout=3)
@@ -511,7 +548,7 @@ class PilotTests(unittest.TestCase):
         def advance(user,version):
             return self.request("PATCH",url,{"action":"advance","version":version,"reason":"Có căn cứ thử"},user)
         def visible(user):
-            return claim in {x["id"] for x in self.request("GET","/api/inbox",cookie=user)[1]}
+            return claim in {x["id"] for x in self.collection("/api/inbox",user)}
         self.assertEqual(self.request("GET",url,cookie=outside)[0],404)
         self.assertEqual(advance(outside,1)[0],404)
         self.assertEqual(advance(author,1)[0],403)
@@ -525,7 +562,7 @@ class PilotTests(unittest.TestCase):
         self.assertEqual(advance(finance,2)[1]["state"],"approval")
         self.assertEqual(advance(director,3)[1]["state"],"approved")
         self.assertTrue(visible(archive))
-        book=self.request("GET","/api/projects/A/finance",cookie=technical)[1]
+        book=self.finance_book(technical)
         self.assertFalse(any(x["proposal"]==claim for x in book["obligations"]))
         self.assertFalse(any(x["id"]==claim for x in book["eligible"]))
         self.assertEqual(advance(director,4)[0],403)
@@ -550,7 +587,7 @@ class PilotTests(unittest.TestCase):
         fields={"title":"Nghiệm thu giả","category":"acceptance","due":"2027-03-11",
                 "reference":"MAU-KT-01","scope":"Hạng mục thử","evidence":"Bằng chứng mẫu A"}
         self.assertEqual(self.request("POST",listing,{**fields,"reference":"chứng từ thật"},author)[0],400)
-        self.assertNotIn(fields["title"],[x["title"] for x in self.request("GET",listing,cookie=author)[1]])
+        self.assertNotIn(fields["title"],[x["title"] for x in self.collection(listing,author)])
         status,item,_=self.request("POST",listing,fields,author)
         self.assertEqual((status,item["state"],item["version"]),(201,"submitted",1))
         key=item["id"]
@@ -558,7 +595,7 @@ class PilotTests(unittest.TestCase):
         def change(c,action,version,**extra):
             return self.request("PATCH",path,dict(action=action,version=version,**extra),c)
         def queued(c):
-            return key in {x["id"] for x in self.request("GET","/api/inbox",cookie=c)[1]}
+            return key in {x["id"] for x in self.collection("/api/inbox",c)}
         self.assertEqual(self.request("GET",path,cookie=outside)[0],404)
         self.assertEqual(change(outside,"approve",1,reason="Sai quyền")[0],404)
         self.assertEqual(change(author,"approve",1,reason="Tự duyệt")[0],403)
@@ -581,7 +618,7 @@ class PilotTests(unittest.TestCase):
                          [("MAU-KT-02","approved","Bằng chứng mẫu B"),("MAU-KT-01","returned","Bằng chứng mẫu A")])
         self.assertFalse(queued(pm))
         self.assertEqual(change(author,"resubmit",4,**revised)[0],409)
-        finance=self.request("GET","/api/projects/A/finance",cookie=pm)[1]
+        finance=self.finance_book(pm)
         self.assertFalse(any(x.get("proposal",x["id"])==key for x in finance["eligible"]+finance["obligations"]))
         with closing(P.db(self.path)) as con,con:
             for name in ("technical_revisions","technical_decisions"):
@@ -667,7 +704,7 @@ class PilotTests(unittest.TestCase):
         pm,a,b=[self.login(u) for u in ("pm-a","site-a","site-b")]
         path="/api/projects/A/commercial"
         finance="/api/projects/A/finance"
-        before=self.request("GET",finance,cookie=pm)[1]
+        before=self.finance_book(pm)
         fields=self.commercial_fields("contract")
         code,row,_=self.request("POST",path,fields,a)
         self.assertEqual(code,201)
@@ -675,7 +712,7 @@ class PilotTests(unittest.TestCase):
         self.assertEqual(self.commercial_change(a,row,"approve")[0],403)
         code,returned,_=self.commercial_change(pm,row,"return",reason="Thiếu hạng mục")
         self.assertEqual(code,200)
-        self.assertIn(row["id"],[r["id"] for r in self.request("GET","/api/inbox",cookie=a)[1]])
+        self.assertIn(row["id"],[r["id"] for r in self.collection("/api/inbox",a)])
         self.assertEqual(self.commercial_change(a,returned,"resubmit",basis="MAU-HD-KHAC")[0],400)
         code,revised,_=self.commercial_change(a,returned,"resubmit",reference="MAU-BAN-B",content="Đủ hạng mục")
         self.assertEqual(code,200)
@@ -691,12 +728,12 @@ class PilotTests(unittest.TestCase):
         self.assertEqual([v["reference"] for v in readback["history"]],["MAU-BAN-B","MAU-BAN-A"])
         self.assertEqual([(e["revision"],e["action"],e["reason"]) for e in readback["events"] if e["action"] in ("return","approve")],
                          [(2,"approve","Ý kiến mẫu"),(1,"return","Thiếu hạng mục")])
-        self.assertEqual(self.request("GET",finance,cookie=pm)[1],before)
+        self.assertEqual(self.finance_book(pm),before)
 
     def test_advance_approval_and_completion_leave_financial_totals_unchanged(self):
         pm,a,fin,dir_,archive,b=[self.login(u) for u in ("pm-a","site-a","finance-a","director-a","archive-a","site-b")]
         finance="/api/projects/A/finance"
-        before=self.request("GET",finance,cookie=pm)[1]
+        before=self.finance_book(pm)
         fields=self.commercial_fields("advance")
         url="/api/projects/A/commercial"
         self.assertEqual(self.request("POST",url,{**fields,"amount_vnd":True},a)[0],400)
@@ -710,10 +747,10 @@ class PilotTests(unittest.TestCase):
         self.assertEqual(self.commercial_change(fin,checked,"approve")[0],403)
         _,approved,_=self.commercial_change(dir_,checked,"approve")
         self.assertEqual(approved["state"],"approved")
-        self.assertEqual(self.request("GET",finance,cookie=pm)[1],before)
+        self.assertEqual(self.finance_book(pm),before)
         _,done,_=self.commercial_change(archive,approved,"complete")
         self.assertEqual(done["state"],"completed")
-        self.assertEqual(self.request("GET",finance,cookie=pm)[1],before)
+        self.assertEqual(self.finance_book(pm),before)
 
     def test_settlement_links_only_approved_acceptance_revision_and_keeps_replacement(self):
         pm,a,fin,dir_,archive,b=[self.login(u) for u in ("pm-a","site-a","finance-a","director-a","archive-a","site-b")]
@@ -726,9 +763,9 @@ class PilotTests(unittest.TestCase):
         _,v2,_=self.request("PATCH",tech,{**fields,"version":ret["version"],"action":"resubmit",
                                                    "reference":"MAU-NT-V2"},a)
         options="/api/projects/A/acceptance-options"
-        self.assertNotIn(v1["id"],[v["id"] for v in self.request("GET",options,cookie=a)[1]])
+        self.assertNotIn(v1["id"],[v["id"] for v in self.collection(options,a)])
         self.assertEqual(self.request("PATCH",tech,{"version":v2["version"],"action":"approve","reason":"Đủ"},pm)[0],200)
-        self.assertIn((v1["id"],2),[(v["id"],v["revision"]) for v in self.request("GET",options,cookie=a)[1]])
+        self.assertIn((v1["id"],2),[(v["id"],v["revision"]) for v in self.collection(options,a)])
         self.assertEqual(self.request("GET",options,cookie=b)[0],404)
         # Create approved evidence for the other project with synthetic membership in the test database.
         with closing(P.db(self.path)) as c,c:
@@ -737,7 +774,7 @@ class PilotTests(unittest.TestCase):
             c.execute("INSERT INTO technical_revisions VALUES(?,1,?,?,?,0)",("b"*24,"MAU-NGOAI","Mẫu","Mẫu"))
             c.execute("INSERT INTO technical_decisions VALUES(?,1,?,'approved',?,0)",("b"*24,"pm-a","Mẫu"))
         finance="/api/projects/A/finance"
-        before=self.request("GET",finance,cookie=pm)[1]
+        before=self.finance_book(pm)
         fields={**self.commercial_fields("settlement"),"technical_id":v1["id"],"technical_revision":2,
                 "invoice_ref":"MAU-INV-01","amount_vnd":1000,"replacement_ref":"MAU-INV-02","replacement_amount":900}
         route="/api/projects/A/commercial"
@@ -758,7 +795,7 @@ class PilotTests(unittest.TestCase):
         self.assertEqual((saved["invoice_ref"],saved["replacement_ref"],saved["review_amount_vnd"]),
                          ("MAU-INV-01","MAU-INV-02",900))
         self.assertEqual([v["revision"] for v in self.request("GET",tech,cookie=a)[1]["history"]],[2,1])
-        self.assertEqual(self.request("GET",finance,cookie=pm)[1],before)
+        self.assertEqual(self.finance_book(pm),before)
         with closing(P.db(self.path)) as c,c:
             for table in ("commercial_events","commercial_revisions"):
                 with self.assertRaises(sqlite3.IntegrityError):

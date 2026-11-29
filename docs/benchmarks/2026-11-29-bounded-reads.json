@@ -1,0 +1,472 @@
+{
+  "schema_version": 1,
+  "measured_at_utc": "2026-11-29T09:19:17.427462+00:00",
+  "source_sha256": {
+    "pilot/backup.py": "356d066e614a6a25868879a15ee714f4ca44f8f68386efbc6edd8e7e617b3580",
+    "pilot/commercial.py": "b671814c16c44b439de7eb5b152a5946505acb788cda4e236fc10ec7cdf84090",
+    "pilot/intake_fixture.py": "787b1ed052147a0ea5b3efea1efd79eea99d92e556f2a4cb227bea2d53e3d9bc",
+    "pilot/payment_flow.py": "5c70d17d0786d09f76f3c775b624fdaa2cb1a30a33e3fcdbdd36140ba99bb7a7",
+    "pilot/read_pages.py": "89bdbcb118d5eb1c04189dd10ae43740c278038020bb8b5f30065a1a31cda983",
+    "pilot/server.py": "f5418d83ea747adb4a56cd51d3b8ee24d7d25ade816cf17717c2f181a8c49622"
+  },
+  "environment": {
+    "python": "3.12.14",
+    "sqlite": "3.53.1",
+    "os": "Linux",
+    "visible_cpu_count": 9
+  },
+  "method": {
+    "scales": [
+      100,
+      1000,
+      5000
+    ],
+    "default_page_limit": 50,
+    "untraced_repeats": 3,
+    "source_scope": "Python API modules; the browser frontend is not exercised by this probe.",
+    "query_count": "One traced SELECT/WITH sample; excludes seed/login/PRAGMA/transaction commands.",
+    "timing": "Three serial loopback HTTP samples after one traced warmup; shared generator/server host.",
+    "fixtures": "Same deterministic synthetic business rows as the archived full-list growth probe.",
+    "limits": "Fresh temporary database only; <=100 MiB; 55-second wall budget per scale.",
+    "limitations": [
+      "First pages and full-list baseline return intentionally different amounts of data.",
+      "No production capacity, independent generator, WAN, TLS or browser timing measurement.",
+      "Counts/summaries may examine more rows as stored data grows even with fixed query count.",
+      "No p95/p99 claims from three samples."
+    ]
+  },
+  "results": [
+    {
+      "records_per_main_module_A": 100,
+      "database_bytes": 765952,
+      "table_counts": {
+        "audit": 175,
+        "commercial_cases": 101,
+        "commercial_events": 301,
+        "commercial_revisions": 201,
+        "correspondence": 100,
+        "intake_samples": 0,
+        "members": 6,
+        "obligations": 16,
+        "payment_case_events": 100,
+        "payment_cases": 100,
+        "payment_records": 32,
+        "payment_roles": 4,
+        "projects": 2,
+        "proposal_decisions": 166,
+        "proposal_revisions": 201,
+        "proposals": 101,
+        "sessions": 0,
+        "suppliers": 1,
+        "tasks": 101,
+        "technical_cases": 100,
+        "technical_decisions": 150,
+        "technical_revisions": 200,
+        "travel_decisions": 0,
+        "travel_requests": 100,
+        "users": 6
+      },
+      "measurements": {
+        "manager_inbox": {
+          "path": "/api/inbox",
+          "rows": 50,
+          "limit": 50,
+          "has_next_page": true,
+          "sql_selects": 3,
+          "payload_bytes": 9204,
+          "untraced_http_ms": [
+            2.85,
+            3.003,
+            2.844
+          ],
+          "median_http_ms": 2.85,
+          "summary": {
+            "total": 317,
+            "overdue": 0,
+            "today": 0
+          },
+          "matched": 317
+        },
+        "manager_tasks": {
+          "path": "/api/projects/A/tasks",
+          "rows": 50,
+          "limit": 50,
+          "has_next_page": true,
+          "sql_selects": 3,
+          "payload_bytes": 20009,
+          "untraced_http_ms": [
+            1.72,
+            1.303,
+            1.286
+          ],
+          "median_http_ms": 1.303
+        },
+        "manager_payment_cases": {
+          "path": "/api/projects/A/payment-cases",
+          "rows": 50,
+          "limit": 50,
+          "has_next_page": true,
+          "sql_selects": 4,
+          "payload_bytes": 14743,
+          "untraced_http_ms": [
+            1.488,
+            1.417,
+            1.654
+          ],
+          "median_http_ms": 1.488
+        },
+        "manager_technical": {
+          "path": "/api/projects/A/technical",
+          "rows": 50,
+          "limit": 50,
+          "has_next_page": true,
+          "sql_selects": 3,
+          "payload_bytes": 32890,
+          "untraced_http_ms": [
+            1.865,
+            1.752,
+            1.7
+          ],
+          "median_http_ms": 1.752
+        },
+        "manager_commercial": {
+          "path": "/api/projects/A/commercial",
+          "rows": 33,
+          "limit": 50,
+          "has_next_page": false,
+          "sql_selects": 4,
+          "payload_bytes": 16275,
+          "untraced_http_ms": [
+            1.653,
+            1.599,
+            1.503
+          ],
+          "median_http_ms": 1.599
+        },
+        "author_commercial": {
+          "path": "/api/projects/A/commercial",
+          "rows": 50,
+          "limit": 50,
+          "has_next_page": true,
+          "sql_selects": 4,
+          "payload_bytes": 29863,
+          "untraced_http_ms": [
+            1.847,
+            1.89,
+            1.745
+          ],
+          "median_http_ms": 1.847
+        },
+        "manager_finance": {
+          "path": "/api/projects/A/finance",
+          "rows": 16,
+          "limit": 50,
+          "has_next_page": false,
+          "sql_selects": 3,
+          "payload_bytes": 5261,
+          "untraced_http_ms": [
+            1.435,
+            1.421,
+            1.205
+          ],
+          "median_http_ms": 1.421,
+          "all_visible_obligation_balances_match_fixture": true
+        }
+      },
+      "integrity_check": "ok",
+      "foreign_key_check": "ok",
+      "elapsed_seconds": 0.484
+    },
+    {
+      "records_per_main_module_A": 1000,
+      "database_bytes": 5246976,
+      "table_counts": {
+        "audit": 1750,
+        "commercial_cases": 1001,
+        "commercial_events": 3001,
+        "commercial_revisions": 2001,
+        "correspondence": 1000,
+        "intake_samples": 0,
+        "members": 6,
+        "obligations": 166,
+        "payment_case_events": 1000,
+        "payment_cases": 1000,
+        "payment_records": 332,
+        "payment_roles": 4,
+        "projects": 2,
+        "proposal_decisions": 1666,
+        "proposal_revisions": 2001,
+        "proposals": 1001,
+        "sessions": 0,
+        "suppliers": 1,
+        "tasks": 1001,
+        "technical_cases": 1000,
+        "technical_decisions": 1500,
+        "technical_revisions": 2000,
+        "travel_decisions": 0,
+        "travel_requests": 1000,
+        "users": 6
+      },
+      "measurements": {
+        "manager_inbox": {
+          "path": "/api/inbox",
+          "rows": 50,
+          "limit": 50,
+          "has_next_page": true,
+          "sql_selects": 3,
+          "payload_bytes": 9353,
+          "untraced_http_ms": [
+            10.911,
+            9.89,
+            11.095
+          ],
+          "median_http_ms": 10.911,
+          "summary": {
+            "total": 3167,
+            "overdue": 0,
+            "today": 0
+          },
+          "matched": 3167
+        },
+        "manager_tasks": {
+          "path": "/api/projects/A/tasks",
+          "rows": 50,
+          "limit": 50,
+          "has_next_page": true,
+          "sql_selects": 3,
+          "payload_bytes": 19976,
+          "untraced_http_ms": [
+            1.353,
+            1.504,
+            1.454
+          ],
+          "median_http_ms": 1.454
+        },
+        "manager_payment_cases": {
+          "path": "/api/projects/A/payment-cases",
+          "rows": 50,
+          "limit": 50,
+          "has_next_page": true,
+          "sql_selects": 4,
+          "payload_bytes": 14845,
+          "untraced_http_ms": [
+            1.536,
+            1.84,
+            4.402
+          ],
+          "median_http_ms": 1.84
+        },
+        "manager_technical": {
+          "path": "/api/projects/A/technical",
+          "rows": 50,
+          "limit": 50,
+          "has_next_page": true,
+          "sql_selects": 3,
+          "payload_bytes": 33058,
+          "untraced_http_ms": [
+            1.864,
+            1.754,
+            1.712
+          ],
+          "median_http_ms": 1.754
+        },
+        "manager_commercial": {
+          "path": "/api/projects/A/commercial",
+          "rows": 50,
+          "limit": 50,
+          "has_next_page": true,
+          "sql_selects": 4,
+          "payload_bytes": 24997,
+          "untraced_http_ms": [
+            1.905,
+            1.728,
+            1.812
+          ],
+          "median_http_ms": 1.812
+        },
+        "author_commercial": {
+          "path": "/api/projects/A/commercial",
+          "rows": 50,
+          "limit": 50,
+          "has_next_page": true,
+          "sql_selects": 4,
+          "payload_bytes": 30052,
+          "untraced_http_ms": [
+            2.14,
+            1.821,
+            1.937
+          ],
+          "median_http_ms": 1.937
+        },
+        "manager_finance": {
+          "path": "/api/projects/A/finance",
+          "rows": 50,
+          "limit": 50,
+          "has_next_page": true,
+          "sql_selects": 3,
+          "payload_bytes": 16606,
+          "untraced_http_ms": [
+            2.129,
+            1.882,
+            2.761
+          ],
+          "median_http_ms": 2.129,
+          "all_visible_obligation_balances_match_fixture": true
+        }
+      },
+      "integrity_check": "ok",
+      "foreign_key_check": "ok",
+      "elapsed_seconds": 0.61
+    },
+    {
+      "records_per_main_module_A": 5000,
+      "database_bytes": 24969216,
+      "table_counts": {
+        "audit": 8750,
+        "commercial_cases": 5001,
+        "commercial_events": 15001,
+        "commercial_revisions": 10001,
+        "correspondence": 5000,
+        "intake_samples": 0,
+        "members": 6,
+        "obligations": 833,
+        "payment_case_events": 5000,
+        "payment_cases": 5000,
+        "payment_records": 1666,
+        "payment_roles": 4,
+        "projects": 2,
+        "proposal_decisions": 8333,
+        "proposal_revisions": 10001,
+        "proposals": 5001,
+        "sessions": 0,
+        "suppliers": 1,
+        "tasks": 5001,
+        "technical_cases": 5000,
+        "technical_decisions": 7500,
+        "technical_revisions": 10000,
+        "travel_decisions": 0,
+        "travel_requests": 5000,
+        "users": 6
+      },
+      "measurements": {
+        "manager_inbox": {
+          "path": "/api/inbox",
+          "rows": 50,
+          "limit": 50,
+          "has_next_page": true,
+          "sql_selects": 3,
+          "payload_bytes": 9698,
+          "untraced_http_ms": [
+            48.824,
+            46.685,
+            48.231
+          ],
+          "median_http_ms": 48.231,
+          "summary": {
+            "total": 15833,
+            "overdue": 0,
+            "today": 0
+          },
+          "matched": 15833
+        },
+        "manager_tasks": {
+          "path": "/api/projects/A/tasks",
+          "rows": 50,
+          "limit": 50,
+          "has_next_page": true,
+          "sql_selects": 3,
+          "payload_bytes": 19961,
+          "untraced_http_ms": [
+            1.357,
+            1.334,
+            1.375
+          ],
+          "median_http_ms": 1.357
+        },
+        "manager_payment_cases": {
+          "path": "/api/projects/A/payment-cases",
+          "rows": 50,
+          "limit": 50,
+          "has_next_page": true,
+          "sql_selects": 4,
+          "payload_bytes": 14885,
+          "untraced_http_ms": [
+            1.442,
+            1.58,
+            1.361
+          ],
+          "median_http_ms": 1.442
+        },
+        "manager_technical": {
+          "path": "/api/projects/A/technical",
+          "rows": 50,
+          "limit": 50,
+          "has_next_page": true,
+          "sql_selects": 3,
+          "payload_bytes": 33273,
+          "untraced_http_ms": [
+            1.834,
+            1.806,
+            1.758
+          ],
+          "median_http_ms": 1.806
+        },
+        "manager_commercial": {
+          "path": "/api/projects/A/commercial",
+          "rows": 50,
+          "limit": 50,
+          "has_next_page": true,
+          "sql_selects": 4,
+          "payload_bytes": 25087,
+          "untraced_http_ms": [
+            2.1,
+            1.8,
+            1.864
+          ],
+          "median_http_ms": 1.864
+        },
+        "author_commercial": {
+          "path": "/api/projects/A/commercial",
+          "rows": 50,
+          "limit": 50,
+          "has_next_page": true,
+          "sql_selects": 4,
+          "payload_bytes": 30130,
+          "untraced_http_ms": [
+            2.015,
+            2.053,
+            1.899
+          ],
+          "median_http_ms": 2.015
+        },
+        "manager_finance": {
+          "path": "/api/projects/A/finance",
+          "rows": 50,
+          "limit": 50,
+          "has_next_page": true,
+          "sql_selects": 3,
+          "payload_bytes": 16606,
+          "untraced_http_ms": [
+            3.354,
+            3.549,
+            3.985
+          ],
+          "median_http_ms": 3.549,
+          "all_visible_obligation_balances_match_fixture": true
+        }
+      },
+      "integrity_check": "ok",
+      "foreign_key_check": "ok",
+      "elapsed_seconds": 1.566
+    }
+  ],
+  "query_counts_stable_across_scales": {
+    "manager_inbox": true,
+    "manager_tasks": true,
+    "manager_payment_cases": true,
+    "manager_technical": true,
+    "manager_commercial": true,
+    "author_commercial": true,
+    "manager_finance": true
+  }
+}
