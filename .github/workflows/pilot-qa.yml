@@ -1,23 +1,30 @@
 name: CRM pilot QA
 on:
   pull_request:
-    branches: ["sprint/**", "audit/**"]
+    branches: ["main", "sprint/**", "audit/**", "perf/**", "dev/production-foundation"]
 permissions:
   contents: read
 jobs:
   pilot:
     runs-on: ubuntu-24.04
     timeout-minutes: 12
+    env:
+      PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+      - name: Record runtime versions
+        run: |
+          python3 --version
+          python3 -c "import sqlite3; print('SQLite', sqlite3.sqlite_version)"
+          node --version
       - name: Server, recovery and JS regression
         run: |
           python3 -B tests/test_pilot_server.py -v
           python3 -B tests/test_pilot_reads.py -v
           python3 -B tests/test_payment_flow.py -v
-          node --test tests/*.test.js
+          node --test tests/model.test.js tests/pilot_planning.test.js
           node --check pilot/ui.js
       - name: Install test-only Chromium
         run: |

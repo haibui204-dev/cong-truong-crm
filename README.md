@@ -2,6 +2,16 @@
 
 Bản CRM riêng cho quản lý xây dựng, tham khảo cách tổ chức nghiệp vụ trong tài liệu công khai FastCons. Dự án độc lập với website Company59. Chỉ sử dụng dữ liệu giả; không kết nối hoặc đồng bộ FastCons.
 
+## Phát triển song song trên nhiều hệ điều hành
+
+Bắt đầu từ nhánh chung **`dev/production-foundation`**, chứa ứng viên PR #11 và bộ chỉ dẫn phát triển dài hạn. Mỗi máy/OS dùng clone, môi trường Python và database giả riêng; mỗi tác vụ có một người phụ trách và một nhánh. `main` hiện vẫn là M0 cũ.
+
+- [AGENTS.md — chỉ dẫn cho người phát triển và agent](AGENTS.md)
+- [Engineering directive — kiến trúc, invariant và cổng production](docs/engineering-directive.md)
+- [Parallel development — Linux, macOS, Windows/WSL2, nhánh và bàn giao](docs/parallel-development.md)
+
+QA đầy đủ hiện chạy trên Ubuntu; Windows nên dùng WSL2 cho bộ kiểm thử hiện tại. Hướng dẫn ghi rõ giới hạn native Windows và bằng chứng còn thiếu trên macOS. Nhánh chung và các PR tiếp tục ở phạm vi dữ liệu giả/draft cho đến khi có quyết định tích hợp hoặc triển khai riêng.
+
 ## Bản pilot hiện tại
 
 Các nhánh sprint và nhánh audit chứa ứng dụng Python/SQLite trong **`pilot/`**. Bản này có đăng nhập thử, phân quyền dự án, giao việc, đề xuất vật tư, hồ sơ kỹ thuật/thanh toán/thương mại, đối soát và công văn. `site/` là bản M0 cũ, lưu dữ liệu trong trình duyệt; mở `site/index.html` không mở bản pilot mới.

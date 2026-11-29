@@ -11,3 +11,15 @@ node_modules/
 /qa-artifacts/
 /test-results/
 /playwright-report/
+
+# Machine-local configuration and synthetic runtime state
+.env
+.env.*
+!.env.example
+!.env.*.example
+/.local-data/
+
+# Operating-system metadata
+.DS_Store
+Thumbs.db
+Desktop.ini

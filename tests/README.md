@@ -1,14 +1,18 @@
 # Kiểm thử Công Trường CRM
 
+## Môi trường và phát triển nhiều OS
+
+Xem [hướng dẫn phát triển song song](../docs/parallel-development.md) cho clone/venv/database riêng, lệnh Bash/PowerShell và bằng chứng theo OS. QA đầy đủ hiện có trên Ubuntu. Kiểm thử quyền backup dùng POSIX `0600`; native Windows cần chính sách/quyền ACL tương đương và chưa được xác nhận. Dùng WSL2 với dữ liệu trong filesystem Linux cho bộ hiện tại. Các probe có `SIGALRM` không chạy như lệnh native Windows. Không bỏ kiểm thử quyền để gọi kết quả là đầy đủ.
+
 ## Pilot Python/SQLite và UI
 
-Từ thư mục gốc checkout, dùng Python 3.12 và Node:
+Từ thư mục gốc checkout, dùng Python 3.12 và Node có test runner tích hợp. Các lệnh dưới đây là POSIX; dùng interpreter của venv như hướng dẫn và đặt `PYTHONUTF8=1` cho cả subprocess. CI ghi phiên bản Python/SQLite/Node thực tế; Node chưa được pin thành hợp đồng runtime production:
 
 ```sh
 python3 -B tests/test_pilot_server.py -v
 python3 -B tests/test_pilot_reads.py -v
 python3 -B tests/test_payment_flow.py -v
-node --test tests/*.test.js
+node --test tests/model.test.js tests/pilot_planning.test.js
 node --check pilot/ui.js
 ```
 
@@ -33,7 +37,7 @@ Có thể đặt `CRM_CHROMIUM` thành đường dẫn Chromium đã cài. Đặ
 
 Hai hồi quy mới kiểm tra request thương mại chưa nhận đủ body không giữ khóa ghi SQLite, và JSON có Unicode không hợp lệ trả 400 nhưng tiếng Việt/emoji hợp lệ vẫn được lưu. Các kiểm thử này nằm trong `tests/test_pilot_server.py`.
 
-[Các probe hiệu năng](performance/README.md) dùng dữ liệu giả mới, loopback và giới hạn nhỏ để đo tăng trưởng truy vấn/dung lượng, đuôi độ trễ kết nối và tính chính xác số nguyên. Không dùng kết quả này làm cam kết số người dùng production; cổng kiểm thử production nằm trong [kế hoạch năng lực tải](../docs/production-capacity-plan.md). CI kiểm thử chức năng cho PR vào cả nhánh `sprint/**` và `audit/**`; không dùng microbenchmark làm ngưỡng throughput CI.
+[Các probe hiệu năng](performance/README.md) dùng dữ liệu giả mới, loopback và giới hạn nhỏ để đo tăng trưởng truy vấn/dung lượng, đuôi độ trễ kết nối và tính chính xác số nguyên. Không dùng kết quả này làm cam kết số người dùng production; cổng kiểm thử production nằm trong [kế hoạch năng lực tải](../docs/production-capacity-plan.md). CI kiểm thử chức năng cho PR vào `main`, `sprint/**`, `audit/**`, `perf/**` và nhánh chung `dev/production-foundation`; không dùng microbenchmark làm ngưỡng throughput CI.
 
 ## M0 cũ
 
