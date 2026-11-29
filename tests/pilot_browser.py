@@ -223,7 +223,7 @@ def exercise(browser, width, height, mobile):
                     def commercial_new(kind,title,ref):
                         details("Lập "+kind,root)
                         form=root.locator("details[open]").filter(has_text="Lập "+kind).locator("form")
-                        label("Tên hồ sơ mẫu",title,form)
+                        label("Tên hồ sơ "+kind.lower()+" mẫu",title,form)
                         label("Mã hợp đồng gốc thử" if kind=="Hợp đồng/dự toán" else "Mã căn cứ gốc thử","MAU-HDGOC",form)
                         label("Hạn hồ sơ mẫu","2027-02-04",form)
                         label("Mã phiên bản thử",ref,form)

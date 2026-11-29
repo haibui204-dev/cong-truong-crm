@@ -378,7 +378,7 @@ function renderCommercial(items,options,project){
  for(const [kind,label] of Object.entries(commercialKind)){
   if(kind==="settlement"&&!options.length){root.append(el("p","Cần bản nghiệm thu đã duyệt để trình quyết toán/hóa đơn."));continue;}
   root.append(recordForm("Lập "+label,"Trình "+label,base,x=>commercialWire({...x,kind}),form=>{
-   field(form,"Tên hồ sơ mẫu","title","input",undefined,150);
+   field(form,"Tên hồ sơ "+label.toLowerCase()+" mẫu","title","input",undefined,150);
    field(form,kind==="contract"?"Mã hợp đồng gốc thử":"Mã căn cứ gốc thử","basis","input",undefined,48);
    datedField(form,"Hạn hồ sơ mẫu");
    commercialFields(form,kind,options);
