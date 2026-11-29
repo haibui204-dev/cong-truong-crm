@@ -15,7 +15,7 @@ Use relevant architecture decisions and contracts when they are introduced. Trea
 
 ## Baseline and parallel ownership
 
-The shared development branch for this handoff is `dev/production-foundation`, initially based on `cec978260d034eca720de22bce5063159fcbf8d9` from draft PR #11. Refresh remote state and record the exact base SHA before editing. `main` is an earlier prototype at this handoff; do not assume it contains the latest work.
+The shared development candidate for this handoff is `integration/production-foundation-20261129`, starting from reviewed PR #14 head `3aede1e424da3c4287bbed8f4f884dbecf5828ab` and containing the dependent PR #11–14 stack. See the [integration baseline](docs/integration-baseline-2026-11-29.md) for pinned source heads and acceptance evidence. It succeeds `dev/production-foundation` as the base for new dependent work; existing draft PRs retain their branches and bases. Refresh remote state and record the exact base SHA before editing. `main` is an earlier prototype at this handoff; do not assume it contains the latest work.
 
 Use one task owner and one feature branch per task. Start from the agreed shared branch and target a small draft PR back to it. Check active task claims, touched files and dependencies before overlapping edits. A shared handler, UI section, API contract or migration sequence has one active editing owner or an agreed integration order.
 

@@ -6,7 +6,9 @@ Read the repository [AGENTS.md](../AGENTS.md), [engineering directive](engineeri
 
 ## Shared starting point
 
-The designated shared development branch is **`dev/production-foundation`**, created from **`cec978260d034eca720de22bce5063159fcbf8d9`** on `perf/bounded-module-reads-20261129`. That upstream candidate belongs to draft PR #11. The shared development branch includes that candidate; this does not mean PR #11 has been merged into its base or released.
+The designated shared development candidate is **`integration/production-foundation-20261129`**, starting from reviewed PR #14 head **`3aede1e424da3c4287bbed8f4f884dbecf5828ab`**. It contains the dependent PR #11–14 stack, including the browser recovery fixes. The [integration baseline](integration-baseline-2026-11-29.md) records the pinned source heads, existing branch relationships and acceptance checks.
+
+The previous shared branch, `dev/production-foundation`, was created from PR #11 head `cec978260d034eca720de22bce5063159fcbf8d9` and remains the head of draft PR #12. Its branch and the existing draft PR bases are preserved. New dependent work starts from the integration candidate; publishing that candidate does not merge the stack or release it.
 
 Start feature branches from the latest agreed commit on the shared development branch and target feature draft PRs back to that branch until the integration owner explicitly publishes a replacement baseline. Record both branch and exact starting SHA. Do not start from `main` merely because Git selects it by default: it currently contains the earlier M0 prototype.
 
@@ -28,14 +30,14 @@ The integration owner records dependency changes, candidate SHAs and accepted te
 Run these Git commands in your chosen environment after authenticating to the private repository using your normal GitHub credentials. For Windows with WSL2, run them inside the Linux environment and keep the checkout under its Linux filesystem, such as `/home/<user>/src`, rather than `/mnt/c`. [Microsoft filesystem guidance](https://learn.microsoft.com/en-us/windows/wsl/filesystems)
 
 ```sh
-git clone --branch dev/production-foundation https://github.com/haibui204-dev/cong-truong-crm.git
+git clone --branch integration/production-foundation-20261129 https://github.com/haibui204-dev/cong-truong-crm.git
 cd cong-truong-crm
 git fetch origin
 git rev-parse HEAD
 git switch -c work/your-name/prod03-runtime
 ```
 
-Replace the example owner/task branch with your claimed task. Record the printed starting SHA. After a reviewable commit, push your task branch with `git push -u origin HEAD` and open a **draft** PR with base `dev/production-foundation`. The integration owner handles authorized changes to the shared branch; contributors do not push unrelated work directly to it.
+Replace the example owner/task branch with your claimed task. Record the printed starting SHA and compare it with the latest integration PR handoff. After a reviewable commit, push your task branch with `git push -u origin HEAD` and open a **draft** PR with base `integration/production-foundation-20261129`. The integration owner handles authorized changes to the shared branch; contributors do not push unrelated work directly to it.
 
 ## Runtime and platform status
 
@@ -120,7 +122,7 @@ The full `tests/test_pilot_server.py` suite includes the unresolved POSIX-permis
 
 The ignore rules cover `.venv`, dependency folders, SQLite files/sidecars, `.env` configuration, named local runtime data and OS metadata. Safe `.env.example` or `.env.*.example` files may be committed only with dummy values. Ignore rules are not a secret scanner and do not untrack an already tracked file. Inspect the staged diff before every push.
 
-The full Ubuntu QA workflow now accepts PR bases `main`, `sprint/**`, `audit/**`, `perf/**` and `dev/production-foundation`. This allows the initial handoff PR against PR #11's branch and subsequent feature PRs against the shared development branch to receive the existing checks. It does not add native macOS/Windows jobs or turn a future `main` PR into production authorization.
+The full Ubuntu pilot QA workflow accepts PR bases `main`, `sprint/**`, `audit/**`, `perf/**`, `dev/production-foundation` and `integration/production-foundation-20261129`. PostgreSQL foundation QA also accepts the new integration base and remains limited to relevant source/test/workflow paths. The integration candidate receives both legacy pilot and PostgreSQL checks; subsequent PostgreSQL changes against it receive both too. This does not add native macOS/Windows jobs or turn a future `main` PR into production authorization.
 
 Use [the PR template](../.github/pull_request_template.md), [test instructions](../tests/README.md) and the handoff fields below. Documentation-only changes use proportionate content/link/format validation; operational gates apply to the corresponding behavior changes.
 

@@ -4,6 +4,8 @@
 
 Repository navigation: [Contributor instructions](../AGENTS.md) · [Parallel development across operating systems](parallel-development.md). The source-state observations below are pinned to the inspected `cec9782` candidate; this repository edition adds the collaboration baseline and QA branch coverage described in the parallel guide.
 
+**Subsequent integration handoff:** [The 29 November integration candidate](integration-baseline-2026-11-29.md) succeeds the initial collaboration baseline and records the reviewed PR #11–14 stack. The source observations in section 2 remain historical; new dependent work follows the current branch and exact SHA in that handoff.
+
 **Mandate:** Develop Fastcons rebuild into a dependable construction operations platform that stays responsive as projects, records and simultaneous activity grow. Every feature must preserve correct business decisions, exact financial records, access boundaries and recoverability while keeping work bounded and understandable for field users.
 
 This directive governs future product, frontend, backend, data, platform and QA work for `haibui204-dev/cong-truong-crm`. Retain the selected Python modular monolith and PostgreSQL direction. Develop through complete, tested business workflows and expand production use only within a measured operating envelope.

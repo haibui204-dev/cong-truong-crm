@@ -1,7 +1,7 @@
 name: CRM pilot QA
 on:
   pull_request:
-    branches: ["main", "sprint/**", "audit/**", "perf/**", "dev/production-foundation"]
+    branches: ["main", "sprint/**", "audit/**", "perf/**", "dev/production-foundation", "integration/production-foundation-20261129"]
 permissions:
   contents: read
 jobs:

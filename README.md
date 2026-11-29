@@ -4,7 +4,7 @@ Bản CRM riêng cho quản lý xây dựng, tham khảo cách tổ chức nghi�
 
 ## Phát triển song song trên nhiều hệ điều hành
 
-Bắt đầu từ nhánh chung **`dev/production-foundation`**, chứa ứng viên PR #11 và bộ chỉ dẫn phát triển dài hạn. Mỗi máy/OS dùng clone, môi trường Python và database giả riêng; mỗi tác vụ có một người phụ trách và một nhánh. `main` hiện vẫn là M0 cũ.
+Bắt đầu tác vụ mới từ ứng viên tích hợp **`integration/production-foundation-20261129`**, chứa chuỗi PR #11–14 và các sửa lỗi khôi phục giao diện đã kiểm thử. [Biên bản baseline](docs/integration-baseline-2026-11-29.md) ghi SHA nguồn, quan hệ PR và cổng CI. Nhánh này kế tiếp `dev/production-foundation` cho công việc phụ thuộc mới; các PR draft hiện có giữ nguyên nhánh và base. Mỗi máy/OS dùng clone, môi trường Python và database giả riêng; mỗi tác vụ có một người phụ trách và một nhánh. `main` hiện vẫn là M0 cũ.
 
 - [AGENTS.md — chỉ dẫn cho người phát triển và agent](AGENTS.md)
 - [Engineering directive — kiến trúc, invariant và cổng production](docs/engineering-directive.md)
