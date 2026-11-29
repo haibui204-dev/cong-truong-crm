@@ -34,11 +34,10 @@ def _short(value, maximum):
 
 
 def _membership(cur, scope):
-    # Share-lock current authority so a revocation/change and a command are ordered.
-    row = cur.execute("""SELECT role FROM project_members
-        WHERE workspace_id=%s AND project_id=%s AND account_id=%s FOR SHARE""",
+    # The owner-defined helper holds the same row lock without runtime membership UPDATE.
+    row = cur.execute("SELECT material_lock_membership(%s,%s,%s) AS role",
                       (scope.workspace, scope.project, scope.actor)).fetchone()
-    if row is None:
+    if row is None or row["role"] is None:
         raise MaterialError(404, "Project not found")
     return row["role"]
 

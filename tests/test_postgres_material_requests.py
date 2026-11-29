@@ -1,6 +1,5 @@
-"""Integration tests. CRM_TEST_DSN must name a disposable PostgreSQL test database."""
+"""Domain integration through a separate restricted PostgreSQL login; isolated owner fixtures."""
 from concurrent.futures import ThreadPoolExecutor
-import os
 from pathlib import Path
 import shutil
 from tempfile import TemporaryDirectory
@@ -9,34 +8,25 @@ import unittest
 from uuid import uuid4
 
 import psycopg
-from psycopg import sql
+from psycopg.rows import tuple_row
 
 from foundation.material_requests import MaterialError, Scope, command, list_requests
 from foundation.migrate import MIGRATIONS, apply
-
-
-DSN = os.environ.get("CRM_TEST_DSN")
+from postgres_fixture import PostgresFixture
 
 
 class MaterialTests(unittest.TestCase):
     def connect(self):
-        con = psycopg.connect(DSN, autocommit=True, connect_timeout=5)
-        con.execute(sql.SQL("SET search_path TO {}, pg_catalog").format(sql.Identifier(self.schema)))
-        return con
+        return self.fixture.runtime(row_factory=tuple_row)
 
     def setUp(self):
-        if not DSN:
-            self.fail("Set CRM_TEST_DSN to a disposable PostgreSQL database")
-        self.schema = "crm_test_" + uuid4().hex
-        self.db = self.connect()
-        self.addCleanup(self.db.close)
-        schema = sql.Identifier(self.schema)
-        self.db.execute(sql.SQL("CREATE SCHEMA {}").format(schema))
-        self.addCleanup(self.db.execute, sql.SQL("DROP SCHEMA {} CASCADE").format(schema))
-        apply(self.db)
+        self.fixture=PostgresFixture(self)
+        self.schema=self.fixture.schema
+        self.owner=self.fixture.owner
+        self.fixture.migrate()
         a, b, p, q = (uuid4() for _ in range(4))
         author, manager, other = (uuid4() for _ in range(3))
-        with self.db.cursor() as cur:
+        with self.owner.cursor() as cur:
             cur.executemany("INSERT INTO workspaces VALUES (%s)", [(a,), (b,)])
             cur.executemany("INSERT INTO accounts VALUES (%s)", [(author,), (manager,), (other,)])
             cur.executemany("INSERT INTO projects VALUES (%s,%s)", [(a, p), (a, q), (b, p)])
@@ -46,6 +36,8 @@ class MaterialTests(unittest.TestCase):
             ])
         self.author, self.manager, self.other = (Scope(a, p, x) for x in (author, manager, other))
         self.outside = [Scope(a, q, manager), Scope(b, p, manager)]
+        self.fixture.configure()
+        self.db=self.connect()
 
     def submit(self, actor=None, key=None, **fields):
         return command(self.db, actor or self.author, key=key or uuid4(), action="submit",
@@ -111,16 +103,16 @@ class MaterialTests(unittest.TestCase):
         done = self.step(self.manager, "approve", first, key=key, reason="Duyệt")
         self.assertEqual(done, self.step(self.manager, "approve", first, key=key, reason="Duyệt"))
         self.expect(409, self.step, self.manager, "approve", first, key=key, reason="Khác dữ liệu")
-        self.db.execute("UPDATE project_members SET role='member' WHERE account_id=%s", (self.manager.actor,))
+        self.owner.execute("UPDATE project_members SET role='member' WHERE account_id=%s", (self.manager.actor,))
         self.expect(404, self.step, self.manager, "approve", first, key=key, reason="Duyệt")
         self.assertEqual([], list_requests(self.db, self.manager)["items"])
-        self.db.execute("DELETE FROM project_members WHERE account_id=%s", (self.manager.actor,))
+        self.owner.execute("DELETE FROM project_members WHERE account_id=%s", (self.manager.actor,))
         self.expect(404, list_requests, self.db, self.manager)
         self.assertEqual((1, 1, 2, 2), self.counts())
 
     def test_independent_approval_and_return_race(self):
         first = self.submit()
-        self.db.execute("UPDATE project_members SET role='manager' WHERE account_id=%s", (self.other.actor,))
+        self.owner.execute("UPDATE project_members SET role='manager' WHERE account_id=%s", (self.other.actor,))
         fields = dict(request=first["id"], version=1, reason="Đối chiếu")
         results = self.race([dict(scope=self.manager, key=uuid4(), action="approve", **fields),
                              dict(scope=self.other, key=uuid4(), action="return", **fields)])
@@ -157,7 +149,7 @@ class MaterialTests(unittest.TestCase):
         all_ids = [item["id"] for item in a["items"] + b["items"]]
         self.assertEqual(sorted(set(all_ids)), all_ids)
         self.expect(400, list_requests, self.db, self.manager, limit=101)
-        self.db.execute("DELETE FROM project_members WHERE account_id=%s", (self.manager.actor,))
+        self.owner.execute("DELETE FROM project_members WHERE account_id=%s", (self.manager.actor,))
         self.expect(404, list_requests, self.db, self.manager, after=a["after"])
 
     def test_invalid_money_and_db_history_immutability(self):
@@ -166,13 +158,16 @@ class MaterialTests(unittest.TestCase):
         self.expect(400, self.submit, title="\ud800")
         self.submit(estimate=(2**53)-1)
         for query in ("UPDATE material_revisions SET estimate_vnd=9", "DELETE FROM material_events"):
-            with self.assertRaises(psycopg.errors.CheckViolation):
+            with self.assertRaises(psycopg.errors.InsufficientPrivilege):
                 self.db.execute(query)
+            # The migration owner retains the original trigger-level immutability test.
+            with self.assertRaises(psycopg.errors.CheckViolation):
+                self.owner.execute(query)
         self.assertEqual((1, 1, 1, 1), self.counts())
 
     def test_migrations_repeat_on_populated_db_and_reject_changed_history(self):
         first = self.submit()
-        apply(self.db)
+        apply(self.owner)
         self.assertEqual(first["id"], list_requests(self.db, self.author)["items"][0]["id"])
         with TemporaryDirectory() as directory:
             path = Path(directory)
@@ -180,16 +175,16 @@ class MaterialTests(unittest.TestCase):
                 shutil.copy(migration, path)
             (path / "001_material_requests.sql").write_text("SELECT 1;\n", encoding="utf-8")
             with self.assertRaisesRegex(RuntimeError, "was edited"):
-                apply(self.db, path)
+                apply(self.owner, path)
         self.assertEqual((1, 1, 1, 1), self.counts())
 
     def test_write_failure_rolls_back_revision_and_idempotency(self):
-        self.db.execute("ALTER TABLE material_events ADD CONSTRAINT test_force_error CHECK (version > 1) NOT VALID")
+        self.owner.execute("ALTER TABLE material_events ADD CONSTRAINT test_force_error CHECK (version > 1) NOT VALID")
         key = uuid4()
         with self.assertRaises(psycopg.errors.CheckViolation):
             self.submit(key=key)
         self.assertEqual((0, 0, 0, 0), self.counts())
-        self.db.execute("ALTER TABLE material_events DROP CONSTRAINT test_force_error")
+        self.owner.execute("ALTER TABLE material_events DROP CONSTRAINT test_force_error")
         self.assertEqual(1, self.submit(key=key)["version"])
 
 

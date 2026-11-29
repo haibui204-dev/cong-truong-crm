@@ -39,6 +39,21 @@ Hai hồi quy mới kiểm tra request thương mại chưa nhận đủ body kh
 
 [Các probe hiệu năng](performance/README.md) dùng dữ liệu giả mới, loopback và giới hạn nhỏ để đo tăng trưởng truy vấn/dung lượng, đuôi độ trễ kết nối và tính chính xác số nguyên. Không dùng kết quả này làm cam kết số người dùng production; cổng kiểm thử production nằm trong [kế hoạch năng lực tải](../docs/production-capacity-plan.md). CI kiểm thử chức năng cho PR vào `main`, `sprint/**`, `audit/**`, `perf/**`, `dev/production-foundation` và ứng viên chung `integration/production-foundation-20261129`; không dùng microbenchmark làm ngưỡng throughput CI.
 
+## PostgreSQL và tài khoản runtime riêng
+
+Các bộ dưới đây cần PostgreSQL 17 dùng riêng cho dữ liệu giả. Đặt `CRM_TEST_ADMIN_DSN` thành DSN quản trị của database có thể hủy; không dùng database hay tài khoản production. Bộ fixture tạo tên ngẫu nhiên cho hai tài khoản LOGIN không có superuser và một schema riêng: tài khoản migration sở hữu schema, tài khoản runtime không sở hữu đối tượng, không có thành viên role khác và chỉ nhận quyền ứng dụng cần thiết. Mật khẩu sinh trong bộ nhớ, không ghi ra repo hoặc log.
+
+Quyền quản trị chỉ dùng tạo/dọn fixture và kiểm tra các cấu hình quyền sai. Migration, dữ liệu mẫu, thu hồi quyền và fault injection dùng kết nối owner riêng. Tất cả lệnh nghiệp vụ, các cuộc đua ghi và HTTP/trình duyệt dùng thông tin đăng nhập runtime thực; không chạy ứng dụng bằng DSN quản trị rồi gọi `SET ROLE`.
+
+```sh
+export CRM_TEST_ADMIN_DSN='<disposable local PostgreSQL administrator DSN>'
+python3 -B -m unittest discover -s tests -p test_postgres_material_requests.py -v
+python3 -B -m unittest discover -s tests -p test_postgres_runtime_roles.py -v
+python3 -B -m unittest discover -s tests -p test_postgres_browser_app.py -v
+```
+
+Cài dependency từ `foundation/browser-requirements.txt`; bộ browser cần Playwright/Chromium đã pin trong CI. Bộ quyền kiểm tra các thao tác bị từ chối tại PostgreSQL, giả tài khoản qua `SET ROLE`, bảng tạm giả quyền, thứ tự khóa giữa lệnh và thu hồi thành viên, cùng nâng cấp database 001/002 có lịch sử và biên nhận retry lên bản hiện tại. Fixture lịch sử được tạo trực tiếp theo định dạng cũ; không gọi service mới trước khi migration tạo helper mới. Không bỏ qua kiểm thử khi thiếu database; báo thiếu môi trường và dùng bằng chứng CI đúng commit.
+
 ## M0 cũ
 
 - `node --test tests/model.test.js`: 6 nhóm kiểm thử logic không cần thư viện bên ngoài.

@@ -1,8 +1,7 @@
 """HTTP/browser integration across two independent WSGI listeners and one PostgreSQL."""
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, contextmanager
 from http.cookiejar import CookieJar
 import json
-import os
 from pathlib import Path
 from secrets import token_bytes
 from threading import Thread
@@ -12,31 +11,32 @@ from urllib.request import HTTPCookieProcessor, Request, build_opener
 from uuid import uuid4
 
 from playwright.sync_api import expect, sync_playwright
-from psycopg import sql
 from waitress import create_server
 
 from foundation.browser_app import App
 from foundation.material_requests import Scope, command
-from foundation.migrate import apply, MIGRATIONS
+from foundation.migrate import MIGRATIONS
 from foundation.seed_browser import seed
+from postgres_fixture import PostgresFixture, historical_material, historical_snapshot
 
-DSN = os.environ.get("CRM_TEST_DSN")
 VIEWPORTS = ({"width":1440,"height":900},{"width":390,"height":844})
 
 
 class BrowserTests(unittest.TestCase):
     def setUp(self):
-        self.assertTrue(DSN,"Set CRM_TEST_DSN to a disposable PostgreSQL database")
-        schema = "crm_test_" + uuid4().hex
+        self.fixture=PostgresFixture(self,create_schema=False)
+        schema=self.fixture.schema
         key = token_bytes(32)
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
-        app = App(DSN,schema,"http://127.0.0.1:8765",key)
-        self.db = self.stack.enter_context(closing(app.connect()))
-        self.stack.callback(self.db.execute,sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(schema)))
+        # Owner connection is only for fixtures, revocation and authoritative assertions.
+        self.db=self.fixture.owner
         self.author,self.manager,self.outsider = seed(self.db,schema)
+        self.fixture.configure()
+        self.runtime=self.fixture.runtime()
+        app = App(self.fixture.runtime_dsn,schema,"http://127.0.0.1:8765",key)
         self.primary = self.start(app)
-        self.replica = self.start(App(DSN,schema,"http://127.0.0.1:8765",key))
+        self.replica = self.start(App(self.fixture.runtime_dsn,schema,"http://127.0.0.1:8765",key))
         self.path = f"/api/workspaces/{self.author['workspace']}/projects/{self.author['project']}/materials"
 
     def start(self, app):
@@ -115,7 +115,7 @@ class BrowserTests(unittest.TestCase):
         return posts
 
     def domain(self,account,**payload):
-        return command(self.db,Scope(account["workspace"],account["project"],account["account"]),
+        return command(self.runtime,Scope(account["workspace"],account["project"],account["account"]),
                        key=payload.pop("key",uuid4()),**payload)
 
     def fixture_request(self,*,returned=False,key=None):
@@ -494,29 +494,21 @@ class BrowserTests(unittest.TestCase):
         self.assertEqual(401,self.http(newer,"GET",self.path,base=self.replica)[0])
 
     def test_populated_001_upgrade_preserves_request(self):
-        schema="crm_test_"+uuid4().hex
-        with closing(App(DSN,schema,"http://127.0.0.1:8765",token_bytes(32)).connect()) as db:
-            ident=sql.Identifier(schema)
-            db.execute(sql.SQL("CREATE SCHEMA {}").format(ident))
-            try:
-                from tempfile import TemporaryDirectory
-                from shutil import copy
-                from foundation.material_requests import Scope,command
-                a,p,u=uuid4(),uuid4(),uuid4()
-                with TemporaryDirectory() as directory:
-                    copy(MIGRATIONS/"001_material_requests.sql",directory)
-                    apply(db,Path(directory))
-                db.execute("INSERT INTO workspaces VALUES (%s)",(a,))
-                db.execute("INSERT INTO accounts VALUES (%s)",(u,))
-                db.execute("INSERT INTO projects VALUES (%s,%s)",(a,p))
-                db.execute("INSERT INTO project_members VALUES (%s,%s,%s,'member')",(a,p,u))
-                result=command(db,Scope(a,p,u),key=uuid4(),action="submit",title="Tồn tại",justification="Mẫu",estimate=400)
-                apply(db)
-                saved=db.execute("SELECT request_id,estimate_vnd FROM material_revisions").fetchone()
-                self.assertEqual({"request_id":result["id"],"estimate_vnd":400},saved)
-                self.assertEqual("Dự án",db.execute("SELECT name FROM projects").fetchone()["name"])
-            finally:
-                db.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(ident))
+        from tempfile import TemporaryDirectory
+        from shutil import copy
+        fixture=PostgresFixture(self)
+        with TemporaryDirectory() as directory:
+            copy(MIGRATIONS/"001_material_requests.sql",directory)
+            fixture.migrate(Path(directory))
+        _,_,historical=historical_material(fixture.owner)
+        before=historical_snapshot(fixture.owner)
+        fixture.migrate()
+        fixture.configure()
+        runtime=fixture.runtime()
+        for scope,payload,receipt in historical:
+            self.assertEqual(receipt,command(runtime,scope,**payload))
+        self.assertEqual(before,historical_snapshot(fixture.owner))
+        self.assertEqual("Dự án",runtime.execute("SELECT name FROM projects").fetchone()["name"])
 
     def test_browser_desktop_and_mobile_complete_flow(self):
         with sync_playwright() as playwright:

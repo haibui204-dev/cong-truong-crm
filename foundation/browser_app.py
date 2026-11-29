@@ -11,10 +11,9 @@ from urllib.parse import parse_qs
 from uuid import UUID
 
 import psycopg
-from psycopg import sql
-from psycopg.rows import dict_row
 
 from .material_requests import MaterialError, Scope, command, list_requests
+from .runtime_roles import RuntimeRoleError, connect_runtime
 
 STATIC = Path(__file__).with_name("static")
 COOKIE = "crm_sandbox"
@@ -94,14 +93,7 @@ class App:
         self.origin, self.host, self.cursor_key = origin, origin.removeprefix("http://"), cursor_key
 
     def connect(self):
-        db = psycopg.connect(self.dsn, autocommit=True, connect_timeout=3, row_factory=dict_row,
-                             options="-c statement_timeout=5000 -c lock_timeout=2000")
-        try:
-            db.execute(sql.SQL("SET search_path TO {},pg_catalog").format(sql.Identifier(self.schema)))
-        except Exception:
-            db.close()
-            raise
-        return db
+        return connect_runtime(self.dsn, self.schema)
 
     def __call__(self, env, respond):
         headers = [("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"),
@@ -129,7 +121,7 @@ class App:
         except MaterialError as error:
             status = error.status
             payload = json.dumps({"message":MESSAGES[status]}, ensure_ascii=False).encode()
-        except (psycopg.OperationalError, psycopg.errors.QueryCanceled, psycopg.errors.LockNotAvailable):
+        except (RuntimeRoleError, psycopg.OperationalError, psycopg.errors.QueryCanceled, psycopg.errors.LockNotAvailable):
             status = 503
             payload = json.dumps({"message":MESSAGES[status]}, ensure_ascii=False).encode()
         respond(f"{status} {STATUS[status]}", headers + [("Content-Type",mime),("Content-Length",str(len(payload)))])

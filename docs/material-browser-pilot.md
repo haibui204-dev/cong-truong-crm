@@ -4,18 +4,21 @@ This is an isolated, synthetic implementation of **Đề xuất mua vật tư**,
 
 ## Run locally
 
-Use only a disposable PostgreSQL 17 database with schema creation privileges and Python 3.12+. The server only binds to `127.0.0.1`, enforces its exact HTTP host, and uses test-only passwords and cookies. Never publish it via a proxy, tunnel or public listener. Use one isolated schema per developer.
+Use only a disposable PostgreSQL 17 database and Python 3.12+. First create separate migration and runtime logins as described in the [runtime-role setup](postgres-runtime-roles.md). The server only binds to `127.0.0.1`, enforces its exact HTTP host, and uses test-only passwords and cookies. Never publish it via a proxy, tunnel or public listener. Use one isolated schema per developer.
 
 ```sh
 python3 -m venv .venv
 .venv/bin/python -m pip install -r foundation/browser-requirements.txt
-export CRM_SANDBOX_DSN='<disposable local PostgreSQL DSN>'
+export CRM_MIGRATION_DSN='<local non-superuser migration-owner DSN>'
+export CRM_RUNTIME_DSN='<local restricted runtime-login DSN>'
+export CRM_RUNTIME_ROLE='<runtime PostgreSQL login name>'
 export CRM_SANDBOX_CURSOR_KEY="$(.venv/bin/python -c 'import secrets; print(secrets.token_hex(32))')"
 .venv/bin/python -m foundation.seed_browser --schema crm_sandbox_my_preview
+unset CRM_MIGRATION_DSN CRM_RUNTIME_ROLE
 .venv/bin/python -m foundation.run_browser --schema crm_sandbox_my_preview --port 8765
 ```
 
-Open `http://127.0.0.1:8765` on that machine. The seed prints random passwords for three fictional accounts. Keep them local and out of Git. Seeding refuses an existing schema; select a different suffix instead of overwriting a previous test. Stop with Ctrl+C. Dispose of the database only after confirming it is dedicated to this synthetic preview.
+Open `http://127.0.0.1:8765` on that machine. The seed uses only migration credentials, applies migrations and runtime grants in one transaction, and prints random passwords for three fictional accounts. Keep them local and out of Git. The server uses only `CRM_RUNTIME_DSN`, checks the effective role/grants before opening its listener and rechecks each new database connection. `CRM_SANDBOX_DSN` is no longer accepted; there is no privileged fallback. Seeding refuses an existing schema; use the explicit [upgrade command](postgres-runtime-roles.md#upgrade-a-populated-synthetic-schema) for an existing preview. Stop with Ctrl+C. Dispose of the database only after confirming it is dedicated to this synthetic preview.
 
 1. Sign in as `site-a`, create a purchase request with an exact VND estimate.
 2. In a separate browser context sign in as `manager-a`, return the request with a reason.
@@ -48,8 +51,8 @@ Current authorization takes precedence over retaining a draft. A current 403/404
 
 ## Evidence and the next release gate
 
-CI keeps the 10 domain tests and adds HTTP and desktop/mobile Chromium journeys against PostgreSQL. Coverage includes cross-listener logout/expiry, cross-project refusal, signed pagination and current revocation, real migration 001→002 with an existing request, and a committed submission retried after the browser loses the response. The two listeners exercise shared state in one test process, not two separately managed production instances. There is no physical iPhone/Safari evidence.
+CI runs the domain suite, runtime permission/locking/upgrade tests, and HTTP and desktop/mobile Chromium journeys against PostgreSQL. Application operations authenticate as an actual restricted runtime login; a separate owner connection provisions fixture accounts and membership changes. Coverage includes cross-listener logout/expiry, cross-project refusal, signed pagination and current revocation, populated 001/002→003 migration, and a committed submission retried after the browser loses the response. The two listeners exercise shared state in one test process, not two separately managed production instances. There is no physical iPhone/Safari evidence.
 
 The recovery correction requires browser regressions at 1440×900 and 390×844 covering a successful POST followed by failed list/detail reads, GET-only refresh with no extra command or database effect, a retained draft/base version after 409, explicit review before a permitted new command, and clearing unavailable or expired-session data. The existing lost-response case must continue to prove that the original payload/key is retried. These are required acceptance checks for the correction; a pass must be recorded against its exact tested candidate before being claimed.
 
-Before any online pilot, replace synthetic identity with the approved provider and add production-grade session and admission controls, least-privilege DB grants, metrics and alerts, a bounded connection pool, tested backup/restore, and separately provisioned replicas. Do not merge, deploy or import source data based on this local test.
+The restricted-role change supplies and tests the specific database privilege boundary in its [runbook](postgres-runtime-roles.md); it does not turn the synthetic application into a production identity or tenant-isolation system. Before any online pilot, replace synthetic identity with the approved provider and add production-grade session and admission controls, metrics and alerts, a bounded connection pool, tested backup/restore, and separately provisioned replicas. Do not merge, deploy or import source data based on this local test.

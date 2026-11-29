@@ -7,8 +7,9 @@ from uuid import uuid4
 
 from psycopg import sql
 
-from .browser_app import App, password_verifier
+from .browser_app import password_verifier
 from .migrate import apply
+from .runtime_roles import configure_runtime, connect_migration
 
 
 def seed(db, schema):
@@ -39,9 +40,10 @@ def main():
     opts=parser.parse_args()
     if not opts.schema.startswith("crm_sandbox_"):
         parser.error("Choose a new crm_sandbox_* schema")
-    app=App(os.environ["CRM_SANDBOX_DSN"], opts.schema,"http://127.0.0.1:8765",token_bytes(32))
-    with closing(app.connect()) as db:
-        rows=seed(db,opts.schema)
+    with closing(connect_migration(os.environ["CRM_MIGRATION_DSN"],opts.schema)) as db:
+        with db.transaction():
+            rows=seed(db,opts.schema)
+            configure_runtime(db,opts.schema,os.environ["CRM_RUNTIME_ROLE"])
     print("Use the following randomly generated local-only test credentials. Do not commit them.")
     for row in rows:
         print(row["login"],row["password"])
