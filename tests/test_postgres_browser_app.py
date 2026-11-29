@@ -190,6 +190,8 @@ class BrowserTests(unittest.TestCase):
                         expect(page.locator("#saved-panel")).to_be_visible()
                         expect(page.locator("#saved-message")).to_contain_text("Đã lưu")
                         expect(page.locator("#refresh-saved")).to_be_enabled()
+                        self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"),
+                                        "Visible saved-operation recovery must fit the viewport")
                         self.assertTrue(fault["injected"])
                         expect(page.locator("#retry-panel")).to_be_hidden()
                         self.assert_unavailable(page.locator("#purchase button[type=submit]"))
@@ -233,14 +235,21 @@ class BrowserTests(unittest.TestCase):
                     latest=self.later_returned_revision(record)
                     self.assertEqual(4,latest["version"])
                     posts=self.watch_posts(page)
-                    fault={"armed":False,"injected":False}
+                    fault={"armed":False,"injected":False,"saved_armed":False,"saved_injected":False}
 
                     def fail_first_conflict_read(route):
                         if route.request.method=="POST":
                             response=route.fetch()
                             if response.status==409:
                                 fault["armed"]=True
+                            elif response.status==200:
+                                fault["saved_armed"]=True
                             route.fulfill(response=response)
+                            return
+                        if fault["saved_armed"] and not fault["saved_injected"] and route.request.url.endswith("/"+str(record["id"])):
+                            fault["saved_injected"]=True
+                            route.fulfill(status=503,content_type="application/json",
+                                          body=json.dumps({"message":"Đã lưu nhưng chưa tải được chi tiết"}))
                             return
                         if fault["armed"] and not fault["injected"] and route.request.url.endswith("/"+str(record["id"])):
                             fault["injected"]=True
@@ -256,6 +265,8 @@ class BrowserTests(unittest.TestCase):
                     self.assertTrue(fault["injected"])
                     expect(page.locator("#conflict-draft")).to_contain_text(draft_title)
                     expect(page.locator("#conflict-draft")).to_contain_text(draft_reason)
+                    self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"),
+                                    "Visible retained-draft recovery must fit the viewport")
                     self.assert_unavailable(page.locator("#apply-conflict"))
                     self.assert_unavailable(page.locator("#purchase button[type=submit]"))
                     self.assertEqual(1,len(posts))
@@ -273,14 +284,25 @@ class BrowserTests(unittest.TestCase):
                     self.assertEqual(1,len(posts),"Applying reviewed values must not itself submit")
                     self.assertEqual(4,self.stored_request(record["id"])["version"])
                     page.get_by_role("button",name="Gửi đề xuất",exact=True).click()
+                    expect(page.locator("#saved-panel")).to_be_visible()
+                    expect(page.locator("#saved-message")).to_contain_text("Đã lưu")
+                    expect(page.locator("#refresh-saved")).to_be_enabled()
+                    self.assertTrue(fault["saved_injected"],"Exercise a read failure after the successful HTTP 200")
+                    self.assert_unavailable(page.locator("#purchase button[type=submit]"))
+                    self.assertEqual(2,len(posts))
+                    before_refresh=self.stored_request(record["id"])
+                    self.assertEqual((5,3,5,5),(before_refresh["version"],before_refresh["revision"],
+                                               before_refresh["events"],before_refresh["commands"]))
+                    page.locator("#refresh-saved").click()
                     expect(page.locator("#detail")).to_contain_text(draft_title)
                     expect(page.locator("#detail")).to_contain_text("Phiên bản 3")
-                    self.assertEqual(2,len(posts))
+                    self.assertEqual(2,len(posts),"Recovering an acknowledged resubmission must issue only GETs")
                     self.assertEqual(4,posts[1]["version"])
                     self.assertNotEqual(posts[0]["key"],posts[1]["key"])
                     self.assertEqual((draft_title,draft_reason,1250),
                                      (posts[1]["title"],posts[1]["justification"],posts[1]["estimate"]))
                     saved=self.stored_request(record["id"])
+                    self.assertEqual(before_refresh,saved,"Read recovery must not create a revision, event or command")
                     self.assertEqual(("submitted",5,3,5,5),
                                      (saved["state"],saved["version"],saved["revision"],saved["events"],saved["commands"]))
                     self.assertEqual((draft_title,draft_reason,1250),
