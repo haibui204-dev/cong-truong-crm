@@ -1,53 +1,172 @@
 <!doctype html>
-<html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Công Trường CRM | Sandbox</title><link rel="stylesheet" href="/ui.css"><script defer src="/planning.js"></script><script defer src="/ui.js"></script></head>
-<body><main><header><p class="tag">SANDBOX · DỮ LIỆU GIẢ</p><h1>Công Trường CRM</h1><p>Giao việc và xử lý đề xuất trong đúng phạm vi công trường.</p></header>
-<div id="notice" role="status" aria-live="polite"></div>
-<section id="login"><h2>Đăng nhập sandbox</h2><form id="login-form">
-<label>Tài khoản thử <input name="user" autocomplete="username" required></label>
-<label>Mật khẩu sinh lúc khởi tạo <input name="password" type="password" autocomplete="current-password" required></label>
-<button>Đăng nhập</button></form></section>
-<section id="desk" hidden>
-<div class="row"><strong id="identity"></strong><button id="logout" type="button">Đăng xuất</button></div>
-<section id="inbox-box"><h2>Hộp việc cá nhân</h2><ol id="inbox"></ol></section>
-<label>Công trường <select id="project" aria-label="Công trường"></select></label>
-<section id="assign" hidden><h2>Giao việc</h2><form id="assign-form">
-<label>Tên việc <input name="title" maxlength="150" required></label>
-<label>Người nhận <select name="assignee" aria-label="Người nhận" required></select></label>
-<label>Hạn <input name="due" type="date" required></label>
-<label>Phạm vi <textarea name="scope" maxlength="2000" required></textarea></label>
-<label>Tiêu chí hoàn thành <textarea name="acceptance" maxlength="1500" required></textarea></label>
-<button>Giao việc</button></form></section>
-<h2>Công việc</h2><div id="tasks"></div>
-<section id="audit-box" hidden><h2>Lịch sử gần đây</h2><ol id="audit"></ol></section>
-<section id="proposals-box" hidden aria-labelledby="proposals-title">
-<h2 id="proposals-title">Đề xuất mua vật tư</h2>
-<p>Phê duyệt chỉ ghi nhận quyết định, không tạo công nợ hay thanh toán.</p>
-<details><summary>Lập đề xuất mới</summary><div id="proposal-new"></div></details>
-<div id="proposal-list"></div><div id="proposal-detail"></div>
-</section>
-<section id="finance-box" hidden aria-labelledby="finance-title">
-<h2 id="finance-title">Nghĩa vụ và thực chi</h2>
-<p>Chỉ lưu số đối soát và mã chứng từ thử. Hệ thống không chuyển tiền.</p>
-<div id="finance"></div></section>
-<section id="commercial-box" hidden>
-<h2>Hợp đồng, tạm ứng và quyết toán</h2>
-<p>Xét hồ sơ giả nội bộ. Không ký hợp đồng, hạch toán, xuất hóa đơn hoặc chuyển tiền.</p>
-<div id="commercial"></div></section>
-<section id="technical-box" hidden>
-<h2>Hồ sơ kỹ thuật dự án</h2>
-<p>Chỉ dùng mã và bằng chứng mô phỏng, không tải tệp thật.</p>
-<div id="technical"></div></section>
-<section id="payment-cases-box" hidden>
-<h2>Hồ sơ thanh toán dự án nhiều bước</h2>
-<p>Mẫu thử tách kỹ thuật, tài chính, phê duyệt và xác nhận hoàn thành. Không ghi tiền hoặc chuyển tiền.</p>
-<div id="payment-cases"></div></section>
-<section id="intake-box" hidden>
-<h2>Mẫu cấu trúc hồ sơ dự án</h2>
-<p>Chỉ hiển thị loại và trạng thái nguồn để đối chiếu mẫu. Không phải hồ sơ nghiệp vụ hay chứng từ.</p>
-<ol id="intake-samples"></ol></section>
-<section id="office-box" hidden><h2>Đơn từ và công văn</h2><div id="office"></div></section>
-<section id="templates-box"><h2>Mẫu dùng với ChatGPT</h2>
-<p>Chỉ dùng loại việc/hồ sơ đã chọn. Không gửi dữ liệu từ CRM sang ChatGPT.</p>
-<div id="templates"></div></section>
-</section></main></body></html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="theme-color" content="#183f35">
+  <title>Công Trường CRM | Không gian làm việc</title>
+  <link rel="stylesheet" href="/ui.css">
+  <script defer src="/planning.js"></script>
+  <script defer src="/ui.js"></script>
+</head>
+<body>
+<a class="skip-link" href="#main-content">Đến nội dung chính</a>
+<main id="main-content" tabindex="-1" class="app-shell">
+  <header class="app-header">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">CT<span></span></span>
+      <div><h1>Công Trường <span>CRM</span></h1><p>Không gian điều hành dự án</p></div>
+    </div>
+    <p class="environment-badge"><span aria-hidden="true"></span> Sandbox · Dữ liệu giả</p>
+  </header>
+
+  <div id="notice" role="status" aria-live="polite" aria-atomic="true"></div>
+
+  <section id="login" class="login-panel" aria-labelledby="login-title">
+    <div class="login-intro">
+      <p class="eyebrow">CÙNG MỘT MỤC TIÊU</p>
+      <h2>Công việc rõ ràng.<br>Công trường nhịp nhàng.</h2>
+      <p>Tập trung việc cần làm, hồ sơ cần duyệt và tiến độ của từng công trường trong một không gian.</p>
+      <ul class="login-benefits">
+        <li><span aria-hidden="true">01</span><div><strong>Đúng việc, đúng hạn</strong><p>Ưu tiên công việc cần bạn xử lý.</p></div></li>
+        <li><span aria-hidden="true">02</span><div><strong>Rõ trách nhiệm</strong><p>Theo dõi từng bước trình và xét hồ sơ.</p></div></li>
+        <li><span aria-hidden="true">03</span><div><strong>Đúng phạm vi công trường</strong><p>Làm việc với dự án được phân quyền.</p></div></li>
+      </ul>
+      <p class="login-footnote">Bản thử nghiệm dành cho dữ liệu mẫu.</p>
+    </div>
+    <div class="login-form-panel">
+      <p class="eyebrow">BẮT ĐẦU LÀM VIỆC</p>
+      <h2 id="login-title">Đăng nhập sandbox</h2>
+      <p class="muted">Sử dụng tài khoản thử và mật khẩu được cấp khi khởi tạo.</p>
+      <form id="login-form">
+        <label>Tài khoản thử <input name="user" autocomplete="username" autocapitalize="none" spellcheck="false" required></label>
+        <label>Mật khẩu sinh lúc khởi tạo <input name="password" type="password" autocomplete="current-password" required></label>
+        <button>Đăng nhập</button>
+      </form>
+      <p class="login-security">Chỉ sử dụng dữ liệu giả. Không nhập thông tin hoặc chứng từ thực tế.</p>
+    </div>
+  </section>
+
+  <section id="desk" class="workspace" hidden aria-label="Không gian làm việc">
+    <aside class="workspace-sidebar">
+      <p class="nav-label">KHÔNG GIAN LÀM VIỆC</p>
+      <nav id="workspace-nav" aria-label="Điều hướng nghiệp vụ">
+        <a href="#inbox-box" data-section="inbox-box" aria-current="location"><span class="nav-symbol" aria-hidden="true">01</span>Việc của tôi</a>
+        <a href="#tasks-box" data-section="tasks-box"><span class="nav-symbol" aria-hidden="true">02</span>Công việc</a>
+        <p class="nav-label">HỒ SƠ &amp; ĐỐI SOÁT</p>
+        <a href="#proposals-box" data-section="proposals-box"><span class="nav-symbol" aria-hidden="true">03</span>Mua vật tư</a>
+        <a href="#technical-box" data-section="technical-box"><span class="nav-symbol" aria-hidden="true">04</span>Hồ sơ kỹ thuật</a>
+        <a href="#payment-cases-box" data-section="payment-cases-box"><span class="nav-symbol" aria-hidden="true">05</span>Hồ sơ thanh toán</a>
+        <a href="#commercial-box" data-section="commercial-box"><span class="nav-symbol" aria-hidden="true">06</span>Hồ sơ thương mại</a>
+        <a href="#finance-box" data-section="finance-box"><span class="nav-symbol" aria-hidden="true">07</span>Nghĩa vụ &amp; thực chi</a>
+        <p class="nav-label">PHỐI HỢP</p>
+        <a href="#office-box" data-section="office-box"><span class="nav-symbol" aria-hidden="true">08</span>Đơn từ &amp; công văn</a>
+        <a href="#templates-box" data-section="templates-box"><span class="nav-symbol" aria-hidden="true">09</span>Mẫu ChatGPT</a>
+        <a href="#audit-box" data-section="audit-box"><span class="nav-symbol" aria-hidden="true">10</span>Lịch sử công việc</a>
+        <a href="#intake-box" data-section="intake-box"><span class="nav-symbol" aria-hidden="true">11</span>Mẫu cấu trúc</a>
+      </nav>
+      <div class="sidebar-note"><span class="status-dot" aria-hidden="true"></span><div><strong>Môi trường thử nghiệm</strong><p>Chỉ sử dụng dữ liệu mẫu.</p></div></div>
+    </aside>
+
+    <div class="workspace-content">
+      <div class="workspace-header">
+        <div><p class="eyebrow">BÀN LÀM VIỆC</p><h2 id="workspace-title">Việc của tôi</h2><p class="muted">Ưu tiên đúng việc. Theo dõi đúng hạn.</p></div>
+        <div class="account"><span class="account-avatar" aria-hidden="true">CT</span><div><strong id="identity"></strong><span id="project-role" class="muted"></span></div><button id="logout" type="button" class="button-secondary">Đăng xuất</button></div>
+      </div>
+
+      <div class="project-toolbar">
+        <label for="project">Công trường <select id="project" aria-label="Công trường"></select></label>
+        <label class="mobile-section-switcher" for="section-switcher">Chuyển đến <select id="section-switcher" aria-label="Chuyển đến mục"></select></label>
+        <div class="load-feedback"><span id="load-state" role="status" aria-live="polite"></span><button id="retry-load" type="button" class="button-secondary" hidden>Thử tải lại</button></div>
+      </div>
+
+      <section id="inbox-box" class="panel inbox-panel" aria-labelledby="inbox-title">
+        <div class="section-heading"><div><p class="eyebrow">VIỆC CỦA TÔI</p><h2 id="inbox-title">Hộp việc cá nhân</h2></div><span class="section-tag">Tất cả công trường của bạn</span></div>
+        <div class="metrics" aria-label="Tổng quan hộp việc">
+          <div class="metric"><span>Cần xử lý</span><strong id="metric-total">—</strong><small>Việc và hồ sơ đang chờ bạn</small></div>
+          <div class="metric metric-overdue"><span>Quá hạn</span><strong id="metric-overdue">—</strong><small>Ưu tiên kiểm tra trước</small></div>
+          <div class="metric"><span>Đến hạn hôm nay</span><strong id="metric-today">—</strong><small>Theo ngày Việt Nam</small></div>
+        </div>
+        <div class="inbox-tools">
+          <label class="search-field" for="inbox-search">Tìm trong hộp việc <input id="inbox-search" type="search" placeholder="Tìm tên việc hoặc hồ sơ…" autocomplete="off"></label>
+          <label for="inbox-filter">Lọc theo hạn <select id="inbox-filter"><option value="all">Tất cả thời hạn</option><option value="overdue">Quá hạn</option><option value="today">Hôm nay</option><option value="week">7 ngày tới</option><option value="undated">Chưa có hạn riêng</option></select></label>
+        </div>
+        <p id="inbox-count" class="result-count" role="status" aria-live="polite"></p>
+        <ol id="inbox"></ol>
+      </section>
+
+      <section id="tasks-box" class="panel" aria-labelledby="tasks-title">
+        <div class="section-heading"><div><p class="eyebrow">TIẾN ĐỘ CÔNG TRƯỜNG</p><h2 id="tasks-title">Công việc</h2></div></div>
+        <section id="assign" class="form-panel" hidden aria-labelledby="assign-title">
+          <h3 id="assign-title">Giao việc</h3>
+          <form id="assign-form" class="assignment-form">
+            <label class="full-width">Tên việc <input name="title" maxlength="150" required></label>
+            <label>Người nhận <select name="assignee" aria-label="Người nhận" required></select></label>
+            <label>Hạn <input name="due" type="date" required></label>
+            <label>Phạm vi <textarea name="scope" maxlength="2000" required></textarea></label>
+            <label>Tiêu chí hoàn thành <textarea name="acceptance" maxlength="1500" required></textarea></label>
+            <button>Giao việc</button>
+          </form>
+        </section>
+        <div id="tasks"></div>
+      </section>
+
+      <section id="proposals-box" class="panel" hidden aria-labelledby="proposals-title">
+        <div class="section-heading"><div><p class="eyebrow">VẬT TƯ &amp; NHU CẦU</p><h2 id="proposals-title">Đề xuất mua vật tư</h2></div></div>
+        <p class="section-description">Phê duyệt chỉ ghi nhận quyết định, không tạo công nợ hay thanh toán.</p>
+        <details class="create-record"><summary>Lập đề xuất mới</summary><div id="proposal-new"></div></details>
+        <div id="proposal-list"></div><div id="proposal-detail"></div>
+      </section>
+
+      <section id="technical-box" class="panel" hidden aria-labelledby="technical-title">
+        <div class="section-heading"><div><p class="eyebrow">CHẤT LƯỢNG &amp; NGHIỆM THU</p><h2 id="technical-title">Hồ sơ kỹ thuật dự án</h2></div></div>
+        <p class="section-description">Chỉ dùng mã và bằng chứng mô phỏng, không tải tệp thật.</p>
+        <div id="technical"></div>
+      </section>
+
+      <section id="payment-cases-box" class="panel" hidden aria-labelledby="payment-title">
+        <div class="section-heading"><div><p class="eyebrow">XỬ LÝ THEO TỪNG BƯỚC</p><h2 id="payment-title">Hồ sơ thanh toán dự án nhiều bước</h2></div></div>
+        <p class="section-description">Tách kỹ thuật, tài chính, phê duyệt và xác nhận hoàn thành. Không ghi tiền hoặc chuyển tiền.</p>
+        <div id="payment-cases"></div>
+      </section>
+
+      <section id="commercial-box" class="panel" hidden aria-labelledby="commercial-title">
+        <div class="section-heading"><div><p class="eyebrow">HỒ SƠ THƯƠNG MẠI</p><h2 id="commercial-title">Hợp đồng, tạm ứng và quyết toán</h2></div></div>
+        <p class="section-description">Xét hồ sơ giả nội bộ. Không ký hợp đồng, hạch toán, xuất hóa đơn hoặc chuyển tiền.</p>
+        <div id="commercial"></div>
+      </section>
+
+      <section id="finance-box" class="panel" hidden aria-labelledby="finance-title">
+        <div class="section-heading"><div><p class="eyebrow">ĐỐI SOÁT TÀI CHÍNH</p><h2 id="finance-title">Nghĩa vụ và thực chi</h2></div></div>
+        <p class="section-description">Chỉ lưu số đối soát và mã chứng từ thử. Hệ thống không chuyển tiền.</p>
+        <div id="finance"></div>
+      </section>
+
+      <section id="office-box" class="panel" hidden aria-labelledby="office-title">
+        <div class="section-heading"><div><p class="eyebrow">PHỐI HỢP CÔNG VIỆC</p><h2 id="office-title">Đơn từ và công văn</h2></div></div>
+        <div id="office"></div>
+      </section>
+
+      <section id="templates-box" class="panel" aria-labelledby="templates-title">
+        <div class="section-heading"><div><p class="eyebrow">HỖ TRỢ SOẠN THẢO</p><h2 id="templates-title">Mẫu dùng với ChatGPT</h2></div></div>
+        <p class="section-description">Chỉ dùng loại việc/hồ sơ đã chọn. Không gửi dữ liệu từ CRM sang ChatGPT.</p>
+        <div id="templates"></div>
+      </section>
+
+      <section id="audit-box" class="panel" hidden aria-labelledby="audit-title">
+        <div class="section-heading"><div><p class="eyebrow">THEO DÕI THAY ĐỔI</p><h2 id="audit-title">Lịch sử gần đây</h2></div></div>
+        <ol id="audit"></ol>
+      </section>
+
+      <section id="intake-box" class="panel" hidden aria-labelledby="intake-title">
+        <div class="section-heading"><div><p class="eyebrow">THAM KHẢO CẤU TRÚC</p><h2 id="intake-title">Mẫu cấu trúc hồ sơ dự án</h2></div></div>
+        <p class="section-description">Chỉ hiển thị loại và trạng thái nguồn để đối chiếu mẫu. Không phải hồ sơ nghiệp vụ hay chứng từ.</p>
+        <ol id="intake-samples"></ol>
+      </section>
+      <footer class="workspace-footer">Công Trường CRM <span>Sandbox · Chỉ sử dụng dữ liệu giả</span></footer>
+    </div>
+  </section>
+</main>
+</body>
+</html>

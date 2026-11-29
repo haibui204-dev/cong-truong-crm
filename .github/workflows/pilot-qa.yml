@@ -16,7 +16,7 @@ jobs:
         run: |
           python3 -B tests/test_pilot_server.py -v
           python3 -B tests/test_payment_flow.py -v
-          node --test tests/model.test.js tests/pilot_planning.test.js
+          node --test tests/*.test.js
           node --check pilot/ui.js
       - name: Install test-only Chromium
         run: |
@@ -25,3 +25,15 @@ jobs:
           "$RUNNER_TEMP/crm-qa/bin/python" -m playwright install --with-deps chromium --only-shell
       - name: Run local browser pilot on desktop and mobile viewport
         run: '"$RUNNER_TEMP/crm-qa/bin/python" -B tests/pilot_browser.py'
+      - name: Check UI recovery, sessions, inbox and responsive layout
+        run: |
+          export CRM_SCREENSHOTS="$RUNNER_TEMP/crm-ui-screenshots"
+          "$RUNNER_TEMP/crm-qa/bin/python" -B tests/pilot_ui_regressions.py
+      - name: Save synthetic UI screenshots for visual review
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: crm-ui-screenshots
+          path: ${{ runner.temp }}/crm-ui-screenshots
+          if-no-files-found: warn
+          retention-days: 7

@@ -38,18 +38,33 @@ def exercise(browser, width, height, mobile):
                             route.abort()
                     ctx.route("**/*", allow_only_local)
 
+                    def reveal(target):
+                        section = target.evaluate("element => element.closest('.panel')?.id || null")
+                        if section and not page.locator("#" + section).is_visible():
+                            if mobile:
+                                page.locator("#section-switcher").select_option(section)
+                            else:
+                                page.locator('[data-section="' + section + '"]').click()
+                            expect(page.locator("#" + section)).to_be_visible()
                     def click(name, area=page):
-                        area.get_by_role("button", name=name, exact=True).click()
+                        target = area.get_by_role("button", name=name, exact=True, include_hidden=True)
+                        reveal(target)
+                        target.click()
                     def label(name, value, area=page):
-                        area.get_by_label(name, exact=True).fill(value)
+                        target = area.get_by_label(name, exact=True)
+                        reveal(target)
+                        target.fill(value)
                     def take(name, value, area=page):
                         select = area.get_by_label(name, exact=True)
+                        reveal(select)
                         if isinstance(value, dict):
                             select.select_option(**value)
                         else:
                             select.select_option(value)
                     def shown(text):
-                        expect(page.get_by_text(text, exact=True).first).to_be_visible()
+                        target = page.get_by_text(text, exact=True).first
+                        reveal(target)
+                        expect(target).to_be_visible()
                     def login(user):
                         expect(page.locator("#login")).to_be_visible()
                         label("Tài khoản thử", user)
@@ -57,10 +72,14 @@ def exercise(browser, width, height, mobile):
                         click("Đăng nhập")
                         expect(page.locator("#tasks")).not_to_be_empty()
                         expect(page.locator("#inbox")).not_to_be_empty()
+                        expect(page.locator("#inbox-box")).to_be_visible()
+                        expect(page.locator(".workspace-content > .panel:visible")).to_have_count(1)
                     def details(name, area=page):
-                        area.get_by_text(name, exact=True).click()
+                        target = area.get_by_text(name, exact=True)
+                        reveal(target)
+                        target.click()
                     def card(container, title):
-                        return page.locator(container).get_by_role("article").filter(has_text=title)
+                        return page.locator(container).get_by_role("article", include_hidden=True).filter(has_text=title)
 
                     page.goto(url)
                     login("pm-a")
@@ -118,7 +137,7 @@ def exercise(browser, width, height, mobile):
                     click("Công văn · Công văn E2E · A · 2027-01-04")
                     click("Xác nhận đã xử lý",card("#office","Công văn E2E"))
                     shown("Đã đánh dấu công văn xử lý xong.")
-                    click("Vật tư E2E · Trả bổ sung")
+                    click("Đề xuất vật tư · Vật tư E2E · A · Chưa có hạn riêng")
                     label("Nhu cầu và căn cứ","Căn cứ mẫu lần hai",proposal)
                     click("Gửi duyệt",proposal)
                     shown("Đã gửi quản lý duyệt.")

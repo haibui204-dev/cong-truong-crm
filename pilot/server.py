@@ -304,8 +304,10 @@ def inbox(con,uid):
                WHERE project=t.project AND user=:uid))
         UNION ALL
         SELECT 'proposal',id,project,title,NULL FROM proposals
-        WHERE author<>:uid AND state='submitted' AND
-            EXISTS(SELECT 1 FROM members WHERE project=proposals.project AND user=:uid AND role='manager')
+        WHERE (author<>:uid AND state='submitted' AND EXISTS(SELECT 1 FROM members
+               WHERE project=proposals.project AND user=:uid AND role='manager'))
+           OR (author=:uid AND state='returned' AND EXISTS(SELECT 1 FROM members
+               WHERE project=proposals.project AND user=:uid))
     """,{"uid":uid})
     return sorted([*(dict(r) for r in rows),*commercial.inbox_rows(con,uid)],key=lambda r:(r["due"] is None,r["due"] or "",r["kind"],r["id"]))
 

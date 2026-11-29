@@ -157,6 +157,50 @@ class PilotTests(unittest.TestCase):
                 with self.assertRaises(sqlite3.IntegrityError):
                     con.execute(f"DELETE FROM {table} WHERE proposal=?",(p["id"],))
 
+    def test_returned_proposal_moves_between_author_and_reviewer_inboxes(self):
+        pm,author,peer,outside=[self.login(u) for u in ("pm-a","site-a","finance-a","site-b")]
+        status,item,_=self.proposal(author,title="Đề xuất bổ sung trong hộp việc")
+        self.assertEqual(status,201)
+        path="/api/proposals/"+item["id"]
+
+        def queued(cookie):
+            status,rows,_=self.request("GET","/api/inbox",cookie=cookie)
+            self.assertEqual(status,200)
+            return [row for row in rows if row["id"]==item["id"]]
+
+        for cookie in (pm,author,peer,outside):
+            self.assertEqual(queued(cookie),[])
+        status,item,_=self.proposal_action(author,item,"submit")
+        self.assertEqual(status,200)
+        self.assertEqual(len(queued(pm)),1)
+        self.assertEqual(queued(author),[])
+
+        status,item,_=self.proposal_action(pm,item,"return",reason="Bổ sung căn cứ mẫu")
+        self.assertEqual((status,item["state"]),(200,"returned"))
+        self.assertEqual(queued(author),[{"kind":"proposal","id":item["id"],"project":"A",
+                                         "title":item["title"],"due":None}])
+        for cookie in (pm,peer,outside):
+            self.assertEqual(queued(cookie),[])
+        for cookie in (peer,outside):
+            self.assertEqual(self.request("GET",path,cookie=cookie)[0],404)
+            self.assertEqual(self.proposal_action(cookie,item,"submit")[0],404)
+
+        status,item,_=self.proposal_action(author,item,"save",title="Đề xuất đã bổ sung mẫu")
+        self.assertEqual(status,200)
+        self.assertEqual([row["title"] for row in queued(author)],[item["title"]])
+        self.assertEqual(queued(pm),[])
+        status,item,_=self.proposal_action(author,item,"submit")
+        self.assertEqual((status,item["revision"]),(200,2))
+        self.assertEqual(queued(author),[])
+        self.assertEqual([row["title"] for row in queued(pm)],[item["title"]])
+        for cookie in (peer,outside):
+            self.assertEqual(queued(cookie),[])
+
+        status,item,_=self.proposal_action(pm,item,"approve",reason="Đủ căn cứ mẫu")
+        self.assertEqual(status,200)
+        for cookie in (pm,author,peer,outside):
+            self.assertEqual(queued(cookie),[])
+
     def test_proposal_scope_and_separation_of_duties(self):
         pm,worker,outside=[self.login(u) for u in ("pm-a","site-a","site-b")]
         _,p,_=self.proposal(pm)
