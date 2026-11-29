@@ -1,0 +1,226 @@
+{
+  "schema_version": 1,
+  "recorded_at_utc": "2026-11-29T05:26:26Z",
+  "scope": "fresh synthetic temporary DB; loopback only; closed-loop; generator and server on same host/process",
+  "limitations": [
+    "Not an open-arrival capacity test",
+    "No WAN, TLS, proxy, browser, production storage or deployment topology",
+    "128 requests per phase: descriptive p95/max only; no statistically reliable p99",
+    "One run; host scheduling, TCP connection handling and Python GIL can affect measurements",
+    "Authentication performed once outside measured phases; login surge not measured"
+  ],
+  "environment": {
+    "python": "3.12.14",
+    "sqlite": "3.53.1",
+    "os": "Linux",
+    "visible_cpu_count": 9
+  },
+  "source_sha256": {
+    "pilot/server.py": "d6e119ca13945be2e022a8020e12c98e44fa9b6bcdf5e8d058c8f189fdf808fc",
+    "pilot/commercial.py": "60d05dd5c1b41bb6f83deda94a9592d7a43ab8aad1cca108c9603196650abe16"
+  },
+  "request_count_per_phase": 128,
+  "read_fixture_tasks": 100,
+  "results": [
+    {
+      "workload": "read_tasks",
+      "client_concurrency": 1,
+      "requests": 128,
+      "statuses": {
+        "200": 128
+      },
+      "elapsed_seconds": 0.176,
+      "observed_completed_requests_per_second": 725.58,
+      "request_latency_ms": {
+        "p50": 1.282,
+        "p95": 1.807,
+        "max": 3.076
+      },
+      "tcp_connect_latency_ms": {
+        "p50": 0.062,
+        "p95": 0.204,
+        "max": 0.516
+      },
+      "response_bytes_total": 2853120,
+      "peak_observed_active_handlers": 1,
+      "transport_error_types": []
+    },
+    {
+      "workload": "read_tasks",
+      "client_concurrency": 4,
+      "requests": 128,
+      "statuses": {
+        "200": 128
+      },
+      "elapsed_seconds": 0.436,
+      "observed_completed_requests_per_second": 293.52,
+      "request_latency_ms": {
+        "p50": 13.393,
+        "p95": 21.693,
+        "max": 25.111
+      },
+      "tcp_connect_latency_ms": {
+        "p50": 0.363,
+        "p95": 1.181,
+        "max": 4.65
+      },
+      "response_bytes_total": 2853120,
+      "peak_observed_active_handlers": 4,
+      "transport_error_types": []
+    },
+    {
+      "workload": "read_tasks",
+      "client_concurrency": 16,
+      "requests": 128,
+      "statuses": {
+        "200": 128
+      },
+      "elapsed_seconds": 1.862,
+      "observed_completed_requests_per_second": 68.75,
+      "request_latency_ms": {
+        "p50": 90.776,
+        "p95": 1091.931,
+        "max": 1343.271
+      },
+      "tcp_connect_latency_ms": {
+        "p50": 0.71,
+        "p95": 1009.428,
+        "max": 1015.18
+      },
+      "response_bytes_total": 2853120,
+      "peak_observed_active_handlers": 9,
+      "transport_error_types": []
+    },
+    {
+      "workload": "read_tasks",
+      "client_concurrency": 32,
+      "requests": 128,
+      "statuses": {
+        "200": 128
+      },
+      "elapsed_seconds": 2.089,
+      "observed_completed_requests_per_second": 61.28,
+      "request_latency_ms": {
+        "p50": 121.697,
+        "p95": 1626.567,
+        "max": 2050.208
+      },
+      "tcp_connect_latency_ms": {
+        "p50": 0.859,
+        "p95": 1006.867,
+        "max": 2030.159
+      },
+      "response_bytes_total": 2853120,
+      "peak_observed_active_handlers": 18,
+      "transport_error_types": []
+    },
+    {
+      "workload": "write_independent_tasks",
+      "client_concurrency": 1,
+      "requests": 128,
+      "statuses": {
+        "200": 128
+      },
+      "elapsed_seconds": 0.135,
+      "observed_completed_requests_per_second": 944.85,
+      "request_latency_ms": {
+        "p50": 0.993,
+        "p95": 1.328,
+        "max": 2.076
+      },
+      "tcp_connect_latency_ms": {
+        "p50": 0.081,
+        "p95": 0.245,
+        "max": 0.364
+      },
+      "response_bytes_total": 29078,
+      "peak_observed_active_handlers": 2,
+      "transport_error_types": []
+    },
+    {
+      "workload": "write_independent_tasks",
+      "client_concurrency": 4,
+      "requests": 128,
+      "statuses": {
+        "200": 128
+      },
+      "elapsed_seconds": 0.189,
+      "observed_completed_requests_per_second": 677.08,
+      "request_latency_ms": {
+        "p50": 2.836,
+        "p95": 6.122,
+        "max": 108.512
+      },
+      "tcp_connect_latency_ms": {
+        "p50": 0.087,
+        "p95": 0.568,
+        "max": 1.099
+      },
+      "response_bytes_total": 29024,
+      "peak_observed_active_handlers": 5,
+      "transport_error_types": []
+    },
+    {
+      "workload": "write_independent_tasks",
+      "client_concurrency": 16,
+      "requests": 128,
+      "statuses": {
+        "transport_error": 1,
+        "200": 127
+      },
+      "elapsed_seconds": 1.258,
+      "observed_completed_requests_per_second": 101.75,
+      "request_latency_ms": {
+        "p50": 2.873,
+        "p95": 1029.266,
+        "max": 1243.88
+      },
+      "tcp_connect_latency_ms": {
+        "p50": 0.083,
+        "p95": 1022.751,
+        "max": 1024.435
+      },
+      "response_bytes_total": 28703,
+      "peak_observed_active_handlers": 9,
+      "transport_error_types": [
+        "ConnectionResetError"
+      ]
+    },
+    {
+      "workload": "write_independent_tasks",
+      "client_concurrency": 32,
+      "requests": 128,
+      "statuses": {
+        "transport_error": 14,
+        "200": 114
+      },
+      "elapsed_seconds": 2.257,
+      "observed_completed_requests_per_second": 56.71,
+      "request_latency_ms": {
+        "p50": 5.035,
+        "p95": 1063.933,
+        "max": 1251.406
+      },
+      "tcp_connect_latency_ms": {
+        "p50": 0.184,
+        "p95": 1020.112,
+        "max": 1024.091
+      },
+      "response_bytes_total": 25776,
+      "peak_observed_active_handlers": 14,
+      "transport_error_types": [
+        "ConnectionResetError"
+      ]
+    }
+  ],
+  "sqlite_journal_mode": "delete",
+  "server": {
+    "request_queue_size": 5,
+    "protocol_version": "HTTP/1.0",
+    "handler_socket_timeout": null,
+    "sqlite_busy_timeout_seconds": 5
+  },
+  "final_integrity_check": "ok",
+  "final_foreign_key_violations": 0,
+  "committed_write_audit_rows": 497
+}

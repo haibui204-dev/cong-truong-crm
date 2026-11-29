@@ -1,0 +1,13 @@
+{
+  "per_record_cap_vnd": "999999999999",
+  "number_max_safe_integer": "9007199254740991",
+  "max_guaranteed_cap_sized_records": "9007",
+  "example_records": 9008,
+  "exact_total_vnd": "9007999999990991",
+  "json_number_total_vnd": "9007999999990992",
+  "rounding_delta_vnd": "1",
+  "number_is_safe_integer": false,
+  "string_transport_preserves_total": true,
+  "exact_bigint_formatted_vnd": "9.007.999.999.990.991 ₫",
+  "scope": "Future aggregate serialization boundary. Current pilot finance UI formats individual bounded amounts; it does not compute a project-wide money total."
+}

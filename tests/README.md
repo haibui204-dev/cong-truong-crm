@@ -24,6 +24,12 @@ python3 -B tests/pilot_ui_regressions.py
 
 Có thể đặt `CRM_CHROMIUM` thành đường dẫn Chromium đã cài. Đặt `CRM_SCREENSHOTS` thành thư mục tạm để lưu ảnh giao diện giả từ bộ hồi quy; CI đính kèm ảnh trong artifact `crm-ui-screenshots`. Không đưa dữ liệu hay mật khẩu thật vào kiểm thử. Nếu chưa có browser hoặc không tải được, ghi chưa xác minh; kiểm tra cú pháp không thay thế kết quả browser.
 
+## Audit backend và đo tải có giới hạn
+
+Hai hồi quy mới kiểm tra request thương mại chưa nhận đủ body không giữ khóa ghi SQLite, và JSON có Unicode không hợp lệ trả 400 nhưng tiếng Việt/emoji hợp lệ vẫn được lưu. Các kiểm thử này nằm trong `tests/test_pilot_server.py`.
+
+[Các probe hiệu năng](performance/README.md) dùng dữ liệu giả mới, loopback và giới hạn nhỏ để đo tăng trưởng truy vấn/dung lượng, đuôi độ trễ kết nối và tính chính xác số nguyên. Không dùng kết quả này làm cam kết số người dùng production; cổng kiểm thử production nằm trong [kế hoạch năng lực tải](../docs/production-capacity-plan.md). CI kiểm thử chức năng cho PR vào cả nhánh `sprint/**` và `audit/**`; không dùng microbenchmark làm ngưỡng throughput CI.
+
 ## M0 cũ
 
 - `node --test tests/model.test.js`: 6 nhóm kiểm thử logic không cần thư viện bên ngoài.

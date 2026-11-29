@@ -1,7 +1,7 @@
 name: CRM pilot QA
 on:
   pull_request:
-    branches: ["sprint/**"]
+    branches: ["sprint/**", "audit/**"]
 permissions:
   contents: read
 jobs:

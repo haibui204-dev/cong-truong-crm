@@ -1,0 +1,3521 @@
+{
+  "measured_at_utc": "2026-11-29T05:25:48.108940+00:00",
+  "source_ref_supplied": "04681cf73a869be21a8a7cb528934be09a4dae96",
+  "source_sha256": {
+    "pilot/server.py": "d6e119ca13945be2e022a8020e12c98e44fa9b6bcdf5e8d058c8f189fdf808fc",
+    "pilot/commercial.py": "60d05dd5c1b41bb6f83deda94a9592d7a43ab8aad1cca108c9603196650abe16",
+    "pilot/ui.js": "0ef2a639661a3c2ea731b66ff28a45cb6dc5802e3db36afeb636773e3254ef16"
+  },
+  "environment": {
+    "python": "3.12.14 (main, Aug 25 2026, 14:00:49) [Clang 22.1.3 ]",
+    "sqlite": "3.53.1",
+    "platform": "Linux-6.18.57-x86_64-with-glibc2.41",
+    "logical_cpus_visible": 9,
+    "cgroup_limits": {}
+  },
+  "method": {
+    "scales": [
+      100,
+      1000,
+      5000
+    ],
+    "untraced_repeats": 3,
+    "warmup": "One SQL-traced request precedes timed requests.",
+    "transport": "Fresh HTTP connection per request to actual handler on 127.0.0.1; one sequential caller.",
+    "query_count": "SQLite traced SELECT/WITH executions; excludes PRAGMAs, BEGIN/COMMIT, seed and login.",
+    "fixture": "N rows each in tasks/proposals/technical/payment/commercial/travel/correspondence for A, plus B sentinels. Two revisions per proposal/technical/commercial, three events per commercial. Three commercial kinds equally distributed.",
+    "limits": "Temporary databases only; <=100 MiB each, max 5000 records/module, 10s socket timeout and per-scale wall budget.",
+    "caveat": "Read-path microbenchmark on a shared host. No WAN, browser rendering, write contention, sustained throughput, failover, storage durability or production sizing claims."
+  },
+  "results": [
+    {
+      "records_per_main_module_A": 100,
+      "table_counts": {
+        "audit": 175,
+        "commercial_cases": 101,
+        "commercial_events": 301,
+        "commercial_revisions": 201,
+        "correspondence": 100,
+        "intake_samples": 0,
+        "members": 6,
+        "obligations": 16,
+        "payment_case_events": 100,
+        "payment_cases": 100,
+        "payment_records": 32,
+        "payment_roles": 4,
+        "projects": 2,
+        "proposal_decisions": 166,
+        "proposal_revisions": 201,
+        "proposals": 101,
+        "sessions": 0,
+        "suppliers": 1,
+        "tasks": 101,
+        "technical_cases": 100,
+        "technical_decisions": 150,
+        "technical_revisions": 200,
+        "travel_decisions": 0,
+        "travel_requests": 100,
+        "users": 6
+      },
+      "database_bytes": 704512,
+      "setup_seconds": 0.271,
+      "elapsed_seconds": 1.064,
+      "measurements": {
+        "manager_tasks": {
+          "path": "/api/projects/A/tasks",
+          "sql_selects": 3,
+          "payload_bytes": 39400,
+          "rows": 100,
+          "untraced_http_ms": [
+            1.688,
+            1.48,
+            1.727
+          ],
+          "median_http_ms": 1.688,
+          "traced_http_ms": 3.039,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT role FROM members WHERE user=? AND project=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT * FROM tasks WHERE project=? ORDER BY due,id",
+              "count": 1
+            }
+          ]
+        },
+        "manager_members": {
+          "path": "/api/projects/A/members",
+          "sql_selects": 3,
+          "payload_bytes": 273,
+          "rows": 5,
+          "untraced_http_ms": [
+            1.086,
+            0.886,
+            0.946
+          ],
+          "median_http_ms": 0.946,
+          "traced_http_ms": 1.062,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT role FROM members WHERE user=? AND project=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT members.user,users.name FROM members JOIN users ON users.id=members.user WHERE project=? ORDER BY members.user",
+              "count": 1
+            }
+          ]
+        },
+        "manager_audit": {
+          "path": "/api/projects/A/audit",
+          "sql_selects": 3,
+          "payload_bytes": 18262,
+          "rows": 100,
+          "untraced_http_ms": [
+            1.258,
+            1.578,
+            1.117
+          ],
+          "median_http_ms": 1.258,
+          "traced_http_ms": 1.316,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT role FROM members WHERE user=? AND project=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT * FROM audit WHERE project=? ORDER BY id DESC LIMIT ?",
+              "count": 1
+            }
+          ]
+        },
+        "manager_proposals": {
+          "path": "/api/projects/A/proposals",
+          "sql_selects": 3,
+          "payload_bytes": 14534,
+          "rows": 100,
+          "untraced_http_ms": [
+            1.164,
+            1.12,
+            1.246
+          ],
+          "median_http_ms": 1.164,
+          "traced_http_ms": 1.442,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT role FROM members WHERE user=? AND project=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT p.id,p.project,p.author,CASE WHEN p.author=? THEN p.title ELSE r.title END AS title, p.state,p.revision FROM proposals p LEFT JOIN proposal_revisions r ON r.proposal=p.id AND r.revision=p.revision WHERE p.project=? AND (p.author=? OR (?=? AND p.state<>?)) ORDER BY CASE WHEN state=? THEN ? ELSE ? END, p.rowid DESC",
+              "count": 1
+            }
+          ]
+        },
+        "manager_finance": {
+          "path": "/api/projects/A/finance",
+          "sql_selects": 5,
+          "payload_bytes": 11225,
+          "rows": null,
+          "untraced_http_ms": [
+            1.494,
+            1.283,
+            1.358
+          ],
+          "median_http_ms": 1.358,
+          "traced_http_ms": 1.342,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT role FROM members WHERE user=? AND project=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT o.*,s.name AS supplier_name,r.title, COALESCE((SELECT SUM(p.amount_vnd) FROM payment_records p WHERE p.project=o.project AND p.obligation=o.id),?) AS paid_vnd FROM obligations o JOIN suppliers s ON s.project=o.project AND s.id=o.supplier JOIN proposal_revisions r USING(proposal,revision) WHERE o.project=? ORDER BY o.at DESC,o.id",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT p.id,p.revision,r.title,r.amount_vnd FROM proposals p JOIN proposal_revisions r ON r.proposal=p.id AND r.revision=p.revision WHERE p.project=? AND p.state=? AND NOT EXISTS (SELECT ? FROM obligations o WHERE o.proposal=p.id) ORDER BY p.rowid DESC",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT obligation,voucher,amount_vnd,actor,at FROM payment_records WHERE project=? ORDER BY at DESC, voucher",
+              "count": 1
+            }
+          ]
+        },
+        "manager_suppliers": {
+          "path": "/api/projects/A/suppliers",
+          "sql_selects": 3,
+          "payload_bytes": 69,
+          "rows": 1,
+          "untraced_http_ms": [
+            1.033,
+            1.087,
+            0.893
+          ],
+          "median_http_ms": 1.033,
+          "traced_http_ms": 1.197,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT role FROM members WHERE user=? AND project=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT id,name FROM suppliers WHERE project=? ORDER BY name",
+              "count": 1
+            }
+          ]
+        },
+        "manager_travel": {
+          "path": "/api/projects/A/travel",
+          "sql_selects": 3,
+          "payload_bytes": 32300,
+          "rows": 100,
+          "untraced_http_ms": [
+            1.391,
+            1.58,
+            2.312
+          ],
+          "median_http_ms": 1.58,
+          "traced_http_ms": 1.623,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT role FROM members WHERE user=? AND project=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT t.*,COALESCE(d.outcome,?) AS state,d.reviewer,d.reason,d.at AS decided_at FROM travel_requests t LEFT JOIN travel_decisions d ON d.request=t.id WHERE t.project=? AND (t.author=? OR ?=?) ORDER BY t.due,t.id",
+              "count": 1
+            }
+          ]
+        },
+        "manager_correspondence": {
+          "path": "/api/projects/A/correspondence",
+          "sql_selects": 3,
+          "payload_bytes": 20500,
+          "rows": 100,
+          "untraced_http_ms": [
+            1.242,
+            1.348,
+            1.422
+          ],
+          "median_http_ms": 1.348,
+          "traced_http_ms": 1.5,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT role FROM members WHERE user=? AND project=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT * FROM correspondence WHERE project=? AND (assignee=? OR ?=?) ORDER BY due,id",
+              "count": 1
+            }
+          ]
+        },
+        "manager_inbox": {
+          "path": "/api/inbox",
+          "sql_selects": 203,
+          "payload_bytes": 41251,
+          "rows": 317,
+          "untraced_http_ms": [
+            3.975,
+            2.995,
+            2.894
+          ],
+          "median_http_ms": 2.995,
+          "traced_http_ms": 3.886,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT ? AS kind,id,project,title,due FROM tasks WHERE assignee=? AND status<>? AND EXISTS(SELECT ? FROM members WHERE project=tasks.project AND user=?) UNION ALL SELECT ?,id,project,title,due FROM correspondence WHERE assignee=? AND processed_at IS NULL AND EXISTS(SELECT ? FROM members WHERE project=correspondence.project AND user=?) UNION ALL SELECT ?,id,project,title,due FROM travel_requests WHERE author<>? AND EXISTS(SELECT ? FROM members WHERE project=travel_requests.project AND user=? AND role=?) AND NOT EXISTS(SELECT ? FROM travel_decisions WHERE request=travel_requests.id) UNION ALL SELECT ?,id,project,title,due FROM payment_cases p WHERE p.author<>? AND NOT EXISTS(SELECT ? FROM payment_case_events e WHERE e.claim=p.id AND e.actor=?) AND EXISTS(SELECT ? FROM payment_roles r WHERE r.project=p.project AND r.user=? AND r.role= CASE p.state WHEN ? THEN ? WHEN ? THEN ? WHEN ? THEN ? WHEN ? THEN ? END) UNION ALL SELECT ?,id,project,title,due FROM technical_cases t WHERE (t.author<>? AND t.state=? AND EXISTS(SELECT ? FROM members WHERE project=t.project AND user=? AND role=?)) OR (t.author=? AND t.state=? AND EXISTS(SELECT ? FROM members WHERE project=t.project AND user=?)) UNION ALL SELECT ?,id,project,title,NULL FROM proposals WHERE (author<>? AND state=? AND EXISTS(SELECT ? FROM members WHERE project=proposals.project AND user=? AND role=?)) OR (author=? AND state=? AND EXISTS(SELECT ? FROM members WHERE project=proposals.project AND user=?))",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT c.*,m.role FROM commercial_cases c JOIN members m ON m.project=c.project AND m.user=? WHERE c.state IN (?,?,?,?)",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT role FROM payment_roles WHERE project=? AND user=?",
+              "count": 100
+            },
+            {
+              "normalized_sql": "SELECT actor FROM commercial_events WHERE dossier=? AND revision=?",
+              "count": 100
+            }
+          ]
+        },
+        "manager_intake-samples": {
+          "path": "/api/projects/A/intake-samples",
+          "sql_selects": 3,
+          "payload_bytes": 2,
+          "rows": 0,
+          "untraced_http_ms": [
+            1.309,
+            1.038,
+            1.48
+          ],
+          "median_http_ms": 1.309,
+          "traced_http_ms": 1.811,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT role FROM members WHERE user=? AND project=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT ordinal,kind,observed_state FROM intake_samples WHERE project=? ORDER BY ordinal",
+              "count": 1
+            }
+          ]
+        },
+        "manager_payment-cases": {
+          "path": "/api/projects/A/payment-cases",
+          "sql_selects": 203,
+          "payload_bytes": 43284,
+          "rows": 100,
+          "untraced_http_ms": [
+            3.456,
+            2.813,
+            2.408
+          ],
+          "median_http_ms": 2.813,
+          "traced_http_ms": 3.305,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT role FROM members WHERE user=? AND project=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT * FROM payment_cases p WHERE p.project=? AND (p.author=? OR EXISTS(SELECT ? FROM payment_roles r WHERE r.project=p.project AND r.user=?)) ORDER BY due,id",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT version,actor,old_state,new_state,reason,at FROM payment_case_events WHERE claim=? ORDER BY version",
+              "count": 100
+            },
+            {
+              "normalized_sql": "SELECT role FROM payment_roles WHERE project=? AND user=?",
+              "count": 100
+            }
+          ]
+        },
+        "manager_technical": {
+          "path": "/api/projects/A/technical",
+          "sql_selects": 103,
+          "payload_bytes": 107534,
+          "rows": 100,
+          "untraced_http_ms": [
+            3.055,
+            2.666,
+            2.983
+          ],
+          "median_http_ms": 2.983,
+          "traced_http_ms": 3.28,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT role FROM members WHERE user=? AND project=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT * FROM technical_cases WHERE project=? AND (author=? OR ?=?) ORDER BY due,id",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT r.revision,r.reference,r.scope,r.evidence,r.submitted_at,d.reviewer,d.outcome,d.reason,d.at AS decided_at FROM technical_revisions r LEFT JOIN technical_decisions d USING(dossier,revision) WHERE r.dossier=? ORDER BY r.revision DESC",
+              "count": 100
+            }
+          ]
+        },
+        "manager_commercial": {
+          "path": "/api/projects/A/commercial",
+          "sql_selects": 103,
+          "payload_bytes": 37380,
+          "rows": 33,
+          "untraced_http_ms": [
+            2.097,
+            2.41,
+            2.453
+          ],
+          "median_http_ms": 2.41,
+          "traced_http_ms": 2.442,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT role FROM members WHERE user=? AND project=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT role FROM payment_roles WHERE project=? AND user=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT * FROM commercial_cases WHERE project=? ORDER BY due,id",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT actor FROM commercial_events WHERE dossier=? AND revision=?",
+              "count": 33
+            },
+            {
+              "normalized_sql": "SELECT * FROM commercial_revisions WHERE dossier=? ORDER BY revision DESC",
+              "count": 33
+            },
+            {
+              "normalized_sql": "SELECT version,revision,actor,action,reason,state,at FROM commercial_events WHERE dossier=? ORDER BY version DESC",
+              "count": 33
+            }
+          ]
+        },
+        "manager_acceptance-options": {
+          "path": "/api/projects/A/acceptance-options",
+          "sql_selects": 3,
+          "payload_bytes": 5797,
+          "rows": 50,
+          "untraced_http_ms": [
+            1.256,
+            1.161,
+            1.37
+          ],
+          "median_http_ms": 1.256,
+          "traced_http_ms": 1.317,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT role FROM members WHERE user=? AND project=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT t.id,t.title,t.revision,r.reference FROM technical_cases t JOIN technical_revisions r ON r.dossier=t.id AND r.revision=t.revision JOIN technical_decisions d ON d.dossier=t.id AND d.revision=t.revision AND d.outcome=? WHERE t.project=? AND t.category=? AND t.state=? AND (t.author=? OR ?=?) ORDER BY t.title,t.id",
+              "count": 1
+            }
+          ]
+        },
+        "author_commercial": {
+          "path": "/api/projects/A/commercial",
+          "sql_selects": 304,
+          "payload_bytes": 134777,
+          "rows": 100,
+          "untraced_http_ms": [
+            4.564,
+            4.91,
+            4.927
+          ],
+          "median_http_ms": 4.91,
+          "traced_http_ms": 5.969,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT role FROM members WHERE user=? AND project=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT role FROM payment_roles WHERE project=? AND user=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT * FROM commercial_cases WHERE project=? ORDER BY due,id",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT actor FROM commercial_events WHERE dossier=? AND revision=?",
+              "count": 100
+            },
+            {
+              "normalized_sql": "SELECT * FROM commercial_revisions WHERE dossier=? ORDER BY revision DESC",
+              "count": 100
+            },
+            {
+              "normalized_sql": "SELECT version,revision,actor,action,reason,state,at FROM commercial_events WHERE dossier=? ORDER BY version DESC",
+              "count": 100
+            }
+          ]
+        },
+        "author_inbox": {
+          "path": "/api/inbox",
+          "sql_selects": 203,
+          "payload_bytes": 20176,
+          "rows": 158,
+          "untraced_http_ms": [
+            3.782,
+            2.546,
+            2.272
+          ],
+          "median_http_ms": 2.546,
+          "traced_http_ms": 3.172,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT ? AS kind,id,project,title,due FROM tasks WHERE assignee=? AND status<>? AND EXISTS(SELECT ? FROM members WHERE project=tasks.project AND user=?) UNION ALL SELECT ?,id,project,title,due FROM correspondence WHERE assignee=? AND processed_at IS NULL AND EXISTS(SELECT ? FROM members WHERE project=correspondence.project AND user=?) UNION ALL SELECT ?,id,project,title,due FROM travel_requests WHERE author<>? AND EXISTS(SELECT ? FROM members WHERE project=travel_requests.project AND user=? AND role=?) AND NOT EXISTS(SELECT ? FROM travel_decisions WHERE request=travel_requests.id) UNION ALL SELECT ?,id,project,title,due FROM payment_cases p WHERE p.author<>? AND NOT EXISTS(SELECT ? FROM payment_case_events e WHERE e.claim=p.id AND e.actor=?) AND EXISTS(SELECT ? FROM payment_roles r WHERE r.project=p.project AND r.user=? AND r.role= CASE p.state WHEN ? THEN ? WHEN ? THEN ? WHEN ? THEN ? WHEN ? THEN ? END) UNION ALL SELECT ?,id,project,title,due FROM technical_cases t WHERE (t.author<>? AND t.state=? AND EXISTS(SELECT ? FROM members WHERE project=t.project AND user=? AND role=?)) OR (t.author=? AND t.state=? AND EXISTS(SELECT ? FROM members WHERE project=t.project AND user=?)) UNION ALL SELECT ?,id,project,title,NULL FROM proposals WHERE (author<>? AND state=? AND EXISTS(SELECT ? FROM members WHERE project=proposals.project AND user=? AND role=?)) OR (author=? AND state=? AND EXISTS(SELECT ? FROM members WHERE project=proposals.project AND user=?))",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT c.*,m.role FROM commercial_cases c JOIN members m ON m.project=c.project AND m.user=? WHERE c.state IN (?,?,?,?)",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT role FROM payment_roles WHERE project=? AND user=?",
+              "count": 100
+            },
+            {
+              "normalized_sql": "SELECT actor FROM commercial_events WHERE dossier=? AND revision=?",
+              "count": 100
+            }
+          ]
+        },
+        "proposal_detail": {
+          "path": "/api/proposals/020000000000000000000001",
+          "sql_selects": 3,
+          "payload_bytes": 973,
+          "rows": null,
+          "untraced_http_ms": [
+            1.175,
+            1.063,
+            0.98
+          ],
+          "median_http_ms": 1.063,
+          "traced_http_ms": 1.225,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT p.*, m.role FROM proposals p JOIN members m ON m.project=p.project AND m.user=? WHERE p.id=? AND (p.author=? OR (m.role=? AND p.state<>?))",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT r.revision,r.title,r.justification,r.amount_vnd,r.submitted_at, d.reviewer,d.outcome,d.reason,d.decided_at FROM proposal_revisions r LEFT JOIN proposal_decisions d USING(proposal,revision) WHERE r.proposal=? ORDER BY r.revision DESC",
+              "count": 1
+            }
+          ]
+        },
+        "commercial_detail": {
+          "path": "/api/commercial/050000000000000000000003",
+          "sql_selects": 6,
+          "payload_bytes": 1128,
+          "rows": null,
+          "untraced_http_ms": [
+            1.264,
+            1.008,
+            0.965
+          ],
+          "median_http_ms": 1.008,
+          "traced_http_ms": 1.215,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT c.*,m.role FROM commercial_cases c JOIN members m ON m.project=c.project AND m.user=? WHERE c.id=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT role FROM payment_roles WHERE project=? AND user=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT actor FROM commercial_events WHERE dossier=? AND revision=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT * FROM commercial_revisions WHERE dossier=? ORDER BY revision DESC",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT version,revision,actor,action,reason,state,at FROM commercial_events WHERE dossier=? ORDER BY version DESC",
+              "count": 1
+            }
+          ]
+        }
+      },
+      "manager_initial_load_aggregate": {
+        "http_requests": 14,
+        "sql_selects": 644,
+        "payload_bytes": 371811,
+        "sum_median_http_ms_serial": 24.141,
+        "meaning": "Sum of serial endpoint work, NOT concurrent browser load time or throughput."
+      },
+      "finance_invariants": {
+        "pass": true,
+        "totals_vnd": {
+          "obligations": 14400000,
+          "paid": 9600000,
+          "balance": 4800000,
+          "vouchers": 9600000
+        },
+        "obligation_count": 16
+      },
+      "tenant_checks": {
+        "site_b_cross_project_statuses": {
+          "/api/projects/A/tasks": 404,
+          "/api/projects/A/proposals": 404,
+          "/api/projects/A/commercial": 404,
+          "/api/projects/A/finance": 404,
+          "/api/proposals/020000000000000000000001": 404,
+          "/api/commercial/050000000000000000000003": 404
+        },
+        "site_b_inbox_projects": [
+          "B"
+        ]
+      },
+      "sqlite_pragmas": {
+        "journal_mode": "delete",
+        "synchronous": 2,
+        "page_size": 4096,
+        "cache_size": -2000,
+        "foreign_keys": 1
+      },
+      "indexes": [
+        {
+          "name": "audit_project",
+          "tbl_name": "audit",
+          "sql": "CREATE INDEX audit_project ON audit(project,id)"
+        },
+        {
+          "name": "sqlite_autoindex_audit_1",
+          "tbl_name": "audit",
+          "sql": null
+        },
+        {
+          "name": "commercial_project",
+          "tbl_name": "commercial_cases",
+          "sql": "CREATE INDEX commercial_project ON commercial_cases(project,due,id)"
+        },
+        {
+          "name": "sqlite_autoindex_commercial_cases_1",
+          "tbl_name": "commercial_cases",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_commercial_events_1",
+          "tbl_name": "commercial_events",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_commercial_revisions_1",
+          "tbl_name": "commercial_revisions",
+          "sql": null
+        },
+        {
+          "name": "correspondence_project",
+          "tbl_name": "correspondence",
+          "sql": "CREATE INDEX correspondence_project ON correspondence(project,assignee,due)"
+        },
+        {
+          "name": "sqlite_autoindex_correspondence_1",
+          "tbl_name": "correspondence",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_intake_samples_1",
+          "tbl_name": "intake_samples",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_members_1",
+          "tbl_name": "members",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_obligations_1",
+          "tbl_name": "obligations",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_obligations_2",
+          "tbl_name": "obligations",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_payment_case_events_1",
+          "tbl_name": "payment_case_events",
+          "sql": null
+        },
+        {
+          "name": "payment_cases_project",
+          "tbl_name": "payment_cases",
+          "sql": "CREATE INDEX payment_cases_project ON payment_cases(project,state,due)"
+        },
+        {
+          "name": "sqlite_autoindex_payment_cases_1",
+          "tbl_name": "payment_cases",
+          "sql": null
+        },
+        {
+          "name": "payments_obligation",
+          "tbl_name": "payment_records",
+          "sql": "CREATE INDEX payments_obligation ON payment_records(project,obligation)"
+        },
+        {
+          "name": "sqlite_autoindex_payment_records_1",
+          "tbl_name": "payment_records",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_payment_roles_1",
+          "tbl_name": "payment_roles",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_projects_1",
+          "tbl_name": "projects",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_proposal_decisions_1",
+          "tbl_name": "proposal_decisions",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_proposal_revisions_1",
+          "tbl_name": "proposal_revisions",
+          "sql": null
+        },
+        {
+          "name": "proposals_project",
+          "tbl_name": "proposals",
+          "sql": "CREATE INDEX proposals_project ON proposals(project,author,id)"
+        },
+        {
+          "name": "sqlite_autoindex_proposals_1",
+          "tbl_name": "proposals",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_sessions_1",
+          "tbl_name": "sessions",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_suppliers_1",
+          "tbl_name": "suppliers",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_suppliers_2",
+          "tbl_name": "suppliers",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_tasks_1",
+          "tbl_name": "tasks",
+          "sql": null
+        },
+        {
+          "name": "tasks_project",
+          "tbl_name": "tasks",
+          "sql": "CREATE INDEX tasks_project ON tasks(project,due)"
+        },
+        {
+          "name": "sqlite_autoindex_technical_cases_1",
+          "tbl_name": "technical_cases",
+          "sql": null
+        },
+        {
+          "name": "technical_cases_project",
+          "tbl_name": "technical_cases",
+          "sql": "CREATE INDEX technical_cases_project ON technical_cases(project,state,due)"
+        },
+        {
+          "name": "sqlite_autoindex_technical_decisions_1",
+          "tbl_name": "technical_decisions",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_technical_revisions_1",
+          "tbl_name": "technical_revisions",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_travel_decisions_1",
+          "tbl_name": "travel_decisions",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_travel_requests_1",
+          "tbl_name": "travel_requests",
+          "sql": null
+        },
+        {
+          "name": "travel_project",
+          "tbl_name": "travel_requests",
+          "sql": "CREATE INDEX travel_project ON travel_requests(project,author,due)"
+        },
+        {
+          "name": "sqlite_autoindex_users_1",
+          "tbl_name": "users",
+          "sql": null
+        }
+      ],
+      "query_plans": [
+        {
+          "normalized_sql": "SELECT * FROM tasks WHERE project=? ORDER BY due,id",
+          "plan": [
+            {
+              "id": 4,
+              "parent": 0,
+              "notused": 62,
+              "detail": "SEARCH tasks USING INDEX tasks_project (project=?)"
+            },
+            {
+              "id": 28,
+              "parent": 0,
+              "notused": 0,
+              "detail": "USE TEMP B-TREE FOR LAST TERM OF ORDER BY"
+            }
+          ]
+        },
+        {
+          "normalized_sql": "SELECT p.id,p.project,p.author,CASE WHEN p.author=? THEN p.title ELSE r.title END AS title, p.state,p.revision FROM proposals p LEFT JOIN proposal_revisions r ON r.proposal=p.id AND r.revision=p.revision WHERE p.project=? AND (p.author=? OR (?=? AND p.state<>?)) ORDER BY CASE WHEN state=? THEN ? ELSE ? END, p.rowid DESC",
+          "plan": [
+            {
+              "id": 6,
+              "parent": 0,
+              "notused": 62,
+              "detail": "SEARCH p USING INDEX proposals_project (project=?)"
+            },
+            {
+              "id": 16,
+              "parent": 0,
+              "notused": 47,
+              "detail": "SEARCH r USING INDEX sqlite_autoindex_proposal_revisions_1 (proposal=? AND revision=?) LEFT-JOIN"
+            },
+            {
+              "id": 49,
+              "parent": 0,
+              "notused": 0,
+              "detail": "USE TEMP B-TREE FOR ORDER BY"
+            }
+          ]
+        },
+        {
+          "normalized_sql": "SELECT p.id,p.revision,r.title,r.amount_vnd FROM proposals p JOIN proposal_revisions r ON r.proposal=p.id AND r.revision=p.revision WHERE p.project=? AND p.state=? AND NOT EXISTS (SELECT ? FROM obligations o WHERE o.proposal=p.id) ORDER BY p.rowid DESC",
+          "plan": [
+            {
+              "id": 6,
+              "parent": 0,
+              "notused": 62,
+              "detail": "SEARCH p USING INDEX proposals_project (project=?)"
+            },
+            {
+              "id": 14,
+              "parent": 0,
+              "notused": 0,
+              "detail": "CORRELATED SCALAR SUBQUERY 1"
+            },
+            {
+              "id": 18,
+              "parent": 14,
+              "notused": 39,
+              "detail": "SEARCH o USING COVERING INDEX sqlite_autoindex_obligations_1 (proposal=?)"
+            },
+            {
+              "id": 27,
+              "parent": 0,
+              "notused": 47,
+              "detail": "SEARCH r USING INDEX sqlite_autoindex_proposal_revisions_1 (proposal=? AND revision=?)"
+            },
+            {
+              "id": 43,
+              "parent": 0,
+              "notused": 0,
+              "detail": "USE TEMP B-TREE FOR ORDER BY"
+            }
+          ]
+        },
+        {
+          "normalized_sql": "SELECT ? AS kind,id,project,title,due FROM tasks WHERE assignee=? AND status<>? AND EXISTS(SELECT ? FROM members WHERE project=tasks.project AND user=?) UNION ALL SELECT ?,id,project,title,due FROM correspondence WHERE assignee=? AND processed_at IS NULL AND EXISTS(SELECT ? FROM members WHERE project=correspondence.project AND user=?) UNION ALL SELECT ?,id,project,title,due FROM travel_requests WHERE author<>? AND EXISTS(SELECT ? FROM members WHERE project=travel_requests.project AND user=? AND role=?) AND NOT EXISTS(SELECT ? FROM travel_decisions WHERE request=travel_requests.id) UNION ALL SELECT ?,id,project,title,due FROM payment_cases p WHERE p.author<>? AND NOT EXISTS(SELECT ? FROM payment_case_events e WHERE e.claim=p.id AND e.actor=?) AND EXISTS(SELECT ? FROM payment_roles r WHERE r.project=p.project AND r.user=? AND r.role= CASE p.state WHEN ? THEN ? WHEN ? THEN ? WHEN ? THEN ? WHEN ? THEN ? END) UNION ALL SELECT ?,id,project,title,due FROM technical_cases t WHERE (t.author<>? AND t.state=? AND EXISTS(SELECT ? FROM members WHERE project=t.project AND user=? AND role=?)) OR (t.author=? AND t.state=? AND EXISTS(SELECT ? FROM members WHERE project=t.project AND user=?)) UNION ALL SELECT ?,id,project,title,NULL FROM proposals WHERE (author<>? AND state=? AND EXISTS(SELECT ? FROM members WHERE project=proposals.project AND user=? AND role=?)) OR (author=? AND state=? AND EXISTS(SELECT ? FROM members WHERE project=proposals.project AND user=?))",
+          "plan": [
+            {
+              "id": 1,
+              "parent": 0,
+              "notused": 0,
+              "detail": "COMPOUND QUERY"
+            },
+            {
+              "id": 2,
+              "parent": 1,
+              "notused": 0,
+              "detail": "LEFT-MOST SUBQUERY"
+            },
+            {
+              "id": 6,
+              "parent": 2,
+              "notused": 216,
+              "detail": "SCAN tasks"
+            },
+            {
+              "id": 12,
+              "parent": 2,
+              "notused": 45,
+              "detail": "SEARCH members EXISTS USING COVERING INDEX sqlite_autoindex_members_1 (project=? AND user=?)"
+            },
+            {
+              "id": 26,
+              "parent": 1,
+              "notused": 0,
+              "detail": "UNION ALL"
+            },
+            {
+              "id": 30,
+              "parent": 26,
+              "notused": 216,
+              "detail": "SCAN correspondence"
+            },
+            {
+              "id": 36,
+              "parent": 26,
+              "notused": 45,
+              "detail": "SEARCH members EXISTS USING COVERING INDEX sqlite_autoindex_members_1 (project=? AND user=?)"
+            },
+            {
+              "id": 50,
+              "parent": 1,
+              "notused": 0,
+              "detail": "UNION ALL"
+            },
+            {
+              "id": 55,
+              "parent": 50,
+              "notused": 216,
+              "detail": "SCAN travel_requests"
+            },
+            {
+              "id": 60,
+              "parent": 50,
+              "notused": 0,
+              "detail": "CORRELATED SCALAR SUBQUERY 6"
+            },
+            {
+              "id": 64,
+              "parent": 60,
+              "notused": 39,
+              "detail": "SEARCH travel_decisions USING COVERING INDEX sqlite_autoindex_travel_decisions_1 (request=?)"
+            },
+            {
+              "id": 73,
+              "parent": 50,
+              "notused": 47,
+              "detail": "SEARCH members EXISTS USING INDEX sqlite_autoindex_members_1 (project=? AND user=?)"
+            },
+            {
+              "id": 90,
+              "parent": 1,
+              "notused": 0,
+              "detail": "UNION ALL"
+            },
+            {
+              "id": 94,
+              "parent": 90,
+              "notused": 216,
+              "detail": "SCAN p"
+            },
+            {
+              "id": 99,
+              "parent": 90,
+              "notused": 0,
+              "detail": "CORRELATED SCALAR SUBQUERY 8"
+            },
+            {
+              "id": 104,
+              "parent": 99,
+              "notused": 62,
+              "detail": "SEARCH e USING INDEX sqlite_autoindex_payment_case_events_1 (claim=?)"
+            },
+            {
+              "id": 117,
+              "parent": 90,
+              "notused": 45,
+              "detail": "SEARCH r EXISTS USING COVERING INDEX sqlite_autoindex_payment_roles_1 (project=? AND user=? AND role=?)"
+            },
+            {
+              "id": 146,
+              "parent": 1,
+              "notused": 0,
+              "detail": "UNION ALL"
+            },
+            {
+              "id": 148,
+              "parent": 146,
+              "notused": 216,
+              "detail": "SCAN t"
+            },
+            {
+              "id": 155,
+              "parent": 146,
+              "notused": 0,
+              "detail": "CORRELATED SCALAR SUBQUERY 11"
+            },
+            {
+              "id": 160,
+              "parent": 155,
+              "notused": 39,
+              "detail": "SEARCH members USING INDEX sqlite_autoindex_members_1 (project=? AND user=?)"
+            },
+            {
+              "id": 177,
+              "parent": 146,
+              "notused": 0,
+              "detail": "CORRELATED SCALAR SUBQUERY 12"
+            },
+            {
+              "id": 181,
+              "parent": 177,
+              "notused": 39,
+              "detail": "SEARCH members USING COVERING INDEX sqlite_autoindex_members_1 (project=? AND user=?)"
+            },
+            {
+              "id": 197,
+              "parent": 1,
+              "notused": 0,
+              "detail": "UNION ALL"
+            },
+            {
+              "id": 199,
+              "parent": 197,
+              "notused": 216,
+              "detail": "SCAN proposals"
+            },
+            {
+              "id": 206,
+              "parent": 197,
+              "notused": 0,
+              "detail": "CORRELATED SCALAR SUBQUERY 14"
+            },
+            {
+              "id": 211,
+              "parent": 206,
+              "notused": 39,
+              "detail": "SEARCH members USING INDEX sqlite_autoindex_members_1 (project=? AND user=?)"
+            },
+            {
+              "id": 228,
+              "parent": 197,
+              "notused": 0,
+              "detail": "CORRELATED SCALAR SUBQUERY 15"
+            },
+            {
+              "id": 232,
+              "parent": 228,
+              "notused": 39,
+              "detail": "SEARCH members USING COVERING INDEX sqlite_autoindex_members_1 (project=? AND user=?)"
+            }
+          ]
+        },
+        {
+          "normalized_sql": "SELECT c.*,m.role FROM commercial_cases c JOIN members m ON m.project=c.project AND m.user=? WHERE c.state IN (?,?,?,?)",
+          "plan": [
+            {
+              "id": 4,
+              "parent": 0,
+              "notused": 216,
+              "detail": "SCAN m"
+            },
+            {
+              "id": 8,
+              "parent": 0,
+              "notused": 62,
+              "detail": "SEARCH c USING INDEX commercial_project (project=?)"
+            }
+          ]
+        },
+        {
+          "normalized_sql": "SELECT actor FROM commercial_events WHERE dossier=? AND revision=?",
+          "plan": [
+            {
+              "id": 3,
+              "parent": 0,
+              "notused": 62,
+              "detail": "SEARCH commercial_events USING INDEX sqlite_autoindex_commercial_events_1 (dossier=?)"
+            }
+          ]
+        },
+        {
+          "normalized_sql": "SELECT * FROM payment_cases p WHERE p.project=? AND (p.author=? OR EXISTS(SELECT ? FROM payment_roles r WHERE r.project=p.project AND r.user=?)) ORDER BY due,id",
+          "plan": [
+            {
+              "id": 4,
+              "parent": 0,
+              "notused": 62,
+              "detail": "SEARCH p USING INDEX payment_cases_project (project=?)"
+            },
+            {
+              "id": 12,
+              "parent": 0,
+              "notused": 0,
+              "detail": "CORRELATED SCALAR SUBQUERY 1"
+            },
+            {
+              "id": 16,
+              "parent": 12,
+              "notused": 56,
+              "detail": "SEARCH r USING COVERING INDEX sqlite_autoindex_payment_roles_1 (project=? AND user=?)"
+            },
+            {
+              "id": 40,
+              "parent": 0,
+              "notused": 0,
+              "detail": "USE TEMP B-TREE FOR ORDER BY"
+            }
+          ]
+        },
+        {
+          "normalized_sql": "SELECT * FROM technical_cases WHERE project=? AND (author=? OR ?=?) ORDER BY due,id",
+          "plan": [
+            {
+              "id": 4,
+              "parent": 0,
+              "notused": 62,
+              "detail": "SEARCH technical_cases USING INDEX technical_cases_project (project=?)"
+            },
+            {
+              "id": 24,
+              "parent": 0,
+              "notused": 0,
+              "detail": "USE TEMP B-TREE FOR ORDER BY"
+            }
+          ]
+        },
+        {
+          "normalized_sql": "SELECT * FROM commercial_cases WHERE project=? ORDER BY due,id",
+          "plan": [
+            {
+              "id": 4,
+              "parent": 0,
+              "notused": 62,
+              "detail": "SEARCH commercial_cases USING INDEX commercial_project (project=?)"
+            }
+          ]
+        },
+        {
+          "normalized_sql": "SELECT version,revision,actor,action,reason,state,at FROM commercial_events WHERE dossier=? ORDER BY version DESC",
+          "plan": [
+            {
+              "id": 4,
+              "parent": 0,
+              "notused": 62,
+              "detail": "SEARCH commercial_events USING INDEX sqlite_autoindex_commercial_events_1 (dossier=?)"
+            }
+          ]
+        },
+        {
+          "normalized_sql": "SELECT t.id,t.title,t.revision,r.reference FROM technical_cases t JOIN technical_revisions r ON r.dossier=t.id AND r.revision=t.revision JOIN technical_decisions d ON d.dossier=t.id AND d.revision=t.revision AND d.outcome=? WHERE t.project=? AND t.category=? AND t.state=? AND (t.author=? OR ?=?) ORDER BY t.title,t.id",
+          "plan": [
+            {
+              "id": 9,
+              "parent": 0,
+              "notused": 61,
+              "detail": "SEARCH t USING INDEX technical_cases_project (project=? AND state=?)"
+            },
+            {
+              "id": 20,
+              "parent": 0,
+              "notused": 47,
+              "detail": "SEARCH r USING INDEX sqlite_autoindex_technical_revisions_1 (dossier=? AND revision=?)"
+            },
+            {
+              "id": 34,
+              "parent": 0,
+              "notused": 47,
+              "detail": "SEARCH d USING INDEX sqlite_autoindex_technical_decisions_1 (dossier=? AND revision=?)"
+            },
+            {
+              "id": 57,
+              "parent": 0,
+              "notused": 0,
+              "detail": "USE TEMP B-TREE FOR ORDER BY"
+            }
+          ]
+        },
+        {
+          "normalized_sql": "SELECT p.*, m.role FROM proposals p JOIN members m ON m.project=p.project AND m.user=? WHERE p.id=? AND (p.author=? OR (m.role=? AND p.state<>?))",
+          "plan": [
+            {
+              "id": 5,
+              "parent": 0,
+              "notused": 46,
+              "detail": "SEARCH p USING INDEX sqlite_autoindex_proposals_1 (id=?)"
+            },
+            {
+              "id": 10,
+              "parent": 0,
+              "notused": 47,
+              "detail": "SEARCH m USING INDEX sqlite_autoindex_members_1 (project=? AND user=?)"
+            }
+          ]
+        },
+        {
+          "normalized_sql": "SELECT c.*,m.role FROM commercial_cases c JOIN members m ON m.project=c.project AND m.user=? WHERE c.id=?",
+          "plan": [
+            {
+              "id": 5,
+              "parent": 0,
+              "notused": 46,
+              "detail": "SEARCH c USING INDEX sqlite_autoindex_commercial_cases_1 (id=?)"
+            },
+            {
+              "id": 10,
+              "parent": 0,
+              "notused": 47,
+              "detail": "SEARCH m USING INDEX sqlite_autoindex_members_1 (project=? AND user=?)"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "records_per_main_module_A": 1000,
+      "table_counts": {
+        "audit": 1750,
+        "commercial_cases": 1001,
+        "commercial_events": 3001,
+        "commercial_revisions": 2001,
+        "correspondence": 1000,
+        "intake_samples": 0,
+        "members": 6,
+        "obligations": 166,
+        "payment_case_events": 1000,
+        "payment_cases": 1000,
+        "payment_records": 332,
+        "payment_roles": 4,
+        "projects": 2,
+        "proposal_decisions": 1666,
+        "proposal_revisions": 2001,
+        "proposals": 1001,
+        "sessions": 0,
+        "suppliers": 1,
+        "tasks": 1001,
+        "technical_cases": 1000,
+        "technical_decisions": 1500,
+        "technical_revisions": 2000,
+        "travel_decisions": 0,
+        "travel_requests": 1000,
+        "users": 6
+      },
+      "database_bytes": 4874240,
+      "setup_seconds": 0.343,
+      "elapsed_seconds": 1.731,
+      "measurements": {
+        "manager_tasks": {
+          "path": "/api/projects/A/tasks",
+          "sql_selects": 3,
+          "payload_bytes": 394000,
+          "rows": 1000,
+          "untraced_http_ms": [
+            6.083,
+            5.685,
+            5.014
+          ],
+          "median_http_ms": 5.685,
+          "traced_http_ms": 6.344,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT role FROM members WHERE user=? AND project=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT * FROM tasks WHERE project=? ORDER BY due,id",
+              "count": 1
+            }
+          ]
+        },
+        "manager_members": {
+          "path": "/api/projects/A/members",
+          "sql_selects": 3,
+          "payload_bytes": 273,
+          "rows": 5,
+          "untraced_http_ms": [
+            0.94,
+            1.107,
+            0.98
+          ],
+          "median_http_ms": 0.98,
+          "traced_http_ms": 1.028,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT role FROM members WHERE user=? AND project=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT members.user,users.name FROM members JOIN users ON users.id=members.user WHERE project=? ORDER BY members.user",
+              "count": 1
+            }
+          ]
+        },
+        "manager_audit": {
+          "path": "/api/projects/A/audit",
+          "sql_selects": 3,
+          "payload_bytes": 18386,
+          "rows": 100,
+          "untraced_http_ms": [
+            1.197,
+            1.256,
+            1.224
+          ],
+          "median_http_ms": 1.224,
+          "traced_http_ms": 1.48,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT role FROM members WHERE user=? AND project=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT * FROM audit WHERE project=? ORDER BY id DESC LIMIT ?",
+              "count": 1
+            }
+          ]
+        },
+        "manager_proposals": {
+          "path": "/api/projects/A/proposals",
+          "sql_selects": 3,
+          "payload_bytes": 145334,
+          "rows": 1000,
+          "untraced_http_ms": [
+            4.459,
+            3.935,
+            4.113
+          ],
+          "median_http_ms": 4.113,
+          "traced_http_ms": 3.965,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT role FROM members WHERE user=? AND project=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT p.id,p.project,p.author,CASE WHEN p.author=? THEN p.title ELSE r.title END AS title, p.state,p.revision FROM proposals p LEFT JOIN proposal_revisions r ON r.proposal=p.id AND r.revision=p.revision WHERE p.project=? AND (p.author=? OR (?=? AND p.state<>?)) ORDER BY CASE WHEN state=? THEN ? ELSE ? END, p.rowid DESC",
+              "count": 1
+            }
+          ]
+        },
+        "manager_finance": {
+          "path": "/api/projects/A/finance",
+          "sql_selects": 5,
+          "payload_bytes": 115325,
+          "rows": null,
+          "untraced_http_ms": [
+            3.392,
+            3.404,
+            3.358
+          ],
+          "median_http_ms": 3.392,
+          "traced_http_ms": 3.251,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT role FROM members WHERE user=? AND project=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT o.*,s.name AS supplier_name,r.title, COALESCE((SELECT SUM(p.amount_vnd) FROM payment_records p WHERE p.project=o.project AND p.obligation=o.id),?) AS paid_vnd FROM obligations o JOIN suppliers s ON s.project=o.project AND s.id=o.supplier JOIN proposal_revisions r USING(proposal,revision) WHERE o.project=? ORDER BY o.at DESC,o.id",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT p.id,p.revision,r.title,r.amount_vnd FROM proposals p JOIN proposal_revisions r ON r.proposal=p.id AND r.revision=p.revision WHERE p.project=? AND p.state=? AND NOT EXISTS (SELECT ? FROM obligations o WHERE o.proposal=p.id) ORDER BY p.rowid DESC",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT obligation,voucher,amount_vnd,actor,at FROM payment_records WHERE project=? ORDER BY at DESC, voucher",
+              "count": 1
+            }
+          ]
+        },
+        "manager_suppliers": {
+          "path": "/api/projects/A/suppliers",
+          "sql_selects": 3,
+          "payload_bytes": 69,
+          "rows": 1,
+          "untraced_http_ms": [
+            1.022,
+            0.959,
+            0.916
+          ],
+          "median_http_ms": 0.959,
+          "traced_http_ms": 1.088,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT role FROM members WHERE user=? AND project=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT id,name FROM suppliers WHERE project=? ORDER BY name",
+              "count": 1
+            }
+          ]
+        },
+        "manager_travel": {
+          "path": "/api/projects/A/travel",
+          "sql_selects": 3,
+          "payload_bytes": 323000,
+          "rows": 1000,
+          "untraced_http_ms": [
+            6.147,
+            5.81,
+            5.891
+          ],
+          "median_http_ms": 5.891,
+          "traced_http_ms": 5.264,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT role FROM members WHERE user=? AND project=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT t.*,COALESCE(d.outcome,?) AS state,d.reviewer,d.reason,d.at AS decided_at FROM travel_requests t LEFT JOIN travel_decisions d ON d.request=t.id WHERE t.project=? AND (t.author=? OR ?=?) ORDER BY t.due,t.id",
+              "count": 1
+            }
+          ]
+        },
+        "manager_correspondence": {
+          "path": "/api/projects/A/correspondence",
+          "sql_selects": 3,
+          "payload_bytes": 205000,
+          "rows": 1000,
+          "untraced_http_ms": [
+            4.294,
+            4.339,
+            4.275
+          ],
+          "median_http_ms": 4.294,
+          "traced_http_ms": 4.318,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT role FROM members WHERE user=? AND project=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT * FROM correspondence WHERE project=? AND (assignee=? OR ?=?) ORDER BY due,id",
+              "count": 1
+            }
+          ]
+        },
+        "manager_inbox": {
+          "path": "/api/inbox",
+          "sql_selects": 2003,
+          "payload_bytes": 412201,
+          "rows": 3167,
+          "untraced_http_ms": [
+            16.605,
+            17.961,
+            16.635
+          ],
+          "median_http_ms": 16.635,
+          "traced_http_ms": 24.0,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT ? AS kind,id,project,title,due FROM tasks WHERE assignee=? AND status<>? AND EXISTS(SELECT ? FROM members WHERE project=tasks.project AND user=?) UNION ALL SELECT ?,id,project,title,due FROM correspondence WHERE assignee=? AND processed_at IS NULL AND EXISTS(SELECT ? FROM members WHERE project=correspondence.project AND user=?) UNION ALL SELECT ?,id,project,title,due FROM travel_requests WHERE author<>? AND EXISTS(SELECT ? FROM members WHERE project=travel_requests.project AND user=? AND role=?) AND NOT EXISTS(SELECT ? FROM travel_decisions WHERE request=travel_requests.id) UNION ALL SELECT ?,id,project,title,due FROM payment_cases p WHERE p.author<>? AND NOT EXISTS(SELECT ? FROM payment_case_events e WHERE e.claim=p.id AND e.actor=?) AND EXISTS(SELECT ? FROM payment_roles r WHERE r.project=p.project AND r.user=? AND r.role= CASE p.state WHEN ? THEN ? WHEN ? THEN ? WHEN ? THEN ? WHEN ? THEN ? END) UNION ALL SELECT ?,id,project,title,due FROM technical_cases t WHERE (t.author<>? AND t.state=? AND EXISTS(SELECT ? FROM members WHERE project=t.project AND user=? AND role=?)) OR (t.author=? AND t.state=? AND EXISTS(SELECT ? FROM members WHERE project=t.project AND user=?)) UNION ALL SELECT ?,id,project,title,NULL FROM proposals WHERE (author<>? AND state=? AND EXISTS(SELECT ? FROM members WHERE project=proposals.project AND user=? AND role=?)) OR (author=? AND state=? AND EXISTS(SELECT ? FROM members WHERE project=proposals.project AND user=?))",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT c.*,m.role FROM commercial_cases c JOIN members m ON m.project=c.project AND m.user=? WHERE c.state IN (?,?,?,?)",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT role FROM payment_roles WHERE project=? AND user=?",
+              "count": 1000
+            },
+            {
+              "normalized_sql": "SELECT actor FROM commercial_events WHERE dossier=? AND revision=?",
+              "count": 1000
+            }
+          ]
+        },
+        "manager_intake-samples": {
+          "path": "/api/projects/A/intake-samples",
+          "sql_selects": 3,
+          "payload_bytes": 2,
+          "rows": 0,
+          "untraced_http_ms": [
+            0.831,
+            1.081,
+            0.958
+          ],
+          "median_http_ms": 0.958,
+          "traced_http_ms": 1.06,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT role FROM members WHERE user=? AND project=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT ordinal,kind,observed_state FROM intake_samples WHERE project=? ORDER BY ordinal",
+              "count": 1
+            }
+          ]
+        },
+        "manager_payment-cases": {
+          "path": "/api/projects/A/payment-cases",
+          "sql_selects": 2003,
+          "payload_bytes": 434786,
+          "rows": 1000,
+          "untraced_http_ms": [
+            13.01,
+            12.709,
+            14.034
+          ],
+          "median_http_ms": 13.01,
+          "traced_http_ms": 20.399,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT role FROM members WHERE user=? AND project=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT * FROM payment_cases p WHERE p.project=? AND (p.author=? OR EXISTS(SELECT ? FROM payment_roles r WHERE r.project=p.project AND r.user=?)) ORDER BY due,id",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT version,actor,old_state,new_state,reason,at FROM payment_case_events WHERE claim=? ORDER BY version",
+              "count": 1000
+            },
+            {
+              "normalized_sql": "SELECT role FROM payment_roles WHERE project=? AND user=?",
+              "count": 1000
+            }
+          ]
+        },
+        "manager_technical": {
+          "path": "/api/projects/A/technical",
+          "sql_selects": 1003,
+          "payload_bytes": 1077286,
+          "rows": 1000,
+          "untraced_http_ms": [
+            21.288,
+            18.815,
+            17.163
+          ],
+          "median_http_ms": 18.815,
+          "traced_http_ms": 26.04,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT role FROM members WHERE user=? AND project=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT * FROM technical_cases WHERE project=? AND (author=? OR ?=?) ORDER BY due,id",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT r.revision,r.reference,r.scope,r.evidence,r.submitted_at,d.reviewer,d.outcome,d.reason,d.at AS decided_at FROM technical_revisions r LEFT JOIN technical_decisions d USING(dossier,revision) WHERE r.dossier=? ORDER BY r.revision DESC",
+              "count": 1000
+            }
+          ]
+        },
+        "manager_commercial": {
+          "path": "/api/projects/A/commercial",
+          "sql_selects": 1003,
+          "payload_bytes": 378180,
+          "rows": 333,
+          "untraced_http_ms": [
+            11.691,
+            11.958,
+            11.304
+          ],
+          "median_http_ms": 11.691,
+          "traced_http_ms": 16.849,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT role FROM members WHERE user=? AND project=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT role FROM payment_roles WHERE project=? AND user=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT * FROM commercial_cases WHERE project=? ORDER BY due,id",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT actor FROM commercial_events WHERE dossier=? AND revision=?",
+              "count": 333
+            },
+            {
+              "normalized_sql": "SELECT * FROM commercial_revisions WHERE dossier=? ORDER BY revision DESC",
+              "count": 333
+            },
+            {
+              "normalized_sql": "SELECT version,revision,actor,action,reason,state,at FROM commercial_events WHERE dossier=? ORDER BY version DESC",
+              "count": 333
+            }
+          ]
+        },
+        "manager_acceptance-options": {
+          "path": "/api/projects/A/acceptance-options",
+          "sql_selects": 3,
+          "payload_bytes": 58448,
+          "rows": 500,
+          "untraced_http_ms": [
+            2.915,
+            3.034,
+            2.497
+          ],
+          "median_http_ms": 2.915,
+          "traced_http_ms": 2.877,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT role FROM members WHERE user=? AND project=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT t.id,t.title,t.revision,r.reference FROM technical_cases t JOIN technical_revisions r ON r.dossier=t.id AND r.revision=t.revision JOIN technical_decisions d ON d.dossier=t.id AND d.revision=t.revision AND d.outcome=? WHERE t.project=? AND t.category=? AND t.state=? AND (t.author=? OR ?=?) ORDER BY t.title,t.id",
+              "count": 1
+            }
+          ]
+        },
+        "author_commercial": {
+          "path": "/api/projects/A/commercial",
+          "sql_selects": 3004,
+          "payload_bytes": 1355184,
+          "rows": 1000,
+          "untraced_http_ms": [
+            34.544,
+            41.259,
+            33.578
+          ],
+          "median_http_ms": 34.544,
+          "traced_http_ms": 47.7,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT role FROM members WHERE user=? AND project=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT role FROM payment_roles WHERE project=? AND user=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT * FROM commercial_cases WHERE project=? ORDER BY due,id",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT actor FROM commercial_events WHERE dossier=? AND revision=?",
+              "count": 1000
+            },
+            {
+              "normalized_sql": "SELECT * FROM commercial_revisions WHERE dossier=? ORDER BY revision DESC",
+              "count": 1000
+            },
+            {
+              "normalized_sql": "SELECT version,revision,actor,action,reason,state,at FROM commercial_events WHERE dossier=? ORDER BY version DESC",
+              "count": 1000
+            }
+          ]
+        },
+        "author_inbox": {
+          "path": "/api/inbox",
+          "sql_selects": 2003,
+          "payload_bytes": 202126,
+          "rows": 1583,
+          "untraced_http_ms": [
+            12.046,
+            14.255,
+            11.363
+          ],
+          "median_http_ms": 12.046,
+          "traced_http_ms": 19.417,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT ? AS kind,id,project,title,due FROM tasks WHERE assignee=? AND status<>? AND EXISTS(SELECT ? FROM members WHERE project=tasks.project AND user=?) UNION ALL SELECT ?,id,project,title,due FROM correspondence WHERE assignee=? AND processed_at IS NULL AND EXISTS(SELECT ? FROM members WHERE project=correspondence.project AND user=?) UNION ALL SELECT ?,id,project,title,due FROM travel_requests WHERE author<>? AND EXISTS(SELECT ? FROM members WHERE project=travel_requests.project AND user=? AND role=?) AND NOT EXISTS(SELECT ? FROM travel_decisions WHERE request=travel_requests.id) UNION ALL SELECT ?,id,project,title,due FROM payment_cases p WHERE p.author<>? AND NOT EXISTS(SELECT ? FROM payment_case_events e WHERE e.claim=p.id AND e.actor=?) AND EXISTS(SELECT ? FROM payment_roles r WHERE r.project=p.project AND r.user=? AND r.role= CASE p.state WHEN ? THEN ? WHEN ? THEN ? WHEN ? THEN ? WHEN ? THEN ? END) UNION ALL SELECT ?,id,project,title,due FROM technical_cases t WHERE (t.author<>? AND t.state=? AND EXISTS(SELECT ? FROM members WHERE project=t.project AND user=? AND role=?)) OR (t.author=? AND t.state=? AND EXISTS(SELECT ? FROM members WHERE project=t.project AND user=?)) UNION ALL SELECT ?,id,project,title,NULL FROM proposals WHERE (author<>? AND state=? AND EXISTS(SELECT ? FROM members WHERE project=proposals.project AND user=? AND role=?)) OR (author=? AND state=? AND EXISTS(SELECT ? FROM members WHERE project=proposals.project AND user=?))",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT c.*,m.role FROM commercial_cases c JOIN members m ON m.project=c.project AND m.user=? WHERE c.state IN (?,?,?,?)",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT role FROM payment_roles WHERE project=? AND user=?",
+              "count": 1000
+            },
+            {
+              "normalized_sql": "SELECT actor FROM commercial_events WHERE dossier=? AND revision=?",
+              "count": 1000
+            }
+          ]
+        },
+        "proposal_detail": {
+          "path": "/api/proposals/020000000000000000000001",
+          "sql_selects": 3,
+          "payload_bytes": 973,
+          "rows": null,
+          "untraced_http_ms": [
+            0.939,
+            1.009,
+            0.895
+          ],
+          "median_http_ms": 0.939,
+          "traced_http_ms": 1.33,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT p.*, m.role FROM proposals p JOIN members m ON m.project=p.project AND m.user=? WHERE p.id=? AND (p.author=? OR (m.role=? AND p.state<>?))",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT r.revision,r.title,r.justification,r.amount_vnd,r.submitted_at, d.reviewer,d.outcome,d.reason,d.decided_at FROM proposal_revisions r LEFT JOIN proposal_decisions d USING(proposal,revision) WHERE r.proposal=? ORDER BY r.revision DESC",
+              "count": 1
+            }
+          ]
+        },
+        "commercial_detail": {
+          "path": "/api/commercial/050000000000000000000003",
+          "sql_selects": 6,
+          "payload_bytes": 1128,
+          "rows": null,
+          "untraced_http_ms": [
+            1.09,
+            1.096,
+            0.988
+          ],
+          "median_http_ms": 1.09,
+          "traced_http_ms": 1.059,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT c.*,m.role FROM commercial_cases c JOIN members m ON m.project=c.project AND m.user=? WHERE c.id=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT role FROM payment_roles WHERE project=? AND user=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT actor FROM commercial_events WHERE dossier=? AND revision=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT * FROM commercial_revisions WHERE dossier=? ORDER BY revision DESC",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT version,revision,actor,action,reason,state,at FROM commercial_events WHERE dossier=? ORDER BY version DESC",
+              "count": 1
+            }
+          ]
+        }
+      },
+      "manager_initial_load_aggregate": {
+        "http_requests": 14,
+        "sql_selects": 6044,
+        "payload_bytes": 3562290,
+        "sum_median_http_ms_serial": 90.562,
+        "meaning": "Sum of serial endpoint work, NOT concurrent browser load time or throughput."
+      },
+      "finance_invariants": {
+        "pass": true,
+        "totals_vnd": {
+          "obligations": 149400000,
+          "paid": 99600000,
+          "balance": 49800000,
+          "vouchers": 99600000
+        },
+        "obligation_count": 166
+      },
+      "tenant_checks": {
+        "site_b_cross_project_statuses": {
+          "/api/projects/A/tasks": 404,
+          "/api/projects/A/proposals": 404,
+          "/api/projects/A/commercial": 404,
+          "/api/projects/A/finance": 404,
+          "/api/proposals/020000000000000000000001": 404,
+          "/api/commercial/050000000000000000000003": 404
+        },
+        "site_b_inbox_projects": [
+          "B"
+        ]
+      },
+      "sqlite_pragmas": {
+        "journal_mode": "delete",
+        "synchronous": 2,
+        "page_size": 4096,
+        "cache_size": -2000,
+        "foreign_keys": 1
+      },
+      "indexes": [
+        {
+          "name": "audit_project",
+          "tbl_name": "audit",
+          "sql": "CREATE INDEX audit_project ON audit(project,id)"
+        },
+        {
+          "name": "sqlite_autoindex_audit_1",
+          "tbl_name": "audit",
+          "sql": null
+        },
+        {
+          "name": "commercial_project",
+          "tbl_name": "commercial_cases",
+          "sql": "CREATE INDEX commercial_project ON commercial_cases(project,due,id)"
+        },
+        {
+          "name": "sqlite_autoindex_commercial_cases_1",
+          "tbl_name": "commercial_cases",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_commercial_events_1",
+          "tbl_name": "commercial_events",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_commercial_revisions_1",
+          "tbl_name": "commercial_revisions",
+          "sql": null
+        },
+        {
+          "name": "correspondence_project",
+          "tbl_name": "correspondence",
+          "sql": "CREATE INDEX correspondence_project ON correspondence(project,assignee,due)"
+        },
+        {
+          "name": "sqlite_autoindex_correspondence_1",
+          "tbl_name": "correspondence",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_intake_samples_1",
+          "tbl_name": "intake_samples",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_members_1",
+          "tbl_name": "members",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_obligations_1",
+          "tbl_name": "obligations",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_obligations_2",
+          "tbl_name": "obligations",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_payment_case_events_1",
+          "tbl_name": "payment_case_events",
+          "sql": null
+        },
+        {
+          "name": "payment_cases_project",
+          "tbl_name": "payment_cases",
+          "sql": "CREATE INDEX payment_cases_project ON payment_cases(project,state,due)"
+        },
+        {
+          "name": "sqlite_autoindex_payment_cases_1",
+          "tbl_name": "payment_cases",
+          "sql": null
+        },
+        {
+          "name": "payments_obligation",
+          "tbl_name": "payment_records",
+          "sql": "CREATE INDEX payments_obligation ON payment_records(project,obligation)"
+        },
+        {
+          "name": "sqlite_autoindex_payment_records_1",
+          "tbl_name": "payment_records",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_payment_roles_1",
+          "tbl_name": "payment_roles",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_projects_1",
+          "tbl_name": "projects",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_proposal_decisions_1",
+          "tbl_name": "proposal_decisions",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_proposal_revisions_1",
+          "tbl_name": "proposal_revisions",
+          "sql": null
+        },
+        {
+          "name": "proposals_project",
+          "tbl_name": "proposals",
+          "sql": "CREATE INDEX proposals_project ON proposals(project,author,id)"
+        },
+        {
+          "name": "sqlite_autoindex_proposals_1",
+          "tbl_name": "proposals",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_sessions_1",
+          "tbl_name": "sessions",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_suppliers_1",
+          "tbl_name": "suppliers",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_suppliers_2",
+          "tbl_name": "suppliers",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_tasks_1",
+          "tbl_name": "tasks",
+          "sql": null
+        },
+        {
+          "name": "tasks_project",
+          "tbl_name": "tasks",
+          "sql": "CREATE INDEX tasks_project ON tasks(project,due)"
+        },
+        {
+          "name": "sqlite_autoindex_technical_cases_1",
+          "tbl_name": "technical_cases",
+          "sql": null
+        },
+        {
+          "name": "technical_cases_project",
+          "tbl_name": "technical_cases",
+          "sql": "CREATE INDEX technical_cases_project ON technical_cases(project,state,due)"
+        },
+        {
+          "name": "sqlite_autoindex_technical_decisions_1",
+          "tbl_name": "technical_decisions",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_technical_revisions_1",
+          "tbl_name": "technical_revisions",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_travel_decisions_1",
+          "tbl_name": "travel_decisions",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_travel_requests_1",
+          "tbl_name": "travel_requests",
+          "sql": null
+        },
+        {
+          "name": "travel_project",
+          "tbl_name": "travel_requests",
+          "sql": "CREATE INDEX travel_project ON travel_requests(project,author,due)"
+        },
+        {
+          "name": "sqlite_autoindex_users_1",
+          "tbl_name": "users",
+          "sql": null
+        }
+      ],
+      "query_plans": [
+        {
+          "normalized_sql": "SELECT * FROM tasks WHERE project=? ORDER BY due,id",
+          "plan": [
+            {
+              "id": 4,
+              "parent": 0,
+              "notused": 62,
+              "detail": "SEARCH tasks USING INDEX tasks_project (project=?)"
+            },
+            {
+              "id": 28,
+              "parent": 0,
+              "notused": 0,
+              "detail": "USE TEMP B-TREE FOR LAST TERM OF ORDER BY"
+            }
+          ]
+        },
+        {
+          "normalized_sql": "SELECT p.id,p.project,p.author,CASE WHEN p.author=? THEN p.title ELSE r.title END AS title, p.state,p.revision FROM proposals p LEFT JOIN proposal_revisions r ON r.proposal=p.id AND r.revision=p.revision WHERE p.project=? AND (p.author=? OR (?=? AND p.state<>?)) ORDER BY CASE WHEN state=? THEN ? ELSE ? END, p.rowid DESC",
+          "plan": [
+            {
+              "id": 6,
+              "parent": 0,
+              "notused": 62,
+              "detail": "SEARCH p USING INDEX proposals_project (project=?)"
+            },
+            {
+              "id": 16,
+              "parent": 0,
+              "notused": 47,
+              "detail": "SEARCH r USING INDEX sqlite_autoindex_proposal_revisions_1 (proposal=? AND revision=?) LEFT-JOIN"
+            },
+            {
+              "id": 49,
+              "parent": 0,
+              "notused": 0,
+              "detail": "USE TEMP B-TREE FOR ORDER BY"
+            }
+          ]
+        },
+        {
+          "normalized_sql": "SELECT p.id,p.revision,r.title,r.amount_vnd FROM proposals p JOIN proposal_revisions r ON r.proposal=p.id AND r.revision=p.revision WHERE p.project=? AND p.state=? AND NOT EXISTS (SELECT ? FROM obligations o WHERE o.proposal=p.id) ORDER BY p.rowid DESC",
+          "plan": [
+            {
+              "id": 6,
+              "parent": 0,
+              "notused": 62,
+              "detail": "SEARCH p USING INDEX proposals_project (project=?)"
+            },
+            {
+              "id": 14,
+              "parent": 0,
+              "notused": 0,
+              "detail": "CORRELATED SCALAR SUBQUERY 1"
+            },
+            {
+              "id": 18,
+              "parent": 14,
+              "notused": 39,
+              "detail": "SEARCH o USING COVERING INDEX sqlite_autoindex_obligations_1 (proposal=?)"
+            },
+            {
+              "id": 27,
+              "parent": 0,
+              "notused": 47,
+              "detail": "SEARCH r USING INDEX sqlite_autoindex_proposal_revisions_1 (proposal=? AND revision=?)"
+            },
+            {
+              "id": 43,
+              "parent": 0,
+              "notused": 0,
+              "detail": "USE TEMP B-TREE FOR ORDER BY"
+            }
+          ]
+        },
+        {
+          "normalized_sql": "SELECT ? AS kind,id,project,title,due FROM tasks WHERE assignee=? AND status<>? AND EXISTS(SELECT ? FROM members WHERE project=tasks.project AND user=?) UNION ALL SELECT ?,id,project,title,due FROM correspondence WHERE assignee=? AND processed_at IS NULL AND EXISTS(SELECT ? FROM members WHERE project=correspondence.project AND user=?) UNION ALL SELECT ?,id,project,title,due FROM travel_requests WHERE author<>? AND EXISTS(SELECT ? FROM members WHERE project=travel_requests.project AND user=? AND role=?) AND NOT EXISTS(SELECT ? FROM travel_decisions WHERE request=travel_requests.id) UNION ALL SELECT ?,id,project,title,due FROM payment_cases p WHERE p.author<>? AND NOT EXISTS(SELECT ? FROM payment_case_events e WHERE e.claim=p.id AND e.actor=?) AND EXISTS(SELECT ? FROM payment_roles r WHERE r.project=p.project AND r.user=? AND r.role= CASE p.state WHEN ? THEN ? WHEN ? THEN ? WHEN ? THEN ? WHEN ? THEN ? END) UNION ALL SELECT ?,id,project,title,due FROM technical_cases t WHERE (t.author<>? AND t.state=? AND EXISTS(SELECT ? FROM members WHERE project=t.project AND user=? AND role=?)) OR (t.author=? AND t.state=? AND EXISTS(SELECT ? FROM members WHERE project=t.project AND user=?)) UNION ALL SELECT ?,id,project,title,NULL FROM proposals WHERE (author<>? AND state=? AND EXISTS(SELECT ? FROM members WHERE project=proposals.project AND user=? AND role=?)) OR (author=? AND state=? AND EXISTS(SELECT ? FROM members WHERE project=proposals.project AND user=?))",
+          "plan": [
+            {
+              "id": 1,
+              "parent": 0,
+              "notused": 0,
+              "detail": "COMPOUND QUERY"
+            },
+            {
+              "id": 2,
+              "parent": 1,
+              "notused": 0,
+              "detail": "LEFT-MOST SUBQUERY"
+            },
+            {
+              "id": 6,
+              "parent": 2,
+              "notused": 216,
+              "detail": "SCAN tasks"
+            },
+            {
+              "id": 12,
+              "parent": 2,
+              "notused": 45,
+              "detail": "SEARCH members EXISTS USING COVERING INDEX sqlite_autoindex_members_1 (project=? AND user=?)"
+            },
+            {
+              "id": 26,
+              "parent": 1,
+              "notused": 0,
+              "detail": "UNION ALL"
+            },
+            {
+              "id": 30,
+              "parent": 26,
+              "notused": 216,
+              "detail": "SCAN correspondence"
+            },
+            {
+              "id": 36,
+              "parent": 26,
+              "notused": 45,
+              "detail": "SEARCH members EXISTS USING COVERING INDEX sqlite_autoindex_members_1 (project=? AND user=?)"
+            },
+            {
+              "id": 50,
+              "parent": 1,
+              "notused": 0,
+              "detail": "UNION ALL"
+            },
+            {
+              "id": 55,
+              "parent": 50,
+              "notused": 216,
+              "detail": "SCAN travel_requests"
+            },
+            {
+              "id": 60,
+              "parent": 50,
+              "notused": 0,
+              "detail": "CORRELATED SCALAR SUBQUERY 6"
+            },
+            {
+              "id": 64,
+              "parent": 60,
+              "notused": 39,
+              "detail": "SEARCH travel_decisions USING COVERING INDEX sqlite_autoindex_travel_decisions_1 (request=?)"
+            },
+            {
+              "id": 73,
+              "parent": 50,
+              "notused": 47,
+              "detail": "SEARCH members EXISTS USING INDEX sqlite_autoindex_members_1 (project=? AND user=?)"
+            },
+            {
+              "id": 90,
+              "parent": 1,
+              "notused": 0,
+              "detail": "UNION ALL"
+            },
+            {
+              "id": 94,
+              "parent": 90,
+              "notused": 216,
+              "detail": "SCAN p"
+            },
+            {
+              "id": 99,
+              "parent": 90,
+              "notused": 0,
+              "detail": "CORRELATED SCALAR SUBQUERY 8"
+            },
+            {
+              "id": 104,
+              "parent": 99,
+              "notused": 62,
+              "detail": "SEARCH e USING INDEX sqlite_autoindex_payment_case_events_1 (claim=?)"
+            },
+            {
+              "id": 117,
+              "parent": 90,
+              "notused": 45,
+              "detail": "SEARCH r EXISTS USING COVERING INDEX sqlite_autoindex_payment_roles_1 (project=? AND user=? AND role=?)"
+            },
+            {
+              "id": 146,
+              "parent": 1,
+              "notused": 0,
+              "detail": "UNION ALL"
+            },
+            {
+              "id": 148,
+              "parent": 146,
+              "notused": 216,
+              "detail": "SCAN t"
+            },
+            {
+              "id": 155,
+              "parent": 146,
+              "notused": 0,
+              "detail": "CORRELATED SCALAR SUBQUERY 11"
+            },
+            {
+              "id": 160,
+              "parent": 155,
+              "notused": 39,
+              "detail": "SEARCH members USING INDEX sqlite_autoindex_members_1 (project=? AND user=?)"
+            },
+            {
+              "id": 177,
+              "parent": 146,
+              "notused": 0,
+              "detail": "CORRELATED SCALAR SUBQUERY 12"
+            },
+            {
+              "id": 181,
+              "parent": 177,
+              "notused": 39,
+              "detail": "SEARCH members USING COVERING INDEX sqlite_autoindex_members_1 (project=? AND user=?)"
+            },
+            {
+              "id": 197,
+              "parent": 1,
+              "notused": 0,
+              "detail": "UNION ALL"
+            },
+            {
+              "id": 199,
+              "parent": 197,
+              "notused": 216,
+              "detail": "SCAN proposals"
+            },
+            {
+              "id": 206,
+              "parent": 197,
+              "notused": 0,
+              "detail": "CORRELATED SCALAR SUBQUERY 14"
+            },
+            {
+              "id": 211,
+              "parent": 206,
+              "notused": 39,
+              "detail": "SEARCH members USING INDEX sqlite_autoindex_members_1 (project=? AND user=?)"
+            },
+            {
+              "id": 228,
+              "parent": 197,
+              "notused": 0,
+              "detail": "CORRELATED SCALAR SUBQUERY 15"
+            },
+            {
+              "id": 232,
+              "parent": 228,
+              "notused": 39,
+              "detail": "SEARCH members USING COVERING INDEX sqlite_autoindex_members_1 (project=? AND user=?)"
+            }
+          ]
+        },
+        {
+          "normalized_sql": "SELECT c.*,m.role FROM commercial_cases c JOIN members m ON m.project=c.project AND m.user=? WHERE c.state IN (?,?,?,?)",
+          "plan": [
+            {
+              "id": 4,
+              "parent": 0,
+              "notused": 216,
+              "detail": "SCAN m"
+            },
+            {
+              "id": 8,
+              "parent": 0,
+              "notused": 62,
+              "detail": "SEARCH c USING INDEX commercial_project (project=?)"
+            }
+          ]
+        },
+        {
+          "normalized_sql": "SELECT actor FROM commercial_events WHERE dossier=? AND revision=?",
+          "plan": [
+            {
+              "id": 3,
+              "parent": 0,
+              "notused": 62,
+              "detail": "SEARCH commercial_events USING INDEX sqlite_autoindex_commercial_events_1 (dossier=?)"
+            }
+          ]
+        },
+        {
+          "normalized_sql": "SELECT * FROM payment_cases p WHERE p.project=? AND (p.author=? OR EXISTS(SELECT ? FROM payment_roles r WHERE r.project=p.project AND r.user=?)) ORDER BY due,id",
+          "plan": [
+            {
+              "id": 4,
+              "parent": 0,
+              "notused": 62,
+              "detail": "SEARCH p USING INDEX payment_cases_project (project=?)"
+            },
+            {
+              "id": 12,
+              "parent": 0,
+              "notused": 0,
+              "detail": "CORRELATED SCALAR SUBQUERY 1"
+            },
+            {
+              "id": 16,
+              "parent": 12,
+              "notused": 56,
+              "detail": "SEARCH r USING COVERING INDEX sqlite_autoindex_payment_roles_1 (project=? AND user=?)"
+            },
+            {
+              "id": 40,
+              "parent": 0,
+              "notused": 0,
+              "detail": "USE TEMP B-TREE FOR ORDER BY"
+            }
+          ]
+        },
+        {
+          "normalized_sql": "SELECT * FROM technical_cases WHERE project=? AND (author=? OR ?=?) ORDER BY due,id",
+          "plan": [
+            {
+              "id": 4,
+              "parent": 0,
+              "notused": 62,
+              "detail": "SEARCH technical_cases USING INDEX technical_cases_project (project=?)"
+            },
+            {
+              "id": 24,
+              "parent": 0,
+              "notused": 0,
+              "detail": "USE TEMP B-TREE FOR ORDER BY"
+            }
+          ]
+        },
+        {
+          "normalized_sql": "SELECT * FROM commercial_cases WHERE project=? ORDER BY due,id",
+          "plan": [
+            {
+              "id": 4,
+              "parent": 0,
+              "notused": 62,
+              "detail": "SEARCH commercial_cases USING INDEX commercial_project (project=?)"
+            }
+          ]
+        },
+        {
+          "normalized_sql": "SELECT version,revision,actor,action,reason,state,at FROM commercial_events WHERE dossier=? ORDER BY version DESC",
+          "plan": [
+            {
+              "id": 4,
+              "parent": 0,
+              "notused": 62,
+              "detail": "SEARCH commercial_events USING INDEX sqlite_autoindex_commercial_events_1 (dossier=?)"
+            }
+          ]
+        },
+        {
+          "normalized_sql": "SELECT t.id,t.title,t.revision,r.reference FROM technical_cases t JOIN technical_revisions r ON r.dossier=t.id AND r.revision=t.revision JOIN technical_decisions d ON d.dossier=t.id AND d.revision=t.revision AND d.outcome=? WHERE t.project=? AND t.category=? AND t.state=? AND (t.author=? OR ?=?) ORDER BY t.title,t.id",
+          "plan": [
+            {
+              "id": 9,
+              "parent": 0,
+              "notused": 61,
+              "detail": "SEARCH t USING INDEX technical_cases_project (project=? AND state=?)"
+            },
+            {
+              "id": 20,
+              "parent": 0,
+              "notused": 47,
+              "detail": "SEARCH r USING INDEX sqlite_autoindex_technical_revisions_1 (dossier=? AND revision=?)"
+            },
+            {
+              "id": 34,
+              "parent": 0,
+              "notused": 47,
+              "detail": "SEARCH d USING INDEX sqlite_autoindex_technical_decisions_1 (dossier=? AND revision=?)"
+            },
+            {
+              "id": 57,
+              "parent": 0,
+              "notused": 0,
+              "detail": "USE TEMP B-TREE FOR ORDER BY"
+            }
+          ]
+        },
+        {
+          "normalized_sql": "SELECT p.*, m.role FROM proposals p JOIN members m ON m.project=p.project AND m.user=? WHERE p.id=? AND (p.author=? OR (m.role=? AND p.state<>?))",
+          "plan": [
+            {
+              "id": 5,
+              "parent": 0,
+              "notused": 46,
+              "detail": "SEARCH p USING INDEX sqlite_autoindex_proposals_1 (id=?)"
+            },
+            {
+              "id": 10,
+              "parent": 0,
+              "notused": 47,
+              "detail": "SEARCH m USING INDEX sqlite_autoindex_members_1 (project=? AND user=?)"
+            }
+          ]
+        },
+        {
+          "normalized_sql": "SELECT c.*,m.role FROM commercial_cases c JOIN members m ON m.project=c.project AND m.user=? WHERE c.id=?",
+          "plan": [
+            {
+              "id": 5,
+              "parent": 0,
+              "notused": 46,
+              "detail": "SEARCH c USING INDEX sqlite_autoindex_commercial_cases_1 (id=?)"
+            },
+            {
+              "id": 10,
+              "parent": 0,
+              "notused": 47,
+              "detail": "SEARCH m USING INDEX sqlite_autoindex_members_1 (project=? AND user=?)"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "records_per_main_module_A": 5000,
+      "table_counts": {
+        "audit": 8750,
+        "commercial_cases": 5001,
+        "commercial_events": 15001,
+        "commercial_revisions": 10001,
+        "correspondence": 5000,
+        "intake_samples": 0,
+        "members": 6,
+        "obligations": 833,
+        "payment_case_events": 5000,
+        "payment_cases": 5000,
+        "payment_records": 1666,
+        "payment_roles": 4,
+        "projects": 2,
+        "proposal_decisions": 8333,
+        "proposal_revisions": 10001,
+        "proposals": 5001,
+        "sessions": 0,
+        "suppliers": 1,
+        "tasks": 5001,
+        "technical_cases": 5000,
+        "technical_decisions": 7500,
+        "technical_revisions": 10000,
+        "travel_decisions": 0,
+        "travel_requests": 5000,
+        "users": 6
+      },
+      "database_bytes": 23179264,
+      "setup_seconds": 0.832,
+      "elapsed_seconds": 5.417,
+      "measurements": {
+        "manager_tasks": {
+          "path": "/api/projects/A/tasks",
+          "sql_selects": 3,
+          "payload_bytes": 1970000,
+          "rows": 5000,
+          "untraced_http_ms": [
+            23.603,
+            23.446,
+            23.992
+          ],
+          "median_http_ms": 23.603,
+          "traced_http_ms": 26.659,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT role FROM members WHERE user=? AND project=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT * FROM tasks WHERE project=? ORDER BY due,id",
+              "count": 1
+            }
+          ]
+        },
+        "manager_members": {
+          "path": "/api/projects/A/members",
+          "sql_selects": 3,
+          "payload_bytes": 273,
+          "rows": 5,
+          "untraced_http_ms": [
+            0.897,
+            0.98,
+            0.908
+          ],
+          "median_http_ms": 0.908,
+          "traced_http_ms": 1.505,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT role FROM members WHERE user=? AND project=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT members.user,users.name FROM members JOIN users ON users.id=members.user WHERE project=? ORDER BY members.user",
+              "count": 1
+            }
+          ]
+        },
+        "manager_audit": {
+          "path": "/api/projects/A/audit",
+          "sql_selects": 3,
+          "payload_bytes": 18386,
+          "rows": 100,
+          "untraced_http_ms": [
+            1.333,
+            1.334,
+            1.19
+          ],
+          "median_http_ms": 1.333,
+          "traced_http_ms": 1.229,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT role FROM members WHERE user=? AND project=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT * FROM audit WHERE project=? ORDER BY id DESC LIMIT ?",
+              "count": 1
+            }
+          ]
+        },
+        "manager_proposals": {
+          "path": "/api/projects/A/proposals",
+          "sql_selects": 3,
+          "payload_bytes": 726667,
+          "rows": 5000,
+          "untraced_http_ms": [
+            15.993,
+            15.725,
+            15.658
+          ],
+          "median_http_ms": 15.725,
+          "traced_http_ms": 18.183,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT role FROM members WHERE user=? AND project=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT p.id,p.project,p.author,CASE WHEN p.author=? THEN p.title ELSE r.title END AS title, p.state,p.revision FROM proposals p LEFT JOIN proposal_revisions r ON r.proposal=p.id AND r.revision=p.revision WHERE p.project=? AND (p.author=? OR (?=? AND p.state<>?)) ORDER BY CASE WHEN state=? THEN ? ELSE ? END, p.rowid DESC",
+              "count": 1
+            }
+          ]
+        },
+        "manager_finance": {
+          "path": "/api/projects/A/finance",
+          "sql_selects": 5,
+          "payload_bytes": 579447,
+          "rows": null,
+          "untraced_http_ms": [
+            12.203,
+            12.194,
+            12.319
+          ],
+          "median_http_ms": 12.203,
+          "traced_http_ms": 13.616,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT role FROM members WHERE user=? AND project=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT o.*,s.name AS supplier_name,r.title, COALESCE((SELECT SUM(p.amount_vnd) FROM payment_records p WHERE p.project=o.project AND p.obligation=o.id),?) AS paid_vnd FROM obligations o JOIN suppliers s ON s.project=o.project AND s.id=o.supplier JOIN proposal_revisions r USING(proposal,revision) WHERE o.project=? ORDER BY o.at DESC,o.id",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT p.id,p.revision,r.title,r.amount_vnd FROM proposals p JOIN proposal_revisions r ON r.proposal=p.id AND r.revision=p.revision WHERE p.project=? AND p.state=? AND NOT EXISTS (SELECT ? FROM obligations o WHERE o.proposal=p.id) ORDER BY p.rowid DESC",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT obligation,voucher,amount_vnd,actor,at FROM payment_records WHERE project=? ORDER BY at DESC, voucher",
+              "count": 1
+            }
+          ]
+        },
+        "manager_suppliers": {
+          "path": "/api/projects/A/suppliers",
+          "sql_selects": 3,
+          "payload_bytes": 69,
+          "rows": 1,
+          "untraced_http_ms": [
+            0.868,
+            0.971,
+            0.969
+          ],
+          "median_http_ms": 0.969,
+          "traced_http_ms": 1.11,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT role FROM members WHERE user=? AND project=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT id,name FROM suppliers WHERE project=? ORDER BY name",
+              "count": 1
+            }
+          ]
+        },
+        "manager_travel": {
+          "path": "/api/projects/A/travel",
+          "sql_selects": 3,
+          "payload_bytes": 1615000,
+          "rows": 5000,
+          "untraced_http_ms": [
+            24.742,
+            23.05,
+            23.162
+          ],
+          "median_http_ms": 23.162,
+          "traced_http_ms": 25.323,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT role FROM members WHERE user=? AND project=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT t.*,COALESCE(d.outcome,?) AS state,d.reviewer,d.reason,d.at AS decided_at FROM travel_requests t LEFT JOIN travel_decisions d ON d.request=t.id WHERE t.project=? AND (t.author=? OR ?=?) ORDER BY t.due,t.id",
+              "count": 1
+            }
+          ]
+        },
+        "manager_correspondence": {
+          "path": "/api/projects/A/correspondence",
+          "sql_selects": 3,
+          "payload_bytes": 1025000,
+          "rows": 5000,
+          "untraced_http_ms": [
+            17.024,
+            16.699,
+            16.801
+          ],
+          "median_http_ms": 16.801,
+          "traced_http_ms": 17.298,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT role FROM members WHERE user=? AND project=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT * FROM correspondence WHERE project=? AND (assignee=? OR ?=?) ORDER BY due,id",
+              "count": 1
+            }
+          ]
+        },
+        "manager_inbox": {
+          "path": "/api/inbox",
+          "sql_selects": 10003,
+          "payload_bytes": 2060780,
+          "rows": 15833,
+          "untraced_http_ms": [
+            88.038,
+            90.526,
+            89.403
+          ],
+          "median_http_ms": 89.403,
+          "traced_http_ms": 117.496,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT ? AS kind,id,project,title,due FROM tasks WHERE assignee=? AND status<>? AND EXISTS(SELECT ? FROM members WHERE project=tasks.project AND user=?) UNION ALL SELECT ?,id,project,title,due FROM correspondence WHERE assignee=? AND processed_at IS NULL AND EXISTS(SELECT ? FROM members WHERE project=correspondence.project AND user=?) UNION ALL SELECT ?,id,project,title,due FROM travel_requests WHERE author<>? AND EXISTS(SELECT ? FROM members WHERE project=travel_requests.project AND user=? AND role=?) AND NOT EXISTS(SELECT ? FROM travel_decisions WHERE request=travel_requests.id) UNION ALL SELECT ?,id,project,title,due FROM payment_cases p WHERE p.author<>? AND NOT EXISTS(SELECT ? FROM payment_case_events e WHERE e.claim=p.id AND e.actor=?) AND EXISTS(SELECT ? FROM payment_roles r WHERE r.project=p.project AND r.user=? AND r.role= CASE p.state WHEN ? THEN ? WHEN ? THEN ? WHEN ? THEN ? WHEN ? THEN ? END) UNION ALL SELECT ?,id,project,title,due FROM technical_cases t WHERE (t.author<>? AND t.state=? AND EXISTS(SELECT ? FROM members WHERE project=t.project AND user=? AND role=?)) OR (t.author=? AND t.state=? AND EXISTS(SELECT ? FROM members WHERE project=t.project AND user=?)) UNION ALL SELECT ?,id,project,title,NULL FROM proposals WHERE (author<>? AND state=? AND EXISTS(SELECT ? FROM members WHERE project=proposals.project AND user=? AND role=?)) OR (author=? AND state=? AND EXISTS(SELECT ? FROM members WHERE project=proposals.project AND user=?))",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT c.*,m.role FROM commercial_cases c JOIN members m ON m.project=c.project AND m.user=? WHERE c.state IN (?,?,?,?)",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT role FROM payment_roles WHERE project=? AND user=?",
+              "count": 5000
+            },
+            {
+              "normalized_sql": "SELECT actor FROM commercial_events WHERE dossier=? AND revision=?",
+              "count": 5000
+            }
+          ]
+        },
+        "manager_intake-samples": {
+          "path": "/api/projects/A/intake-samples",
+          "sql_selects": 3,
+          "payload_bytes": 2,
+          "rows": 0,
+          "untraced_http_ms": [
+            1.027,
+            1.285,
+            1.022
+          ],
+          "median_http_ms": 1.027,
+          "traced_http_ms": 1.479,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT role FROM members WHERE user=? AND project=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT ordinal,kind,observed_state FROM intake_samples WHERE project=? ORDER BY ordinal",
+              "count": 1
+            }
+          ]
+        },
+        "manager_payment-cases": {
+          "path": "/api/projects/A/payment-cases",
+          "sql_selects": 10003,
+          "payload_bytes": 2182786,
+          "rows": 5000,
+          "untraced_http_ms": [
+            70.814,
+            64.855,
+            65.456
+          ],
+          "median_http_ms": 65.456,
+          "traced_http_ms": 115.192,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT role FROM members WHERE user=? AND project=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT * FROM payment_cases p WHERE p.project=? AND (p.author=? OR EXISTS(SELECT ? FROM payment_roles r WHERE r.project=p.project AND r.user=?)) ORDER BY due,id",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT version,actor,old_state,new_state,reason,at FROM payment_case_events WHERE claim=? ORDER BY version",
+              "count": 5000
+            },
+            {
+              "normalized_sql": "SELECT role FROM payment_roles WHERE project=? AND user=?",
+              "count": 5000
+            }
+          ]
+        },
+        "manager_technical": {
+          "path": "/api/projects/A/technical",
+          "sql_selects": 5003,
+          "payload_bytes": 5395286,
+          "rows": 5000,
+          "untraced_http_ms": [
+            101.3,
+            104.179,
+            115.959
+          ],
+          "median_http_ms": 104.179,
+          "traced_http_ms": 139.403,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT role FROM members WHERE user=? AND project=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT * FROM technical_cases WHERE project=? AND (author=? OR ?=?) ORDER BY due,id",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT r.revision,r.reference,r.scope,r.evidence,r.submitted_at,d.reviewer,d.outcome,d.reason,d.at AS decided_at FROM technical_revisions r LEFT JOIN technical_decisions d USING(dossier,revision) WHERE r.dossier=? ORDER BY r.revision DESC",
+              "count": 5000
+            }
+          ]
+        },
+        "manager_commercial": {
+          "path": "/api/projects/A/commercial",
+          "sql_selects": 5002,
+          "payload_bytes": 1896467,
+          "rows": 1666,
+          "untraced_http_ms": [
+            61.49,
+            62.977,
+            61.994
+          ],
+          "median_http_ms": 61.994,
+          "traced_http_ms": 97.702,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT role FROM members WHERE user=? AND project=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT role FROM payment_roles WHERE project=? AND user=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT * FROM commercial_cases WHERE project=? ORDER BY due,id",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT actor FROM commercial_events WHERE dossier=? AND revision=?",
+              "count": 1666
+            },
+            {
+              "normalized_sql": "SELECT * FROM commercial_revisions WHERE dossier=? ORDER BY revision DESC",
+              "count": 1666
+            },
+            {
+              "normalized_sql": "SELECT version,revision,actor,action,reason,state,at FROM commercial_events WHERE dossier=? ORDER BY version DESC",
+              "count": 1666
+            }
+          ]
+        },
+        "manager_acceptance-options": {
+          "path": "/api/projects/A/acceptance-options",
+          "sql_selects": 3,
+          "payload_bytes": 294448,
+          "rows": 2500,
+          "untraced_http_ms": [
+            11.793,
+            11.659,
+            12.538
+          ],
+          "median_http_ms": 11.793,
+          "traced_http_ms": 14.728,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT role FROM members WHERE user=? AND project=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT t.id,t.title,t.revision,r.reference FROM technical_cases t JOIN technical_revisions r ON r.dossier=t.id AND r.revision=t.revision JOIN technical_decisions d ON d.dossier=t.id AND d.revision=t.revision AND d.outcome=? WHERE t.project=? AND t.category=? AND t.state=? AND (t.author=? OR ?=?) ORDER BY t.title,t.id",
+              "count": 1
+            }
+          ]
+        },
+        "author_commercial": {
+          "path": "/api/projects/A/commercial",
+          "sql_selects": 15004,
+          "payload_bytes": 6804898,
+          "rows": 5000,
+          "untraced_http_ms": [
+            217.606,
+            220.029,
+            249.762
+          ],
+          "median_http_ms": 220.029,
+          "traced_http_ms": 235.011,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT role FROM members WHERE user=? AND project=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT role FROM payment_roles WHERE project=? AND user=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT * FROM commercial_cases WHERE project=? ORDER BY due,id",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT actor FROM commercial_events WHERE dossier=? AND revision=?",
+              "count": 5000
+            },
+            {
+              "normalized_sql": "SELECT * FROM commercial_revisions WHERE dossier=? ORDER BY revision DESC",
+              "count": 5000
+            },
+            {
+              "normalized_sql": "SELECT version,revision,actor,action,reason,state,at FROM commercial_events WHERE dossier=? ORDER BY version DESC",
+              "count": 5000
+            }
+          ]
+        },
+        "author_inbox": {
+          "path": "/api/inbox",
+          "sql_selects": 10003,
+          "payload_bytes": 1010874,
+          "rows": 7917,
+          "untraced_http_ms": [
+            57.83,
+            63.31,
+            60.717
+          ],
+          "median_http_ms": 60.717,
+          "traced_http_ms": 100.086,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT ? AS kind,id,project,title,due FROM tasks WHERE assignee=? AND status<>? AND EXISTS(SELECT ? FROM members WHERE project=tasks.project AND user=?) UNION ALL SELECT ?,id,project,title,due FROM correspondence WHERE assignee=? AND processed_at IS NULL AND EXISTS(SELECT ? FROM members WHERE project=correspondence.project AND user=?) UNION ALL SELECT ?,id,project,title,due FROM travel_requests WHERE author<>? AND EXISTS(SELECT ? FROM members WHERE project=travel_requests.project AND user=? AND role=?) AND NOT EXISTS(SELECT ? FROM travel_decisions WHERE request=travel_requests.id) UNION ALL SELECT ?,id,project,title,due FROM payment_cases p WHERE p.author<>? AND NOT EXISTS(SELECT ? FROM payment_case_events e WHERE e.claim=p.id AND e.actor=?) AND EXISTS(SELECT ? FROM payment_roles r WHERE r.project=p.project AND r.user=? AND r.role= CASE p.state WHEN ? THEN ? WHEN ? THEN ? WHEN ? THEN ? WHEN ? THEN ? END) UNION ALL SELECT ?,id,project,title,due FROM technical_cases t WHERE (t.author<>? AND t.state=? AND EXISTS(SELECT ? FROM members WHERE project=t.project AND user=? AND role=?)) OR (t.author=? AND t.state=? AND EXISTS(SELECT ? FROM members WHERE project=t.project AND user=?)) UNION ALL SELECT ?,id,project,title,NULL FROM proposals WHERE (author<>? AND state=? AND EXISTS(SELECT ? FROM members WHERE project=proposals.project AND user=? AND role=?)) OR (author=? AND state=? AND EXISTS(SELECT ? FROM members WHERE project=proposals.project AND user=?))",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT c.*,m.role FROM commercial_cases c JOIN members m ON m.project=c.project AND m.user=? WHERE c.state IN (?,?,?,?)",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT role FROM payment_roles WHERE project=? AND user=?",
+              "count": 5000
+            },
+            {
+              "normalized_sql": "SELECT actor FROM commercial_events WHERE dossier=? AND revision=?",
+              "count": 5000
+            }
+          ]
+        },
+        "proposal_detail": {
+          "path": "/api/proposals/020000000000000000000001",
+          "sql_selects": 3,
+          "payload_bytes": 973,
+          "rows": null,
+          "untraced_http_ms": [
+            2.679,
+            1.402,
+            1.054
+          ],
+          "median_http_ms": 1.402,
+          "traced_http_ms": 1.886,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT p.*, m.role FROM proposals p JOIN members m ON m.project=p.project AND m.user=? WHERE p.id=? AND (p.author=? OR (m.role=? AND p.state<>?))",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT r.revision,r.title,r.justification,r.amount_vnd,r.submitted_at, d.reviewer,d.outcome,d.reason,d.decided_at FROM proposal_revisions r LEFT JOIN proposal_decisions d USING(proposal,revision) WHERE r.proposal=? ORDER BY r.revision DESC",
+              "count": 1
+            }
+          ]
+        },
+        "commercial_detail": {
+          "path": "/api/commercial/050000000000000000000003",
+          "sql_selects": 6,
+          "payload_bytes": 1128,
+          "rows": null,
+          "untraced_http_ms": [
+            1.015,
+            1.117,
+            1.137
+          ],
+          "median_http_ms": 1.117,
+          "traced_http_ms": 1.207,
+          "select_groups": [
+            {
+              "normalized_sql": "SELECT c.*,m.role FROM commercial_cases c JOIN members m ON m.project=c.project AND m.user=? WHERE c.id=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT role FROM payment_roles WHERE project=? AND user=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT actor FROM commercial_events WHERE dossier=? AND revision=?",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT * FROM commercial_revisions WHERE dossier=? ORDER BY revision DESC",
+              "count": 1
+            },
+            {
+              "normalized_sql": "SELECT version,revision,actor,action,reason,state,at FROM commercial_events WHERE dossier=? ORDER BY version DESC",
+              "count": 1
+            }
+          ]
+        }
+      },
+      "manager_initial_load_aggregate": {
+        "http_requests": 14,
+        "sql_selects": 30043,
+        "payload_bytes": 17764611,
+        "sum_median_http_ms_serial": 428.556,
+        "meaning": "Sum of serial endpoint work, NOT concurrent browser load time or throughput."
+      },
+      "finance_invariants": {
+        "pass": true,
+        "totals_vnd": {
+          "obligations": 749700000,
+          "paid": 499800000,
+          "balance": 249900000,
+          "vouchers": 499800000
+        },
+        "obligation_count": 833
+      },
+      "tenant_checks": {
+        "site_b_cross_project_statuses": {
+          "/api/projects/A/tasks": 404,
+          "/api/projects/A/proposals": 404,
+          "/api/projects/A/commercial": 404,
+          "/api/projects/A/finance": 404,
+          "/api/proposals/020000000000000000000001": 404,
+          "/api/commercial/050000000000000000000003": 404
+        },
+        "site_b_inbox_projects": [
+          "B"
+        ]
+      },
+      "sqlite_pragmas": {
+        "journal_mode": "delete",
+        "synchronous": 2,
+        "page_size": 4096,
+        "cache_size": -2000,
+        "foreign_keys": 1
+      },
+      "indexes": [
+        {
+          "name": "audit_project",
+          "tbl_name": "audit",
+          "sql": "CREATE INDEX audit_project ON audit(project,id)"
+        },
+        {
+          "name": "sqlite_autoindex_audit_1",
+          "tbl_name": "audit",
+          "sql": null
+        },
+        {
+          "name": "commercial_project",
+          "tbl_name": "commercial_cases",
+          "sql": "CREATE INDEX commercial_project ON commercial_cases(project,due,id)"
+        },
+        {
+          "name": "sqlite_autoindex_commercial_cases_1",
+          "tbl_name": "commercial_cases",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_commercial_events_1",
+          "tbl_name": "commercial_events",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_commercial_revisions_1",
+          "tbl_name": "commercial_revisions",
+          "sql": null
+        },
+        {
+          "name": "correspondence_project",
+          "tbl_name": "correspondence",
+          "sql": "CREATE INDEX correspondence_project ON correspondence(project,assignee,due)"
+        },
+        {
+          "name": "sqlite_autoindex_correspondence_1",
+          "tbl_name": "correspondence",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_intake_samples_1",
+          "tbl_name": "intake_samples",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_members_1",
+          "tbl_name": "members",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_obligations_1",
+          "tbl_name": "obligations",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_obligations_2",
+          "tbl_name": "obligations",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_payment_case_events_1",
+          "tbl_name": "payment_case_events",
+          "sql": null
+        },
+        {
+          "name": "payment_cases_project",
+          "tbl_name": "payment_cases",
+          "sql": "CREATE INDEX payment_cases_project ON payment_cases(project,state,due)"
+        },
+        {
+          "name": "sqlite_autoindex_payment_cases_1",
+          "tbl_name": "payment_cases",
+          "sql": null
+        },
+        {
+          "name": "payments_obligation",
+          "tbl_name": "payment_records",
+          "sql": "CREATE INDEX payments_obligation ON payment_records(project,obligation)"
+        },
+        {
+          "name": "sqlite_autoindex_payment_records_1",
+          "tbl_name": "payment_records",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_payment_roles_1",
+          "tbl_name": "payment_roles",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_projects_1",
+          "tbl_name": "projects",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_proposal_decisions_1",
+          "tbl_name": "proposal_decisions",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_proposal_revisions_1",
+          "tbl_name": "proposal_revisions",
+          "sql": null
+        },
+        {
+          "name": "proposals_project",
+          "tbl_name": "proposals",
+          "sql": "CREATE INDEX proposals_project ON proposals(project,author,id)"
+        },
+        {
+          "name": "sqlite_autoindex_proposals_1",
+          "tbl_name": "proposals",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_sessions_1",
+          "tbl_name": "sessions",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_suppliers_1",
+          "tbl_name": "suppliers",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_suppliers_2",
+          "tbl_name": "suppliers",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_tasks_1",
+          "tbl_name": "tasks",
+          "sql": null
+        },
+        {
+          "name": "tasks_project",
+          "tbl_name": "tasks",
+          "sql": "CREATE INDEX tasks_project ON tasks(project,due)"
+        },
+        {
+          "name": "sqlite_autoindex_technical_cases_1",
+          "tbl_name": "technical_cases",
+          "sql": null
+        },
+        {
+          "name": "technical_cases_project",
+          "tbl_name": "technical_cases",
+          "sql": "CREATE INDEX technical_cases_project ON technical_cases(project,state,due)"
+        },
+        {
+          "name": "sqlite_autoindex_technical_decisions_1",
+          "tbl_name": "technical_decisions",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_technical_revisions_1",
+          "tbl_name": "technical_revisions",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_travel_decisions_1",
+          "tbl_name": "travel_decisions",
+          "sql": null
+        },
+        {
+          "name": "sqlite_autoindex_travel_requests_1",
+          "tbl_name": "travel_requests",
+          "sql": null
+        },
+        {
+          "name": "travel_project",
+          "tbl_name": "travel_requests",
+          "sql": "CREATE INDEX travel_project ON travel_requests(project,author,due)"
+        },
+        {
+          "name": "sqlite_autoindex_users_1",
+          "tbl_name": "users",
+          "sql": null
+        }
+      ],
+      "query_plans": [
+        {
+          "normalized_sql": "SELECT * FROM tasks WHERE project=? ORDER BY due,id",
+          "plan": [
+            {
+              "id": 4,
+              "parent": 0,
+              "notused": 62,
+              "detail": "SEARCH tasks USING INDEX tasks_project (project=?)"
+            },
+            {
+              "id": 28,
+              "parent": 0,
+              "notused": 0,
+              "detail": "USE TEMP B-TREE FOR LAST TERM OF ORDER BY"
+            }
+          ]
+        },
+        {
+          "normalized_sql": "SELECT p.id,p.project,p.author,CASE WHEN p.author=? THEN p.title ELSE r.title END AS title, p.state,p.revision FROM proposals p LEFT JOIN proposal_revisions r ON r.proposal=p.id AND r.revision=p.revision WHERE p.project=? AND (p.author=? OR (?=? AND p.state<>?)) ORDER BY CASE WHEN state=? THEN ? ELSE ? END, p.rowid DESC",
+          "plan": [
+            {
+              "id": 6,
+              "parent": 0,
+              "notused": 62,
+              "detail": "SEARCH p USING INDEX proposals_project (project=?)"
+            },
+            {
+              "id": 16,
+              "parent": 0,
+              "notused": 47,
+              "detail": "SEARCH r USING INDEX sqlite_autoindex_proposal_revisions_1 (proposal=? AND revision=?) LEFT-JOIN"
+            },
+            {
+              "id": 49,
+              "parent": 0,
+              "notused": 0,
+              "detail": "USE TEMP B-TREE FOR ORDER BY"
+            }
+          ]
+        },
+        {
+          "normalized_sql": "SELECT p.id,p.revision,r.title,r.amount_vnd FROM proposals p JOIN proposal_revisions r ON r.proposal=p.id AND r.revision=p.revision WHERE p.project=? AND p.state=? AND NOT EXISTS (SELECT ? FROM obligations o WHERE o.proposal=p.id) ORDER BY p.rowid DESC",
+          "plan": [
+            {
+              "id": 6,
+              "parent": 0,
+              "notused": 62,
+              "detail": "SEARCH p USING INDEX proposals_project (project=?)"
+            },
+            {
+              "id": 14,
+              "parent": 0,
+              "notused": 0,
+              "detail": "CORRELATED SCALAR SUBQUERY 1"
+            },
+            {
+              "id": 18,
+              "parent": 14,
+              "notused": 39,
+              "detail": "SEARCH o USING COVERING INDEX sqlite_autoindex_obligations_1 (proposal=?)"
+            },
+            {
+              "id": 27,
+              "parent": 0,
+              "notused": 47,
+              "detail": "SEARCH r USING INDEX sqlite_autoindex_proposal_revisions_1 (proposal=? AND revision=?)"
+            },
+            {
+              "id": 43,
+              "parent": 0,
+              "notused": 0,
+              "detail": "USE TEMP B-TREE FOR ORDER BY"
+            }
+          ]
+        },
+        {
+          "normalized_sql": "SELECT ? AS kind,id,project,title,due FROM tasks WHERE assignee=? AND status<>? AND EXISTS(SELECT ? FROM members WHERE project=tasks.project AND user=?) UNION ALL SELECT ?,id,project,title,due FROM correspondence WHERE assignee=? AND processed_at IS NULL AND EXISTS(SELECT ? FROM members WHERE project=correspondence.project AND user=?) UNION ALL SELECT ?,id,project,title,due FROM travel_requests WHERE author<>? AND EXISTS(SELECT ? FROM members WHERE project=travel_requests.project AND user=? AND role=?) AND NOT EXISTS(SELECT ? FROM travel_decisions WHERE request=travel_requests.id) UNION ALL SELECT ?,id,project,title,due FROM payment_cases p WHERE p.author<>? AND NOT EXISTS(SELECT ? FROM payment_case_events e WHERE e.claim=p.id AND e.actor=?) AND EXISTS(SELECT ? FROM payment_roles r WHERE r.project=p.project AND r.user=? AND r.role= CASE p.state WHEN ? THEN ? WHEN ? THEN ? WHEN ? THEN ? WHEN ? THEN ? END) UNION ALL SELECT ?,id,project,title,due FROM technical_cases t WHERE (t.author<>? AND t.state=? AND EXISTS(SELECT ? FROM members WHERE project=t.project AND user=? AND role=?)) OR (t.author=? AND t.state=? AND EXISTS(SELECT ? FROM members WHERE project=t.project AND user=?)) UNION ALL SELECT ?,id,project,title,NULL FROM proposals WHERE (author<>? AND state=? AND EXISTS(SELECT ? FROM members WHERE project=proposals.project AND user=? AND role=?)) OR (author=? AND state=? AND EXISTS(SELECT ? FROM members WHERE project=proposals.project AND user=?))",
+          "plan": [
+            {
+              "id": 1,
+              "parent": 0,
+              "notused": 0,
+              "detail": "COMPOUND QUERY"
+            },
+            {
+              "id": 2,
+              "parent": 1,
+              "notused": 0,
+              "detail": "LEFT-MOST SUBQUERY"
+            },
+            {
+              "id": 6,
+              "parent": 2,
+              "notused": 216,
+              "detail": "SCAN tasks"
+            },
+            {
+              "id": 12,
+              "parent": 2,
+              "notused": 45,
+              "detail": "SEARCH members EXISTS USING COVERING INDEX sqlite_autoindex_members_1 (project=? AND user=?)"
+            },
+            {
+              "id": 26,
+              "parent": 1,
+              "notused": 0,
+              "detail": "UNION ALL"
+            },
+            {
+              "id": 30,
+              "parent": 26,
+              "notused": 216,
+              "detail": "SCAN correspondence"
+            },
+            {
+              "id": 36,
+              "parent": 26,
+              "notused": 45,
+              "detail": "SEARCH members EXISTS USING COVERING INDEX sqlite_autoindex_members_1 (project=? AND user=?)"
+            },
+            {
+              "id": 50,
+              "parent": 1,
+              "notused": 0,
+              "detail": "UNION ALL"
+            },
+            {
+              "id": 55,
+              "parent": 50,
+              "notused": 216,
+              "detail": "SCAN travel_requests"
+            },
+            {
+              "id": 60,
+              "parent": 50,
+              "notused": 0,
+              "detail": "CORRELATED SCALAR SUBQUERY 6"
+            },
+            {
+              "id": 64,
+              "parent": 60,
+              "notused": 39,
+              "detail": "SEARCH travel_decisions USING COVERING INDEX sqlite_autoindex_travel_decisions_1 (request=?)"
+            },
+            {
+              "id": 73,
+              "parent": 50,
+              "notused": 47,
+              "detail": "SEARCH members EXISTS USING INDEX sqlite_autoindex_members_1 (project=? AND user=?)"
+            },
+            {
+              "id": 90,
+              "parent": 1,
+              "notused": 0,
+              "detail": "UNION ALL"
+            },
+            {
+              "id": 94,
+              "parent": 90,
+              "notused": 216,
+              "detail": "SCAN p"
+            },
+            {
+              "id": 99,
+              "parent": 90,
+              "notused": 0,
+              "detail": "CORRELATED SCALAR SUBQUERY 8"
+            },
+            {
+              "id": 104,
+              "parent": 99,
+              "notused": 62,
+              "detail": "SEARCH e USING INDEX sqlite_autoindex_payment_case_events_1 (claim=?)"
+            },
+            {
+              "id": 117,
+              "parent": 90,
+              "notused": 45,
+              "detail": "SEARCH r EXISTS USING COVERING INDEX sqlite_autoindex_payment_roles_1 (project=? AND user=? AND role=?)"
+            },
+            {
+              "id": 146,
+              "parent": 1,
+              "notused": 0,
+              "detail": "UNION ALL"
+            },
+            {
+              "id": 148,
+              "parent": 146,
+              "notused": 216,
+              "detail": "SCAN t"
+            },
+            {
+              "id": 155,
+              "parent": 146,
+              "notused": 0,
+              "detail": "CORRELATED SCALAR SUBQUERY 11"
+            },
+            {
+              "id": 160,
+              "parent": 155,
+              "notused": 39,
+              "detail": "SEARCH members USING INDEX sqlite_autoindex_members_1 (project=? AND user=?)"
+            },
+            {
+              "id": 177,
+              "parent": 146,
+              "notused": 0,
+              "detail": "CORRELATED SCALAR SUBQUERY 12"
+            },
+            {
+              "id": 181,
+              "parent": 177,
+              "notused": 39,
+              "detail": "SEARCH members USING COVERING INDEX sqlite_autoindex_members_1 (project=? AND user=?)"
+            },
+            {
+              "id": 197,
+              "parent": 1,
+              "notused": 0,
+              "detail": "UNION ALL"
+            },
+            {
+              "id": 199,
+              "parent": 197,
+              "notused": 216,
+              "detail": "SCAN proposals"
+            },
+            {
+              "id": 206,
+              "parent": 197,
+              "notused": 0,
+              "detail": "CORRELATED SCALAR SUBQUERY 14"
+            },
+            {
+              "id": 211,
+              "parent": 206,
+              "notused": 39,
+              "detail": "SEARCH members USING INDEX sqlite_autoindex_members_1 (project=? AND user=?)"
+            },
+            {
+              "id": 228,
+              "parent": 197,
+              "notused": 0,
+              "detail": "CORRELATED SCALAR SUBQUERY 15"
+            },
+            {
+              "id": 232,
+              "parent": 228,
+              "notused": 39,
+              "detail": "SEARCH members USING COVERING INDEX sqlite_autoindex_members_1 (project=? AND user=?)"
+            }
+          ]
+        },
+        {
+          "normalized_sql": "SELECT c.*,m.role FROM commercial_cases c JOIN members m ON m.project=c.project AND m.user=? WHERE c.state IN (?,?,?,?)",
+          "plan": [
+            {
+              "id": 4,
+              "parent": 0,
+              "notused": 216,
+              "detail": "SCAN m"
+            },
+            {
+              "id": 8,
+              "parent": 0,
+              "notused": 62,
+              "detail": "SEARCH c USING INDEX commercial_project (project=?)"
+            }
+          ]
+        },
+        {
+          "normalized_sql": "SELECT actor FROM commercial_events WHERE dossier=? AND revision=?",
+          "plan": [
+            {
+              "id": 3,
+              "parent": 0,
+              "notused": 62,
+              "detail": "SEARCH commercial_events USING INDEX sqlite_autoindex_commercial_events_1 (dossier=?)"
+            }
+          ]
+        },
+        {
+          "normalized_sql": "SELECT * FROM payment_cases p WHERE p.project=? AND (p.author=? OR EXISTS(SELECT ? FROM payment_roles r WHERE r.project=p.project AND r.user=?)) ORDER BY due,id",
+          "plan": [
+            {
+              "id": 4,
+              "parent": 0,
+              "notused": 62,
+              "detail": "SEARCH p USING INDEX payment_cases_project (project=?)"
+            },
+            {
+              "id": 12,
+              "parent": 0,
+              "notused": 0,
+              "detail": "CORRELATED SCALAR SUBQUERY 1"
+            },
+            {
+              "id": 16,
+              "parent": 12,
+              "notused": 56,
+              "detail": "SEARCH r USING COVERING INDEX sqlite_autoindex_payment_roles_1 (project=? AND user=?)"
+            },
+            {
+              "id": 40,
+              "parent": 0,
+              "notused": 0,
+              "detail": "USE TEMP B-TREE FOR ORDER BY"
+            }
+          ]
+        },
+        {
+          "normalized_sql": "SELECT * FROM technical_cases WHERE project=? AND (author=? OR ?=?) ORDER BY due,id",
+          "plan": [
+            {
+              "id": 4,
+              "parent": 0,
+              "notused": 62,
+              "detail": "SEARCH technical_cases USING INDEX technical_cases_project (project=?)"
+            },
+            {
+              "id": 24,
+              "parent": 0,
+              "notused": 0,
+              "detail": "USE TEMP B-TREE FOR ORDER BY"
+            }
+          ]
+        },
+        {
+          "normalized_sql": "SELECT * FROM commercial_cases WHERE project=? ORDER BY due,id",
+          "plan": [
+            {
+              "id": 4,
+              "parent": 0,
+              "notused": 62,
+              "detail": "SEARCH commercial_cases USING INDEX commercial_project (project=?)"
+            }
+          ]
+        },
+        {
+          "normalized_sql": "SELECT version,revision,actor,action,reason,state,at FROM commercial_events WHERE dossier=? ORDER BY version DESC",
+          "plan": [
+            {
+              "id": 4,
+              "parent": 0,
+              "notused": 62,
+              "detail": "SEARCH commercial_events USING INDEX sqlite_autoindex_commercial_events_1 (dossier=?)"
+            }
+          ]
+        },
+        {
+          "normalized_sql": "SELECT t.id,t.title,t.revision,r.reference FROM technical_cases t JOIN technical_revisions r ON r.dossier=t.id AND r.revision=t.revision JOIN technical_decisions d ON d.dossier=t.id AND d.revision=t.revision AND d.outcome=? WHERE t.project=? AND t.category=? AND t.state=? AND (t.author=? OR ?=?) ORDER BY t.title,t.id",
+          "plan": [
+            {
+              "id": 9,
+              "parent": 0,
+              "notused": 61,
+              "detail": "SEARCH t USING INDEX technical_cases_project (project=? AND state=?)"
+            },
+            {
+              "id": 20,
+              "parent": 0,
+              "notused": 47,
+              "detail": "SEARCH r USING INDEX sqlite_autoindex_technical_revisions_1 (dossier=? AND revision=?)"
+            },
+            {
+              "id": 34,
+              "parent": 0,
+              "notused": 47,
+              "detail": "SEARCH d USING INDEX sqlite_autoindex_technical_decisions_1 (dossier=? AND revision=?)"
+            },
+            {
+              "id": 57,
+              "parent": 0,
+              "notused": 0,
+              "detail": "USE TEMP B-TREE FOR ORDER BY"
+            }
+          ]
+        },
+        {
+          "normalized_sql": "SELECT p.*, m.role FROM proposals p JOIN members m ON m.project=p.project AND m.user=? WHERE p.id=? AND (p.author=? OR (m.role=? AND p.state<>?))",
+          "plan": [
+            {
+              "id": 5,
+              "parent": 0,
+              "notused": 46,
+              "detail": "SEARCH p USING INDEX sqlite_autoindex_proposals_1 (id=?)"
+            },
+            {
+              "id": 10,
+              "parent": 0,
+              "notused": 47,
+              "detail": "SEARCH m USING INDEX sqlite_autoindex_members_1 (project=? AND user=?)"
+            }
+          ]
+        },
+        {
+          "normalized_sql": "SELECT c.*,m.role FROM commercial_cases c JOIN members m ON m.project=c.project AND m.user=? WHERE c.id=?",
+          "plan": [
+            {
+              "id": 5,
+              "parent": 0,
+              "notused": 46,
+              "detail": "SEARCH c USING INDEX sqlite_autoindex_commercial_cases_1 (id=?)"
+            },
+            {
+              "id": 10,
+              "parent": 0,
+              "notused": 47,
+              "detail": "SEARCH m USING INDEX sqlite_autoindex_members_1 (project=? AND user=?)"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

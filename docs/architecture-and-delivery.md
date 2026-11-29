@@ -34,4 +34,6 @@ Backlog chính thức và phụ thuộc **WP01–WP07** ở [phạm vi sản ph�
 
 ## Phân biệt bản thử với vận hành
 
-Bản thử chỉ chạy trong trình duyệt và lưu trên trình duyệt đó; không đồng bộ giữa máy, không có đăng nhập/phân quyền dự án cấp máy chủ, không gửi tin và không ghi nhận giao dịch thật. Site riêng tư là giới hạn người mở bản thử, không thay thế phân quyền của hệ thống. Không nhập tên thật, hồ sơ, số tài khoản, mật khẩu hoặc thông tin công ty nhạy cảm. Các bảng trên là hợp đồng thiết kế cho sprint triển khai, không phải backend đã chạy.
+`site/` là M0 cũ, chỉ chạy và lưu dữ liệu trong trình duyệt. Các nhánh sprint/audit hiện có backend Python/SQLite trong `pilot/`, với đăng nhập thử, kiểm tra quyền dự án, phiên bản và lịch sử quyết định phía máy chủ. Backend này chỉ bind loopback và dùng dữ liệu giả; chưa có hạ tầng, quản lý tài khoản, giới hạn tải và phục hồi cần thiết cho vận hành trực tuyến. Site riêng tư không thay thế phân quyền của hệ thống. Không nhập dữ liệu thật hoặc thông tin công ty nhạy cảm.
+
+Thiết kế modular monolith + PostgreSQL ở trên vẫn là hướng production, không phải mô tả hạ tầng đã triển khai. [Audit backend ngày 29/11/2026](backend-production-audit-2026-11-29.md) ghi bằng chứng và lỗi đã sửa; [kế hoạch năng lực tải và vận hành](production-capacity-plan.md) bổ sung ngân sách kết nối, phân bổ tài nguyên công bằng, SLO đề xuất, migration và cổng kiểm thử trước production.
