@@ -11,7 +11,7 @@
 }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
-html { scroll-padding-top: 100px; }
+html { scroll-padding-top: 90px; }
 body { margin: 0; background: var(--canvas); color: var(--ink); font: 15px/1.55 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
 button, input, select, textarea { font: inherit; }
 button, a, input, select, textarea { -webkit-tap-highlight-color: transparent; }
@@ -84,10 +84,10 @@ ul, ol { margin: 0; padding-left: 22px; }
 .account button { margin-left: 8px; font-size: 12px; padding: 7px 10px; }
 .project-toolbar { position: sticky; top: 10px; z-index: 10; display: flex; align-items: center; justify-content: space-between; gap: 20px; background: #fff; border: 1px solid var(--line); border-radius: 11px; padding: 11px 18px; margin-bottom: 20px; box-shadow: 0 4px 14px #203e2906; }
 .project-toolbar label { display: flex; flex-wrap: wrap; align-items: center; gap: 16px; font-size: 12px; margin: 0; }
-.project-toolbar select { min-width: 190px; border-color: transparent; background: #f4f7f2; font-weight: 650; color: var(--green-dark); }
+.project-toolbar select { width: auto; min-width: 240px; border-color: transparent; background: #f4f7f2; font-weight: 650; color: var(--green-dark); }
 .project-toolbar .mobile-section-switcher { display: none; }
 .load-feedback { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 12px; }
-.panel { background: #fff; border: 1px solid var(--line); border-radius: 14px; padding: clamp(18px, 2.25vw, 28px); margin-bottom: 22px; scroll-margin-top: 110px; min-width: 0; }
+.panel { background: #fff; border: 1px solid var(--line); border-radius: 14px; padding: clamp(18px, 2.25vw, 28px); margin-bottom: 22px; scroll-margin-top: 16px; min-width: 0; }
 .section-heading { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin-bottom: 18px; }
 .section-heading .eyebrow { margin-bottom: 5px; font-size: 9px; }
 .section-tag { font-size: 11px; color: var(--muted); border: 1px solid var(--line); border-radius: 30px; padding: 5px 10px; white-space: nowrap; }
@@ -132,7 +132,7 @@ button:disabled { cursor: wait; opacity: .55; }
 .assignment-form { max-width: none; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 18px; }
 .assignment-form .full-width { grid-column: 1 / -1; }
 .assignment-form button { justify-self: start; }
-.task { border: 1px solid #dce5d8; border-radius: 10px; padding: 20px; margin: 12px 0; overflow-wrap: anywhere; background: #fff; scroll-margin-top: 110px; min-width: 0; }
+.task { border: 1px solid #dce5d8; border-radius: 10px; padding: 20px; margin: 12px 0; overflow-wrap: anywhere; background: #fff; scroll-margin-top: 16px; min-width: 0; }
 .task > h3, .task > h4 { margin-bottom: 10px; color: var(--green-dark); }
 .task-status { display: inline-block; font-size: 11px; font-weight: 650; padding: 4px 8px; margin-bottom: 10px; border-radius: 5px; background: #f0f3ed; color: #586858; }
 .task-status.status-doing { color: #275d7b; background: #eaf3f8; }
@@ -198,9 +198,9 @@ details form { margin-top: 8px; }
   .login-intro h2 { font-size: 30px; }
 }
 @media (max-width: 600px) {
-  html { scroll-padding-top: 110px; }
+  html { scroll-padding-top: 136px; }
   .app-shell { padding: 0 14px 20px; }
-  .app-header { gap: 12px; min-height: 92px; flex-wrap: wrap; padding: 17px 0; }
+  .app-header { gap: 6px; min-height: 84px; flex-wrap: wrap; padding: 12px 0; margin-bottom: 16px; }
   .brand { gap: 10px; }
   .brand-mark { flex-basis: 38px; width: 38px; height: 41px; font-size: 16px; }
   .brand h1 { font-size: 19px; }
@@ -214,8 +214,9 @@ details form { margin-top: 8px; }
   .login-intro .login-footnote { margin-top: 20px; font-size: 11px; }
   .login-form-panel { width: 100%; padding: 28px 24px; }
   .login-form-panel h2 { font-size: 24px; }
-  .workspace-header { gap: 18px; }
-  .workspace-header h2 { font-size: 25px; }
+  .workspace-header { gap: 12px; }
+  .workspace-header > div > .eyebrow, .workspace-header > div > .muted { display: none; }
+  .workspace-header h2 { font-size: 23px; }
   .account { width: 100%; }
   .account button { margin-left: auto; }
   .project-toolbar { top: 8px; flex-wrap: wrap; gap: 6px; padding: 10px 12px; }
@@ -226,7 +227,7 @@ details form { margin-top: 8px; }
   .panel { border-radius: 12px; padding: 18px 16px; margin-bottom: 18px; }
   h2 { font-size: 20px; }
   .section-heading { gap: 10px; margin-bottom: 16px; }
-  .section-heading .eyebrow { font-size: 8px; }
+  .section-heading .eyebrow { display: none; }
   .section-tag { font-size: 10px; }
   .section-description { font-size: 12px; }
   .metrics { gap: 7px; margin-bottom: 18px; }
@@ -234,7 +235,7 @@ details form { margin-top: 8px; }
   .metric > span { font-size: 10px; line-height: 1.4; min-height: 28px; }
   .metric > strong { font-size: 29px; margin: 5px 0 0; }
   .metric > small { display: none; }
-  .inbox-tools { grid-template-columns: minmax(0, 1fr); gap: 11px; }
+  .inbox-tools { grid-template-columns: minmax(0, 1fr) 132px; gap: 10px; }
   #inbox button { padding: 12px; font-size: 12px; }
   #inbox button { grid-template-columns: minmax(0, 1fr); }
   .due-badge { grid-column: 1; grid-row: auto; justify-self: start; margin-top: 3px; }

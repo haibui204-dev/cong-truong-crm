@@ -128,6 +128,15 @@ def exercise(browser, width, height, mobile):
                     screenshot("login")
                     login()
                     screenshot("manager")
+                    if mobile:
+                        first_item = page.locator("#inbox button").first.bounding_box()
+                        assert first_item and first_item["y"] >= 0 and first_item["y"] + first_item["height"] <= height, (
+                            "The initial mobile dashboard must show at least one complete actionable inbox row", first_item)
+                        for selector in ["#logout", "#project", "#section-switcher", "#inbox-search", "#inbox-filter", "#inbox button"]:
+                            bounds = page.locator(selector).first.bounding_box()
+                            assert bounds and bounds["width"] >= 44 and bounds["height"] >= 44, (
+                                "Primary mobile controls must retain a 44px touch target", selector, bounds)
+                        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
 
                     # Vietnam is already November 30 while the browser timezone
                     # is still November 29; undated and finished work are distinct.
