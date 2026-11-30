@@ -50,9 +50,12 @@ export CRM_TEST_ADMIN_DSN='<disposable local PostgreSQL administrator DSN>'
 python3 -B -m unittest discover -s tests -p test_postgres_material_requests.py -v
 python3 -B -m unittest discover -s tests -p test_postgres_runtime_roles.py -v
 python3 -B -m unittest discover -s tests -p test_postgres_browser_app.py -v
+python3 -B -m unittest discover -s tests -p test_postgres_dossiers.py -v
 ```
 
-Cài dependency từ `foundation/browser-requirements.txt`; bộ browser cần Playwright/Chromium đã pin trong CI. Bộ quyền kiểm tra các thao tác bị từ chối tại PostgreSQL, giả tài khoản qua `SET ROLE`, bảng tạm giả quyền, thứ tự khóa giữa lệnh và thu hồi thành viên, cùng nâng cấp database 001/002 có lịch sử và biên nhận retry lên bản hiện tại. Fixture lịch sử được tạo trực tiếp theo định dạng cũ; không gọi service mới trước khi migration tạo helper mới. Không bỏ qua kiểm thử khi thiếu database; báo thiếu môi trường và dùng bằng chứng CI đúng commit.
+Cài dependency từ `foundation/browser-requirements.txt` cùng Playwright/Chromium đã pin trong CI. Bộ quyền kiểm tra các thao tác bị từ chối tại PostgreSQL, giả tài khoản qua `SET ROLE`, bảng tạm giả quyền, thứ tự khóa giữa lệnh và thu hồi thành viên. Bộ này cũng kiểm tra nâng cấp database từ 001–004 có lịch sử và biên nhận gửi lại lên bản hiện tại. Fixture được tạo trực tiếp theo định dạng cũ trước khi chạy dịch vụ sau nâng cấp bằng tài khoản runtime. Khi thiếu database, dùng bằng chứng CI của đúng commit và ghi rõ môi trường đã kiểm chứng.
+
+`test_postgres_dossiers.py` kiểm tra luồng trình bản vẽ, trả bổ sung, trình lại, duyệt và đọc quyết định theo từng phiên bản trong Chromium 1440×900 và 390×844. Các ca HTTP kiểm tra quyền theo tài khoản và công trường, hộp việc cá nhân, phân trang lịch sử khi có phiên bản mới giữa hai lần đọc, quyết định cạnh tranh và gửi lại qua hai máy chủ độc lập. Các ca trình duyệt kiểm tra thẻ cũ không thể gửi bản soạn hoặc gửi lại khi thẻ khác đã đổi tài khoản. Bộ quyền kiểm tra PostgreSQL từ chối lùi trạng thái đã duyệt và từ chối ghi trạng thái với nhật ký thiếu hoặc sai thứ tự. Bộ `test_postgres_recovery.py` khôi phục lịch sử và biên nhận của từng lệnh hồ sơ vào cụm PostgreSQL 17 thứ hai, rồi kiểm tra lại quyền và tính bất biến của các bản ghi.
 
 ## M0 cũ
 

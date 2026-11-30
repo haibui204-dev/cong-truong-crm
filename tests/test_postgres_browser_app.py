@@ -22,7 +22,7 @@ from postgres_fixture import PostgresFixture, historical_material, historical_sn
 VIEWPORTS = ({"width":1440,"height":900},{"width":390,"height":844})
 
 
-class BrowserTests(unittest.TestCase):
+class BrowserFixture(unittest.TestCase):
     def setUp(self):
         self.fixture=PostgresFixture(self,create_schema=False)
         schema=self.fixture.schema
@@ -86,14 +86,16 @@ class BrowserTests(unittest.TestCase):
             finally:
                 browser.close()
 
-    def browser_login(self,page,account):
-        page.goto(self.primary)
+    def browser_login(self,page,account,*,base=None):
+        page.goto(base or self.primary)
         page.locator("#login-name").fill(account["login"])
         page.locator("#login-password").fill(account["password"])
         page.get_by_role("button",name="Đăng nhập",exact=True).click()
         expect(page.locator("#project")).not_to_have_value("")
         expect(page.locator("#reload")).to_be_enabled()
 
+
+class BrowserTests(BrowserFixture):
     @staticmethod
     def fill_purchase(page,title,justification="Nội dung đang sửa",estimate="1250"):
         page.locator("#title").fill(title)

@@ -36,4 +36,12 @@ li button[aria-current="true"] { background: #e1f3f4; border-color: #075d66; }
 .retained-draft h3 { font-size: 1rem; margin: 0 0 .5rem; }
 .recovery .row { justify-content: flex-start; }
 [hidden] { display: none !important; }
+.dossiers .toolbar, .dossiers #events { overflow-wrap: anywhere; }
+.dossiers #identity-fields { display: grid; gap: .8rem; }
+.dossiers #new { margin-top: .7rem; }
+.dossiers #events { padding-left: 1.35rem; }
+.dossiers #events li + li { border-top: 1px solid #cfdae0; padding-top: .75rem; }
+.dossiers dd { margin: 0 0 .7rem; }
+.dossiers dt { font-weight: 650; }
+.dossiers dd, .dossiers #events p { white-space: pre-wrap; }
 @media (max-width: 690px) { .columns { grid-template-columns: 1fr; } .toolbar label { width: 100%; } #project-content { scroll-margin: 1rem; } }

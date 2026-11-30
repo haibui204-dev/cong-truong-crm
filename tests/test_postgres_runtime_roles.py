@@ -1,6 +1,8 @@
 """Effective PostgreSQL privilege and lock-order tests using real, separate LOGIN roles."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from hashlib import sha256
+import json
 from pathlib import Path
 from shutil import copy
 from tempfile import TemporaryDirectory
@@ -12,10 +14,12 @@ import psycopg
 from psycopg import sql
 from psycopg.rows import dict_row
 
+from foundation.dossiers import change as change_dossier
 from foundation.material_requests import MaterialError, Scope, command, list_requests
 from foundation.migrate import MIGRATIONS
 from foundation.runtime_roles import RuntimeRoleError, connect_runtime, validate_runtime
 from foundation.seed_browser import seed
+from foundation.tasks import change as change_task
 from postgres_fixture import PostgresFixture, historical_material, historical_snapshot
 
 
@@ -93,14 +97,76 @@ class RuntimeRoleTests(unittest.TestCase):
             "UPDATE material_revisions SET estimate_vnd=estimate_vnd WHERE false",
             "UPDATE material_events SET reason=reason WHERE false",
             "UPDATE material_commands SET fingerprint=fingerprint WHERE false",
+            "UPDATE technical_dossiers SET title=title WHERE false",
+            "UPDATE technical_dossiers SET policy_version=policy_version WHERE false",
+            "UPDATE technical_revisions SET reference=reference WHERE false",
+            "UPDATE technical_events SET reason=reason WHERE false",
         ]
-        for table in ("material_revisions","material_events","material_commands"):
+        for table in ("material_revisions","material_events","material_commands",
+                      "technical_dossiers","technical_revisions","technical_events"):
             statements.extend((f"DELETE FROM {table} WHERE false",f"TRUNCATE {table} CASCADE"))
         for statement in statements:
             with self.subTest(statement=statement):
                 self.denied(statement)
         self.assertEqual(first["id"],list_requests(self.db,self.author)["items"][0]["id"])
         self.assertEqual(1,self.db.execute("SELECT count(*) AS n FROM material_events").fetchone()["n"])
+
+    def test_dossier_projection_cannot_rewind_an_approved_revision(self):
+        submitted = self.submit_dossier()
+        target = (self.author.workspace, self.author.project, submitted["id"])
+        approved = change_dossier(self.db, self.manager, dict(
+            action="approve", key=str(uuid4()), dossier=str(submitted["id"]), version=submitted["version"],
+            reason="Đã đối chiếu bản 1"))
+        self.assertEqual(("approved", 2, 1), (approved["state"], approved["version"], approved["revision"]))
+
+        with self.assertRaises(psycopg.errors.CheckViolation), self.db.transaction():
+            self.db.execute("""UPDATE technical_dossiers SET state='submitted', version=1, revision=1
+                WHERE (workspace_id,project_id,id)=(%s,%s,%s)""", target)
+        with self.assertRaises(psycopg.errors.CheckViolation), self.db.transaction():
+            self.db.execute("""UPDATE technical_dossiers SET state='submitted', version=3, revision=2
+                WHERE (workspace_id,project_id,id)=(%s,%s,%s)""", target)
+        with self.assertRaises(psycopg.errors.CheckViolation), self.db.transaction():
+            self.db.execute("""INSERT INTO technical_revisions
+                (workspace_id,project_id,dossier_id,revision,reference,scope,evidence)
+                VALUES (%s,%s,%s,2,'MAU-BV02','Trục A','Bản sửa sai')""", target)
+
+        projection = self.owner.execute("""SELECT state,version,revision FROM technical_dossiers
+            WHERE (workspace_id,project_id,id)=(%s,%s,%s)""", target).fetchone()
+        self.assertEqual(dict(state="approved", version=2, revision=1), projection)
+
+    def submit_dossier(self):
+        return change_dossier(self.db, self.author, dict(
+            action="submit", key=str(uuid4()), title="Bản vẽ kiểm tra", category="drawing", due="2026-12-02",
+            reference="MAU-BV01", scope="Trục A", evidence="Bản đầu tiên"))
+
+    def test_dossier_progress_requires_each_event_and_its_matching_projection(self):
+        submitted = self.submit_dossier()
+        target = (self.author.workspace, self.author.project, submitted["id"])
+
+        with self.assertRaises(psycopg.errors.CheckViolation), self.db.transaction():
+            self.db.execute("""INSERT INTO technical_events
+                (workspace_id,project_id,dossier_id,version,revision,author_id,actor_id,previous_state,
+                 state,policy_version,reason,command_key,fingerprint)
+                VALUES (%s,%s,%s,2,1,%s,%s,'submitted','returned',1,'Bổ sung',%s,%s)""",
+                            (*target, self.author.actor, self.manager.actor, uuid4(), sha256(b"fixture").digest()))
+
+        return_without_event = """UPDATE technical_dossiers SET state='returned', version=2, revision=1
+            WHERE (workspace_id,project_id,id)=(%s,%s,%s)"""
+        with self.assertRaises(psycopg.errors.ForeignKeyViolation), self.db.transaction():
+            self.db.execute(return_without_event, target)
+        with self.assertRaises(psycopg.errors.CheckViolation), self.db.transaction():
+            self.db.execute(return_without_event, target)
+            self.db.execute("""UPDATE technical_dossiers SET state='submitted', version=3, revision=2
+                WHERE (workspace_id,project_id,id)=(%s,%s,%s)""", target)
+
+        self.assertEqual([dict(version=1, state="submitted")],
+                         self.owner.execute("""SELECT version,state FROM technical_events
+                             WHERE (workspace_id,project_id,dossier_id)=(%s,%s,%s) ORDER BY version""", target).fetchall())
+        self.assertEqual([dict(revision=1)], self.owner.execute("""SELECT revision FROM technical_revisions
+            WHERE (workspace_id,project_id,dossier_id)=(%s,%s,%s) ORDER BY revision""", target).fetchall())
+        self.assertEqual(dict(state="submitted", version=1, revision=1), self.owner.execute("""
+            SELECT state,version,revision FROM technical_dossiers WHERE (workspace_id,project_id,id)=(%s,%s,%s)""",
+                          target).fetchone())
 
     def test_runtime_cannot_ddl_disable_triggers_grant_or_assume_owner(self):
         target=sql.Identifier(self.fixture.schema)
@@ -272,8 +338,39 @@ class RuntimeRoleTests(unittest.TestCase):
                             reason="Quyết định có khóa quyền")
                 self.assertEqual(404,caught.exception.status)
 
-    def test_populated_001_and_002_upgrades_preserve_history_and_retry_receipts(self):
-        for previous_version in (1,2,3):
+    @staticmethod
+    def historical_task_004(owner, author, manager):
+        """Seed the deployed 004 format without using current services before their upgrade."""
+        task = uuid4()
+        assignment = dict(key=str(uuid4()), assignee=str(author.actor), title="Trước nâng cấp",
+                          scope="Tầng 1", acceptance="Đủ hồ sơ", due="2026-12-02")
+        update = dict(key=str(uuid4()), task=str(task), version=1, status="done")
+        commands = (
+            (manager, assignment, dict(id=task, status="todo", version=1), None),
+            (author, update, dict(id=task, status="done", version=2), "todo"),
+        )
+        project = (author.workspace, author.project)
+        with owner.transaction():
+            owner.execute("""INSERT INTO project_tasks
+                (workspace_id,project_id,id,assignee,title,scope,acceptance,due,status,version)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'done',2)""",
+                          (*project, task, author.actor, assignment["title"], assignment["scope"],
+                           assignment["acceptance"], assignment["due"]))
+            for scope, payload, receipt, previous in commands:
+                fingerprint = sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+                owner.execute("""INSERT INTO task_events (workspace_id,project_id,task_id,version,
+                    actor,command_key,fingerprint,previous_status,status) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                              (*project, task, receipt["version"], scope.actor, payload["key"], fingerprint,
+                               previous, receipt["status"]))
+        return commands
+
+    @staticmethod
+    def task_snapshot(owner):
+        return (owner.execute("SELECT * FROM project_tasks ORDER BY id").fetchall(),
+                owner.execute("SELECT * FROM task_events ORDER BY task_id,version").fetchall())
+
+    def test_populated_prior_upgrades_preserve_history_and_retry_receipts(self):
+        for previous_version in (1,2,3,4):
             with self.subTest(previous_version=previous_version):
                 fixture=PostgresFixture(self)
                 with TemporaryDirectory() as directory:
@@ -281,12 +378,29 @@ class RuntimeRoleTests(unittest.TestCase):
                         if int(path.name[:3])<=previous_version:
                             copy(path,directory)
                     fixture.migrate(Path(directory))
-                author,_,historical=historical_material(fixture.owner)
+                author,manager,historical=historical_material(fixture.owner)
+                prior_migrations = fixture.owner.execute("SELECT * FROM schema_migrations ORDER BY name").fetchall()
+                self.assertEqual(list(range(1, previous_version + 1)),
+                                 [int(row["name"][:3]) for row in prior_migrations])
+                if previous_version == 4:
+                    task_commands = self.historical_task_004(fixture.owner, author, manager)
+                    tasks_before = self.task_snapshot(fixture.owner)
                 before=historical_snapshot(fixture.owner)
                 fixture.migrate()
                 fixture.configure()
                 runtime=fixture.runtime()
                 self.assertEqual(fixture.runtime_role,runtime.info.user)
+                if previous_version == 4:
+                    applied = fixture.owner.execute("SELECT * FROM schema_migrations ORDER BY name").fetchall()
+                    self.assertEqual(prior_migrations, applied[:-1])
+                    self.assertEqual("005_technical_dossiers.sql", applied[-1]["name"])
+                    for scope, payload, receipt, _ in task_commands:
+                        self.assertEqual(receipt, change_task(runtime, scope, payload))
+                    dossier = change_dossier(runtime, author, dict(
+                        action="submit", key=str(uuid4()), title="Sau nâng cấp", category="drawing",
+                        due="2026-12-02", reference="MAU-UPGRADE", scope="Tầng 1", evidence="Bản giả lập"))
+                    self.assertEqual(("submitted", 1, 1), (dossier["state"], dossier["version"], dossier["revision"]))
+                    self.assertEqual(tasks_before, self.task_snapshot(fixture.owner))
                 for scope,payload,receipt in historical:
                     self.assertEqual(receipt,command(runtime,scope,**payload))
                 self.assertEqual("approved",list_requests(runtime,author)["items"][0]["state"])

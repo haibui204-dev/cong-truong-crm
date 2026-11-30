@@ -16,8 +16,10 @@ import psycopg
 from psycopg.conninfo import conninfo_to_dict
 
 from foundation.browser_app import App
+from foundation.dossiers import change as change_dossier
 from foundation.material_requests import Scope, command
 from foundation.seed_browser import seed
+from foundation.tasks import change as change_task
 from postgres_fixture import PostgresFixture, historical_snapshot
 
 
@@ -54,6 +56,14 @@ def request(app, method, path, data=None, cookie=""):
     payload = b"".join(app(environ, lambda status, headers: response.extend([status, dict(headers)])))
     status, headers = response
     return int(status[:3]), json.loads(payload), headers
+
+
+def dossier_snapshot(db):
+    return {
+        "dossiers": db.execute("SELECT * FROM technical_dossiers ORDER BY id").fetchall(),
+        "revisions": db.execute("SELECT * FROM technical_revisions ORDER BY dossier_id,revision").fetchall(),
+        "events": db.execute("SELECT * FROM technical_events ORDER BY dossier_id,version").fetchall(),
+    }
 
 
 class RecoveryTests(unittest.TestCase):
@@ -116,15 +126,32 @@ class RecoveryTests(unittest.TestCase):
             commands.append((scope, payload, command(sdb, scope, **payload)))
         last = commands[-1][2]
         self.assertEqual((4, 2, "approved"), (last["version"], last["revision"], last["state"]))
-        from foundation.tasks import change
         assignment = dict(key=str(uuid4()), assignee=str(a.actor), title="Khôi phục giao việc",
                           scope="Kiểm tra", acceptance="Có kết quả", due="2026-12-02")
-        assigned = change(sdb,m,assignment)
+        assigned = change_task(sdb,m,assignment)
         update = dict(key=str(uuid4()), task=str(assigned["id"]), version=1, status="doing")
-        updated = change(sdb,a,update)
+        updated = change_task(sdb,a,update)
+        dossier_commands = []
+        submission = dict(title="Bản vẽ khôi phục",category="drawing",due="2026-12-02",
+                          reference="MAU-DR01",scope="Trục A",evidence="Bản vẽ số 1")
+        for actor,action,data in (
+            (a,"submit",submission),
+            (m,"return",{"reason":"Bổ sung kích thước"}),
+            (a,"resubmit",{"reference":"MAU-DR02","scope":"Trục A sửa đổi","evidence":"Bản vẽ số 2"}),
+            (m,"approve",{"reason":"Đã kiểm tra bản 2"}),
+        ):
+            payload = dict(data,action=action,key=str(uuid4()))
+            if dossier_commands:
+                receipt = dossier_commands[-1][2]
+                payload.update(dossier=str(receipt["id"]),version=receipt["version"])
+            dossier_commands.append((actor,payload,change_dossier(sdb,actor,payload)))
+        final_dossier = dossier_commands[-1][2]
+        self.assertEqual(("approved",2,4), (final_dossier["state"],final_dossier["revision"],final_dossier["version"]))
+        dossiers_before = dossier_snapshot(source.owner)
+        self.assertEqual((1,2,4), tuple(len(rows) for rows in dossiers_before.values()))
         before = historical_snapshot(source.owner)
         migration_records = source.owner.execute("SELECT * FROM schema_migrations ORDER BY name").fetchall()
-        self.assertEqual(4, len(migration_records))
+        self.assertEqual(5, len(migration_records))
         self.assertEqual([415_670_181, 415_670_183],
                          [row["estimate_vnd"] for row in before["material_revisions"]])
         s_app = App(source.runtime_dsn, source.schema, ORIGIN, token_bytes(32))
@@ -141,6 +168,8 @@ class RecoveryTests(unittest.TestCase):
             # These committed changes are intentionally later than the logical backup.
             late = command(sdb, a, key=uuid4(), action="submit", title="Sau bản sao",
                            justification="Không có trong điểm khôi phục", estimate=97)
+            late_dossier = change_dossier(sdb, a, dict(submission, action="submit", key=str(uuid4()),
+                                                       title="Bản vẽ sau bản sao", reference="MAU-LATE"))
             source.owner.execute("DELETE FROM project_members WHERE account_id=%s", (outside["account"],))
             source.owner.execute("UPDATE sandbox_credentials SET enabled=false WHERE account_id=%s",
                                  (outside["account"],))
@@ -165,13 +194,27 @@ class RecoveryTests(unittest.TestCase):
             "SELECT * FROM schema_migrations ORDER BY name").fetchall())
         self.assertIsNone(target.owner.execute("SELECT id FROM material_requests WHERE id=%s",
                                                (late["id"],)).fetchone())
+        self.assertIsNone(target.owner.execute("SELECT id FROM technical_dossiers WHERE id=%s",
+                                               (late_dossier["id"],)).fetchone())
         self.assertEqual(0, target.owner.execute("SELECT count(*) AS n FROM sandbox_sessions").fetchone()["n"])
         self.assertEqual(0, target.owner.execute(
             "SELECT count(*) AS n FROM project_members WHERE account_id=%s", (outside["account"],)).fetchone()["n"])
 
         tdb = target.runtime()
-        self.assertEqual(assigned,change(tdb,m,assignment))
-        self.assertEqual(updated,change(tdb,a,update))
+        self.assertEqual(dossiers_before,dossier_snapshot(target.owner))
+        for actor,payload,receipt in dossier_commands:
+            self.assertEqual(receipt,change_dossier(tdb,actor,payload))
+        for statement in ("UPDATE technical_dossiers SET policy_version=policy_version",
+                          "UPDATE technical_revisions SET evidence=evidence", "DELETE FROM technical_events"):
+            for db, error in ((tdb, psycopg.errors.InsufficientPrivilege),
+                              (target.owner, psycopg.errors.CheckViolation)):
+                with self.subTest(statement=statement, role=db.info.user):
+                    with self.assertRaises(error), db.transaction():
+                        db.execute(statement)
+                        self.fail("Restored history allowed a rewrite")
+        self.assertEqual(dossiers_before,dossier_snapshot(target.owner))
+        self.assertEqual(assigned,change_task(tdb,m,assignment))
+        self.assertEqual(updated,change_task(tdb,a,update))
         self.assertEqual(2,target.owner.execute("SELECT count(*) AS n FROM task_events").fetchone()["n"])
         self.assertEqual({"status":"doing","version":2},target.owner.execute(
             "SELECT status,version FROM project_tasks WHERE id=%s",(assigned["id"],)).fetchone())
@@ -197,6 +240,16 @@ class RecoveryTests(unittest.TestCase):
         status, detail, _ = request(t_app, "GET", f"{path}/{last['id']}", cookie=cookie)
         self.assertEqual(200, status)
         self.assertEqual("approved", detail["state"])
+        dossier_path = f"/api/workspaces/{a.workspace}/projects/{a.project}/dossiers/{final_dossier['id']}"
+        code, recovered, _ = request(t_app,"GET",dossier_path,cookie=cookie)
+        self.assertEqual(200,code)
+        self.assertEqual(("approved", 4, 2, 1, []),
+                         tuple(recovered[key] for key in ("state", "version", "revision", "policy_version", "actions")))
+        self.assertEqual([
+            (2, "MAU-DR02", "Trục A sửa đổi", "Bản vẽ số 2", "approved", "Đã kiểm tra bản 2", "Quản lý A", 1),
+            (1, "MAU-DR01", "Trục A", "Bản vẽ số 1", "returned", "Bổ sung kích thước", "Quản lý A", 1),
+        ], [tuple(rev[key] for key in ("revision", "reference", "scope", "evidence", "outcome", "reason",
+                                       "reviewer", "policy_version")) for rev in recovered["history"]])
         print(f"Synthetic archive durations only: dump={dump_seconds:.3f}s restore={restore_seconds:.3f}s")
 
 

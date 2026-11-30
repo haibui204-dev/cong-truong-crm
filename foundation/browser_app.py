@@ -13,7 +13,7 @@ from uuid import UUID
 import psycopg
 
 from .material_requests import MaterialError, Scope, command, list_requests
-from . import tasks
+from . import dossiers, tasks
 from .runtime_roles import RuntimeRoleError, connect_runtime
 
 STATIC = Path(__file__).with_name("static")
@@ -22,6 +22,7 @@ TTL = 3600
 MAX_BODY = 8192
 ROOT = r"/api/workspaces/([^/]+)/projects/([^/]+)/materials"
 TASKS = r"/api/workspaces/([^/]+)/projects/([^/]+)/tasks(?:/([^/]+))?"
+DOSSIERS = r"/api/workspaces/([^/]+)/projects/([^/]+)/dossiers(?:/([^/]+))?"
 MESSAGES = {
     400: "Kiểm tra lại dữ liệu nhập.",
     401: "Vui lòng đăng nhập bằng tài khoản thử nghiệm.",
@@ -112,7 +113,9 @@ class App:
             method, path = env["REQUEST_METHOD"], env["PATH_INFO"]
             if len(path) > 300 or len(env.get("QUERY_STRING", "")) > 1024:
                 raise MaterialError(400, "URI too long")
-            asset = {"/tasks":("tasks.html","text/html"), "/tasks.js":("tasks.js","text/javascript"),"/":("index.html","text/html"), "/app.js":("app.js","text/javascript"),
+            asset = {"/tasks":("tasks.html","text/html"), "/tasks.js":("tasks.js","text/javascript"),
+                     "/dossiers":("dossiers.html","text/html"), "/dossiers.js":("dossiers.js","text/javascript"),
+                     "/":("index.html","text/html"), "/app.js":("app.js","text/javascript"),
                      "/style.css":("style.css","text/css")}.get(path)
             if asset and method == "GET":
                 filename, media = asset
@@ -189,8 +192,14 @@ class App:
 
     def api(self, env, method, path):
         query = env.get("QUERY_STRING","")
-        if path != "/api/projects" and not re.fullmatch(ROOT + r"(?:/[^/]+)?", path) and not re.fullmatch(TASKS,path) and query:
+        dossier_match = re.fullmatch(DOSSIERS,path)
+        if query and path != "/api/projects" and not re.fullmatch(ROOT + r"(?:/[^/]+)?", path) and not re.fullmatch(TASKS,path) and not dossier_match:
             raise MaterialError(400,"Unexpected query")
+        dossier_record = None
+        if dossier_match and method == "POST" and dossier_match[3] is None:
+            if query:
+                raise MaterialError(400,"Unexpected query")
+            dossier_record = body(env, maximum=32768)
         with self.connection() as db:
             if path == "/api/session" and method == "POST":
                 return self.login(db,env)
@@ -220,6 +229,11 @@ class App:
                     WHERE m.account_id=%s""" + where + " ORDER BY p.workspace_id,p.id LIMIT 51",args).fetchall()
                 next_key = rows[49]["workspace_id"].bytes + rows[49]["id"].bytes if len(rows)>50 else None
                 result = {"items":rows[:50],"after":self.cursor(f"projects/{identity['id']}/50/",anchor=next_key)}
+            elif dossier_match:
+                expected_account = env.get("HTTP_X_CRM_ACCOUNT")
+                if expected_account is not None and expected_account != str(identity["id"]):
+                    raise MaterialError(403, "Dossier page account changed")
+                return self.dossier_api(db, identity, method, dossier_match, query, dossier_record)
             elif match := re.fullmatch(TASKS,path):
                 scope = Scope(uuid(match[1]),uuid(match[2]),identity["id"])
                 item = match[3]
@@ -285,6 +299,47 @@ class App:
             else:
                 raise MaterialError(404,"Unknown page")
         return 200, result, []
+
+    def dossier_api(self, db, identity, method, match, query, record):
+        scope = Scope(uuid(match[1]),uuid(match[2]),identity["id"])
+        if record is not None:
+            receipt = dossiers.change(db, scope, record)
+            return (201 if record["action"] == "submit" else 200), receipt, []
+        if method != "GET":
+            raise MaterialError(405,"Unsupported")
+        binding = f"dossiers/{scope.workspace}/{scope.project}/{scope.actor}/"
+        if match[3] is not None:
+            dossier = uuid(match[3])
+            binding += f"{dossier}/history/"
+            before = None
+            if query:
+                if not re.fullmatch(r"after=[A-Za-z0-9_-]+",query):
+                    raise MaterialError(400,"Invalid dossier history page")
+                before = int.from_bytes(self.cursor(binding,token=query[6:],size=4),"big")
+            result = dossiers.detail(db, scope, dossier, before=before)
+            after = result["after"]
+            result["after"] = self.cursor(binding,anchor=after.to_bytes(4,"big") if after else None)
+        else:
+            try:
+                fields = parse_qs(query,keep_blank_values=True,max_num_fields=3)
+                if set(fields) - {"after","limit","view"} or any(len(value) != 1 for value in fields.values()):
+                    raise ValueError
+                view = fields.get("view",["all"])[0]
+                size = fields.get("limit",["50"])[0]
+                if view not in ("all","mine") or not re.fullmatch(r"[0-9]{1,3}",size) or not 1 <= int(size) <= 100:
+                    raise ValueError
+            except ValueError as error:
+                raise MaterialError(400,"Invalid dossier page") from error
+            limit = int(size)
+            binding += f"{view}/{limit}/"
+            token = fields.get("after",[None])[0]
+            anchor = UUID(bytes=self.cursor(binding,token=token)) if token is not None else None
+            result = dossiers.list_dossiers(db,scope,limit=limit,after=anchor,actionable=view=="mine")
+            after = result["after"]
+            result["after"] = self.cursor(binding,anchor=after.bytes if after else None)
+            result["account_id"] = identity["id"]
+            result["account_name"] = identity["display_name"]
+        return 200,result,[]
 
     def execute(self, db, scope, env):
         record = body(env)
