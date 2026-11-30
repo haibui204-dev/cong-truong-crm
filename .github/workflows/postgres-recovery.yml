@@ -1,0 +1,46 @@
+name: CRM PostgreSQL recovery rehearsal
+on:
+  pull_request:
+    branches: [feat/postgres-runtime-roles, integration/production-foundation-20261129, main]
+    paths:
+      - 'foundation/**'
+      - 'tests/postgres_fixture.py'
+      - 'tests/test_postgres_recovery.py'
+      - '.github/workflows/postgres-recovery.yml'
+permissions:
+  contents: read
+jobs:
+  restore-clean-cluster:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    services:
+      source:
+        image: postgres:17
+        env:
+          POSTGRES_USER: crm_test
+          POSTGRES_PASSWORD: disposable_ci_password
+          POSTGRES_DB: crm_test
+        ports: [5432/tcp]
+        options: --health-cmd "pg_isready -U crm_test -d crm_test" --health-interval 5s --health-timeout 3s --health-retries 10
+      target:
+        image: postgres:17
+        env:
+          POSTGRES_USER: crm_test
+          POSTGRES_PASSWORD: disposable_ci_password
+          POSTGRES_DB: crm_test
+        ports: [5432/tcp]
+        options: --health-cmd "pg_isready -U crm_test -d crm_test" --health-interval 5s --health-timeout 3s --health-retries 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Install isolated dependencies
+        run: |
+          python3 --version
+          python3 -m venv "$RUNNER_TEMP/crm-recovery"
+          "$RUNNER_TEMP/crm-recovery/bin/pip" install -r foundation/browser-requirements.txt
+      - name: Restore synthetic business data into an independently initialized cluster
+        env:
+          CRM_RECOVERY_SOURCE_CONTAINER: ${{ job.services.source.id }}
+          CRM_RECOVERY_TARGET_CONTAINER: ${{ job.services.target.id }}
+          CRM_RECOVERY_SOURCE_DSN: postgresql://crm_test:disposable_ci_password@127.0.0.1:${{ job.services.source.ports[5432] }}/crm_test
+          CRM_RECOVERY_TARGET_DSN: postgresql://crm_test:disposable_ci_password@127.0.0.1:${{ job.services.target.ports[5432] }}/crm_test
+        run: '"$RUNNER_TEMP/crm-recovery/bin/python" -B -m unittest discover -s tests -p test_postgres_recovery.py -v'
