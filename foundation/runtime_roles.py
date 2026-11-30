@@ -37,13 +37,17 @@ def _schema(schema):
     return schema
 
 
+def configure_schema(db, schema):
+    db.execute(sql.SQL("SET search_path TO {},pg_catalog,pg_temp").format(sql.Identifier(_schema(schema))))
+
+
 def _connect(dsn, schema):
     _schema(schema)
     db = psycopg.connect(dsn, autocommit=True, connect_timeout=3, row_factory=dict_row,
                          options="-c statement_timeout=5000 -c lock_timeout=2000")
     try:
         # Keep the target current for migrations, and explicitly put temporary objects last.
-        db.execute(sql.SQL("SET search_path TO {},pg_catalog,pg_temp").format(sql.Identifier(schema)))
+        configure_schema(db, schema)
     except Exception:
         db.close()
         raise

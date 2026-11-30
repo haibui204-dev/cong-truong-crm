@@ -95,6 +95,9 @@ class App:
     def connect(self):
         return connect_runtime(self.dsn, self.schema)
 
+    def connection(self):
+        return closing(self.connect())
+
     def __call__(self, env, respond):
         headers = [("Cache-Control", "no-store"), ("X-Content-Type-Options", "nosniff"),
                    ("Referrer-Policy", "no-referrer"),
@@ -184,9 +187,9 @@ class App:
 
     def api(self, env, method, path):
         query = env.get("QUERY_STRING","")
-        if path != "/api/projects" and not re.fullmatch(ROOT, path) and query:
+        if path != "/api/projects" and not re.fullmatch(ROOT + r"(?:/[^/]+)?", path) and query:
             raise MaterialError(400,"Unexpected query")
-        with closing(self.connect()) as db:
+        with self.connection() as db:
             if path == "/api/session" and method == "POST":
                 return self.login(db,env)
             if path == "/api/session" and method == "DELETE":
@@ -224,8 +227,11 @@ class App:
                 if method != "GET":
                     raise MaterialError(405,"Unsupported")
                 try:
-                    fields = parse_qs(query,keep_blank_values=True,max_num_fields=2)
-                    if set(fields)-{"limit","after"} or any(len(v)!=1 for v in fields.values()):
+                    fields = parse_qs(query,keep_blank_values=True,max_num_fields=3)
+                    if set(fields)-{"limit","after","view"} or any(len(v)!=1 for v in fields.values()):
+                        raise ValueError
+                    view = fields.get("view", ["all"])[0]
+                    if view not in ("all", "mine"):
                         raise ValueError
                     size = fields.get("limit",["50"])[0]
                     if not re.fullmatch(r"[0-9]{1,3}",size) or not 1<=int(size)<=100:
@@ -235,14 +241,28 @@ class App:
                     raise MaterialError(400,"Invalid page") from error
                 token = fields.get("after",[None])[0]
                 binding = f"materials/{scope.workspace}/{scope.project}/{scope.actor}/{limit}/"
+                if view == "mine":
+                    binding += "mine/"
                 anchor = UUID(bytes=self.cursor(binding,token=token)) if token is not None else None
-                result = list_requests(db,scope,limit=limit,after=anchor)
+                result = list_requests(db,scope,limit=limit,after=anchor, actionable=view=="mine")
                 after = result["after"]
                 result["after"] = self.cursor(binding,anchor=after.bytes if after else None)
             elif match := re.fullmatch(ROOT+r"/([^/]+)",path):
                 if method != "GET":
                     raise MaterialError(405,"Unsupported")
-                result = detail(db,Scope(uuid(match[1]),uuid(match[2]),identity["id"]),uuid(match[3]))
+                scope = Scope(uuid(match[1]),uuid(match[2]),identity["id"])
+                request = uuid(match[3])
+                binding = f"history/{scope.workspace}/{scope.project}/{scope.actor}/{request}/"
+                before = None
+                if query:
+                    if not re.fullmatch(r"before=[A-Za-z0-9_-]+", query):
+                        raise MaterialError(400, "Invalid history page")
+                    before = int.from_bytes(self.cursor(binding, token=query[7:], size=8), "big")
+                result = detail(db, scope, request, before=before)
+                result["history_after"] = None
+                if result["history_truncated"]:
+                    version = result["history"][-1]["version"]
+                    result["history_after"] = self.cursor(binding, anchor=version.to_bytes(8, "big"))
             else:
                 raise MaterialError(404,"Unknown page")
         return 200, result, []
@@ -269,7 +289,7 @@ class App:
         return (201 if action=="submit" else 200),result,[]
 
 
-def detail(db, scope, request):
+def detail(db, scope, request, before=None):
     # One snapshot, at most 20 immutable events plus continuation indication.
     with db.transaction():
         db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -295,7 +315,9 @@ def detail(db, scope, request):
               =(e.workspace_id,e.project_id,e.request_id,e.revision)
             LEFT JOIN sandbox_credentials c ON c.account_id=e.actor_id
             WHERE e.workspace_id=%s AND e.project_id=%s AND e.request_id=%s
-            ORDER BY e.version DESC LIMIT 21""",(scope.workspace,scope.project,request)).fetchall()
+            AND e.version < %s
+            ORDER BY e.version DESC LIMIT 21""",(scope.workspace,scope.project,request,
+                                               before if before is not None else 2**63-1)).fetchall()
         match["history"] = rows[:20]
         match["history_truncated"] = len(rows)>20
         return match

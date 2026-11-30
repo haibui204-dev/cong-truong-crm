@@ -133,7 +133,7 @@ def command(connection, scope, *, key, action, request=None, version=None, title
         return _apply(cur, scope, key, action, request, version, title, justification, estimate, reason)
 
 
-def list_requests(connection, scope, *, limit=50, after=None):
+def list_requests(connection, scope, *, limit=50, after=None, actionable=False):
     """Stable ID-ordered keyset; the anchor is a position, not an authorization grant."""
     if type(limit) is not int or not 1 <= limit <= 100 or (after is not None and not isinstance(after, UUID)):
         raise MaterialError(400, "Invalid page")
@@ -145,6 +145,10 @@ def list_requests(connection, scope, *, limit=50, after=None):
         role = _membership(cur, scope)
         cursor_sql = "" if after is None else " AND r.id > %s"
         params = (scope.workspace, scope.project, role, scope.actor)
+        if actionable:
+            cursor_sql = """ AND ((r.author_id=%s AND r.state='returned') OR
+                            (%s='manager' AND r.author_id<>%s AND r.state='submitted'))""" + cursor_sql
+            params += (scope.actor, role, scope.actor)
         if after is not None:
             params += (after,)
         rows = cur.execute("""SELECT r.id, r.state, r.revision, r.version, v.title, v.estimate_vnd

@@ -462,6 +462,33 @@ class BrowserTests(unittest.TestCase):
                     expect(page.locator("#title")).to_have_value("")
                     expect(page.locator("body")).not_to_contain_text(title)
 
+    def test_project_personal_queue_and_older_history(self):
+        record = self.fixture_request(returned=True)
+        for _ in range(10):
+            record.update(self.later_returned_revision(record))
+        path = self.path + "/" + str(record["id"])
+        author = self.user(self.author)
+        first = self.http(author,"GET",path)[1]
+        self.assertEqual(list(range(22,2,-1)), [e["version"] for e in first["history"]])
+        older = path + "?before=" + first["history_after"]
+        self.assertEqual([2,1], [e["version"] for e in self.http(author,"GET",older)[1]["history"]])
+        self.assertEqual(400, self.http(self.user(self.manager),"GET",older)[0])
+        with self.chromium() as browser:
+            page = browser.new_page(viewport=VIEWPORTS[1])
+            self.browser_login(page,self.author)
+            page.locator("#record-view").select_option("mine")
+            page.locator("#records button").click()
+            page.locator("#detail summary").click()
+            page.get_by_role("button",name="Xem lịch sử trước đó").click()
+            expect(page.locator("#detail article")).to_have_count(22)
+            page.locator("#purchase button").click()
+            expect(page.locator("#detail")).to_contain_text("Chờ duyệt")
+            expect(page.locator("#records button")).to_have_count(0)
+        author = self.user(self.author)
+        self.db.execute("DELETE FROM project_members WHERE account_id=%s",(self.author["account"],))
+        self.assertEqual(404,self.http(author,"GET",older)[0])
+        self.assertEqual(404,self.http(author,"GET",self.path+"?view=mine")[0])
+
     def test_current_auth_scope_and_signed_cursor_on_second_listener(self):
         author,manager,outsider=map(self.user,(self.author,self.manager,self.outsider))
         anonymous=build_opener()

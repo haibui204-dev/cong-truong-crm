@@ -30,6 +30,7 @@ function controls() {
   for (const id of ["project","projects-more","logout"]) $(id).disabled = navigationLocked;
   $("reload").disabled = loading || Boolean(operation && phase !== "blocked");
   $("more").disabled = loading || Boolean(operation);
+  $("record-view").disabled = loading || Boolean(operation);
   $("new").disabled = loading || Boolean(operation && (phase !== "saved" || operation.accessLost));
   $("retry").disabled = loading || phase !== "unknown";
   $("refresh-saved").disabled = loading || phase !== "saved";
@@ -104,6 +105,7 @@ async function loadProjects() {
 async function setProject(path) {
   clearOperation();
   selection = path;
+  $("record-view").value = "all";
   display(null);
   $("records").replaceChildren();
   recordsAfter = undefined;
@@ -146,9 +148,15 @@ function unavailable(saved) {
   }
   controls();
 }
+function recordsUrl(path, after) {
+  const params = new URLSearchParams();
+  if ($("record-view").value === "mine") params.set("view","mine");
+  if (after) params.set("after",after);
+  return path + (params.size ? "?" + params : "");
+}
 async function records(append) {
   try {
-    const page = await api(selection + (append ? "?after="+encodeURIComponent(recordsAfter) : ""));
+    const page = await api(recordsUrl(selection,append ? recordsAfter : null));
     renderRecords(page,append);
   } catch (error) {
     if (error.status===403 || error.status===404) unavailable();
@@ -173,6 +181,10 @@ function renderDetail(row) {
   panel.append(heading,element("p",states[row.state]+" · Phiên bản "+row.revision+" · "+vnd(row.estimate_vnd)),element("p",row.justification));
   const history = element("details","");
   history.append(element("summary","Lịch sử xử lý"));
+  appendHistory(history, row);
+  panel.append(history);
+}
+function appendHistory(history, row) {
   for (const event of row.history) {
     const item = element("article","");
     item.append(element("p",states[event.state]+" · Bản "+event.revision+" · "+date(event.occurred_at)),element("p",event.actor),
@@ -180,8 +192,21 @@ function renderDetail(row) {
     if (event.reason) item.append(element("p",event.reason));
     history.append(item);
   }
-  if (row.history_truncated) history.append(element("p","Hiển thị 20 lần xử lý gần nhất."));
-  panel.append(history);
+  if (row.history_after) {
+    const more = element("button","Xem lịch sử trước đó");
+    more.type = "button";
+    more.addEventListener("click",() => void work(async () => {
+      try {
+        const page = await api(selection+"/"+row.id+"?before="+row.history_after);
+        more.remove();
+        appendHistory(history,page);
+      } catch (error) {
+        if (error.status===403 || error.status===404) unavailable(operation?.phase==="saved" ? operation : undefined);
+        throw error;
+      }
+    }));
+    history.append(more);
+  }
 }
 function initializeForm(row) {
   $("purchase").reset(); $("decision").reset();
@@ -271,7 +296,7 @@ async function refreshSaved() {
   if (op?.phase !== "saved") return;
   const outcomes = await Promise.allSettled([
     api(op.intent.path+"/"+op.receipt.id),
-    api(op.intent.path)
+    api(recordsUrl(op.intent.path,null))
   ]);
   if (operation !== op) return;
   const errors = outcomes.filter(result => result.status === "rejected").map(result => result.reason);
@@ -352,6 +377,13 @@ $("login").addEventListener("submit",event => {
   const data = Object.fromEntries(new FormData(event.currentTarget));
   void work(async () => { await api("/api/session","POST",data); await openSession(await api("/api/session")); $("login").reset(); });
 });
+$("record-view").addEventListener("change",() => void work(async () => {
+  display(null);
+  $("records").replaceChildren();
+  recordsAfter = undefined;
+  show("more",false);
+  await records(false);
+}));
 $("project").addEventListener("change",() => void work(() => setProject($("project").value)));
 $("projects-more").addEventListener("click",() => void work(loadProjects));
 $("more").addEventListener("click",() => void work(() => records(true)));

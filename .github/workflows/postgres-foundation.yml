@@ -48,3 +48,4 @@ jobs:
           CRM_TEST_ADMIN_DSN: postgresql://crm_test:disposable_ci_password@127.0.0.1:${{ job.services.postgres.ports[5432] }}/crm_test
         run: |
           "$RUNNER_TEMP/crm-postgres/bin/python" -B -m unittest discover -s tests -p test_postgres_browser_app.py -v
+          "$RUNNER_TEMP/crm-postgres/bin/python" -B -m unittest discover -s tests -p test_postgres_processes.py -v
