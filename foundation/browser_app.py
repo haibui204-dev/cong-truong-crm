@@ -60,14 +60,14 @@ def no_duplicate_fields(pairs):
     return result
 
 
-def body(env):
+def body(env, maximum=MAX_BODY):
     if env.get("CONTENT_TYPE", "").split(";")[0].strip() != "application/json":
         raise MaterialError(400, "JSON required")
     size = env.get("CONTENT_LENGTH") or ""
     if not re.fullmatch(r"[0-9]{1,8}", size):
         raise MaterialError(400, "Content length required")
     size = int(size)
-    if size > MAX_BODY:
+    if size > maximum:
         raise MaterialError(413, "Too large")
     try:
         record = json.loads(env["wsgi.input"].read(size).decode("utf-8"),
@@ -224,7 +224,7 @@ class App:
                 scope = Scope(uuid(match[1]),uuid(match[2]),identity["id"])
                 item = match[3]
                 if method == "POST" and item is None and not query:
-                    return 200,tasks.change(db,scope,body(env)),[]
+                    return 200,tasks.change(db,scope,body(env, maximum=32768)),[]
                 if method != "GET":
                     raise MaterialError(405,"Unsupported")
                 binding = f"tasks/{scope.workspace}/{scope.project}/{scope.actor}/{item}/"

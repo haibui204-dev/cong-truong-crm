@@ -1,6 +1,6 @@
 # Pilot 0.3 · Project task assignment
 
-Open **Công việc dự án** from the selected project in the PostgreSQL browser pilot. A manager assigns a task with an assignee, due date, scope and acceptance criteria. The assignee updates its status. The manager can reopen completed work. Each event records the actor, timestamp, previous and new status, and version. Task lists, eligible assignees and event histories have bounded continuation. The manager sees project tasks and each worker sees their own assignments.
+Open **Công việc dự án** from the selected project in the PostgreSQL browser pilot. A manager assigns a task with an assignee, due date, scope and acceptance criteria. The assignee updates its status. The manager can reopen completed work. Each event records the actor, timestamp, previous and new status, and version. Task lists, eligible assignees and event histories have bounded continuation. Members can read tasks in their project. Updates require current manager or assignee authority.
 
 Use the existing [synthetic setup and owner-run upgrade](postgres-runtime-roles.md). Migration 004 adds tasks and immutable events. Stop the previous loopback processes before applying the migration and grants, then start the matching build. The previous runtime validates an exact schema inventory. A mixed-version rollout needs a separate compatibility design.
 

@@ -77,7 +77,7 @@ async function detail(id) {
   select.replaceChildren(new Option("Chọn trạng thái",""));
   for (const [value,label] of Object.entries(names)) if (value!==row.status) select.add(new Option(label,value));
   select.required=true;
-  $("update").hidden=row.status==="done" && row.role!=="manager";
+  $("update").hidden=!row.can_update || (row.status==="done" && row.role!=="manager");
   history(row,false);
 }
 async function refreshSaved() {

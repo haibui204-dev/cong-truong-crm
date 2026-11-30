@@ -26,7 +26,7 @@ def change(db, scope, record):
     if create:
         assignee = identifier(record["assignee"])
         title, description, acceptance = (_short(record[k],limit) for k,limit in
-                                         (("title",120),("scope",1000),("acceptance",1000)))
+                                         (("title",150),("scope",2000),("acceptance",1500)))
         try:
             due = date.fromisoformat(record["due"])
             if due.isoformat() != record["due"]:
@@ -68,8 +68,10 @@ def change(db, scope, record):
                 VALUES (%s,%s,%s,%s,%s,%s,%s,%s)""",(*project,task,assignee,title,description,acceptance,due))
         else:
             previous = current["status"]
-            if version != current["version"] or status == previous:
+            if version != current["version"]:
                 raise MaterialError(409,"Review current task")
+            if status == previous:
+                return {"id":task,"version":version,"status":status}
             if previous == "done" and role != "manager":
                 raise MaterialError(403,"Manager required to reopen")
             version += 1
@@ -95,14 +97,14 @@ def read(db, scope, item, anchor):
                               (*project,anchor,anchor)).fetchall()
         elif item is None:
             rows = db.execute("""SELECT id,title,status,due,version FROM project_tasks WHERE workspace_id=%s
-                AND project_id=%s AND (%s='manager' OR assignee=%s) AND (%s::uuid IS NULL OR id>%s)
-                ORDER BY id LIMIT 51""",(*project,role,scope.actor,anchor,anchor)).fetchall()
+                AND project_id=%s AND (%s::uuid IS NULL OR id>%s)
+                ORDER BY id LIMIT 51""",(*project,anchor,anchor)).fetchall()
         else:
             task = identifier(item)
-            row = db.execute("""SELECT t.id,t.title,t.scope,t.acceptance,t.due,t.status,t.version,c.display_name AS assignee
+            row = db.execute("""SELECT t.id,t.title,t.scope,t.acceptance,t.due,t.status,t.version,(t.assignee=%s OR %s='manager') AS can_update,c.display_name AS assignee
                 FROM project_tasks t JOIN sandbox_credentials c ON c.account_id=t.assignee
-                WHERE t.workspace_id=%s AND t.project_id=%s AND t.id=%s AND (%s='manager' OR t.assignee=%s)""",
-                             (*project,task,role,scope.actor)).fetchone()
+                WHERE t.workspace_id=%s AND t.project_id=%s AND t.id=%s""",
+                             (scope.actor,role,*project,task)).fetchone()
             if row is None:
                 raise MaterialError(404,"Unknown task")
             events = db.execute("""SELECT e.version,e.previous_status,e.status,e.occurred_at,c.display_name AS actor

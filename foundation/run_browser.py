@@ -33,7 +33,7 @@ def main():
         pool.wait(timeout=8)
         app.connection = pool.connection
         serve(app,host="127.0.0.1",port=opts.port,threads=4,connection_limit=24,
-              backlog=24,max_request_header_size=8192,max_request_body_size=8192,
+              backlog=24,max_request_header_size=8192,max_request_body_size=32768,
               channel_timeout=15,cleanup_interval=5,channel_request_lookahead=0)
 
 

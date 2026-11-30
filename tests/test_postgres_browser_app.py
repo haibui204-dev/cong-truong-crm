@@ -540,6 +540,15 @@ class BrowserTests(unittest.TestCase):
         self.assertEqual(first,self.http(manager,"POST",path,assign,base=self.replica))
         task=first[1]["id"]
         self.assertEqual(404,self.http(outside,"GET",path+"/"+task)[0])
+        # Join as a teammate of the assignee; reading a team task does not confer write authority.
+        self.db.execute("INSERT INTO project_members VALUES (%s,%s,%s,'member')",
+                        (self.author["workspace"],self.author["project"],self.outsider["account"]))
+        code,visible = self.http(outside,"GET",path+"/"+task)
+        self.assertEqual(200,code)
+        self.assertFalse(visible["can_update"])
+        self.assertIn(task,[r["id"] for r in self.http(outside,"GET",path)[1]["items"]])
+        self.assertNotEqual(200,self.http(outside,"POST",path,
+            dict(key=str(uuid4()),task=task,version=1,status="doing"))[0])
         self.assertEqual(409,self.http(manager,"POST",path,{**assign,"title":"Changed"})[0])
         changes=[dict(key=str(uuid4()),task=task,version=1,status=status) for status in ("done","doing")]
         with ThreadPoolExecutor(max_workers=2) as pool:
