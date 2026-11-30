@@ -1,6 +1,7 @@
 """Exercise the shipped loopback launcher in independent processes with synthetic data."""
 from concurrent.futures import ThreadPoolExecutor
 from http.client import RemoteDisconnected
+from math import ceil
 from http.cookiejar import CookieJar
 import json
 import os
@@ -70,6 +71,23 @@ class ProcessTests(unittest.TestCase):
                                                           "password":author["password"]})[0])
         payload = dict(action="submit",key=str(uuid4()),title="Hai tiến trình",
                        justification="Khôi phục lần gửi",estimate=1000)
+        def measured_read(index):
+            base = (one,two)[index % 2]
+            started = time.monotonic()
+            status, _ = request(base,path)
+            self.assertEqual(200,status)
+            return (time.monotonic()-started)*1000
+
+        started = time.monotonic()
+        with ThreadPoolExecutor(max_workers=4) as readers:
+            latencies = sorted(readers.map(measured_read,range(64)))
+        elapsed = time.monotonic()-started
+        self.assertEqual(2,fixture.admin.execute(
+            "SELECT count(*) AS n FROM pg_stat_activity WHERE usename=%s",
+            (fixture.runtime_role,)).fetchone()["n"])
+        print(f"Two-process synthetic reads: n=64 clients=4 rate={64/elapsed:.1f}/s "
+              f"p95={latencies[ceil(.95*len(latencies))-1]:.2f}ms "
+              f"p99={latencies[ceil(.99*len(latencies))-1]:.2f}ms")
         with ThreadPoolExecutor(max_workers=2) as executor:
             with fixture.owner.transaction():
                 fixture.owner.execute("SELECT 1 FROM project_members WHERE account_id=%s FOR UPDATE",

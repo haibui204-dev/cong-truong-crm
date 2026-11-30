@@ -31,6 +31,7 @@ function controls() {
   $("reload").disabled = loading || Boolean(operation && phase !== "blocked");
   $("more").disabled = loading || Boolean(operation);
   $("record-view").disabled = loading || Boolean(operation);
+  for (const button of $("detail").querySelectorAll("button")) button.disabled = loading || Boolean(operation);
   $("new").disabled = loading || Boolean(operation && (phase !== "saved" || operation.accessLost));
   $("retry").disabled = loading || phase !== "unknown";
   $("refresh-saved").disabled = loading || phase !== "saved";
@@ -378,7 +379,6 @@ $("login").addEventListener("submit",event => {
   void work(async () => { await api("/api/session","POST",data); await openSession(await api("/api/session")); $("login").reset(); });
 });
 $("record-view").addEventListener("change",() => void work(async () => {
-  display(null);
   $("records").replaceChildren();
   recordsAfter = undefined;
   show("more",false);

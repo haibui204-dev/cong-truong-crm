@@ -472,7 +472,11 @@ class BrowserTests(unittest.TestCase):
         self.assertEqual(list(range(22,2,-1)), [e["version"] for e in first["history"]])
         older = path + "?before=" + first["history_after"]
         self.assertEqual([2,1], [e["version"] for e in self.http(author,"GET",older)[1]["history"]])
-        self.assertEqual(400, self.http(self.user(self.manager),"GET",older)[0])
+        manager = self.user(self.manager)
+        self.assertEqual(400, self.http(manager,"GET",older)[0])
+        self.assertEqual([], self.http(manager,"GET",self.path+"?view=mine")[1]["items"])
+        # A manager may also author requests. Their own submission never becomes a review task.
+        self.assertEqual(201, self.http(manager,"POST",self.path,self.purchase())[0])
         with self.chromium() as browser:
             page = browser.new_page(viewport=VIEWPORTS[1])
             self.browser_login(page,self.author)
@@ -484,6 +488,8 @@ class BrowserTests(unittest.TestCase):
             page.locator("#purchase button").click()
             expect(page.locator("#detail")).to_contain_text("Chờ duyệt")
             expect(page.locator("#records button")).to_have_count(0)
+        manager_items = self.http(manager,"GET",self.path+"?view=mine")[1]["items"]
+        self.assertEqual([str(record["id"])], [item["id"] for item in manager_items])
         author = self.user(self.author)
         self.db.execute("DELETE FROM project_members WHERE account_id=%s",(self.author["account"],))
         self.assertEqual(404,self.http(author,"GET",older)[0])
