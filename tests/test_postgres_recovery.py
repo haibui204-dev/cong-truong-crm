@@ -116,9 +116,15 @@ class RecoveryTests(unittest.TestCase):
             commands.append((scope, payload, command(sdb, scope, **payload)))
         last = commands[-1][2]
         self.assertEqual((4, 2, "approved"), (last["version"], last["revision"], last["state"]))
+        from foundation.tasks import change
+        assignment = dict(key=str(uuid4()), assignee=str(a.actor), title="Khôi phục giao việc",
+                          scope="Kiểm tra", acceptance="Có kết quả", due="2026-12-02")
+        assigned = change(sdb,m,assignment)
+        update = dict(key=str(uuid4()), task=str(assigned["id"]), version=1, status="doing")
+        updated = change(sdb,a,update)
         before = historical_snapshot(source.owner)
         migration_records = source.owner.execute("SELECT * FROM schema_migrations ORDER BY name").fetchall()
-        self.assertEqual(3, len(migration_records))
+        self.assertEqual(4, len(migration_records))
         self.assertEqual([415_670_181, 415_670_183],
                          [row["estimate_vnd"] for row in before["material_revisions"]])
         s_app = App(source.runtime_dsn, source.schema, ORIGIN, token_bytes(32))
@@ -164,6 +170,11 @@ class RecoveryTests(unittest.TestCase):
             "SELECT count(*) AS n FROM project_members WHERE account_id=%s", (outside["account"],)).fetchone()["n"])
 
         tdb = target.runtime()
+        self.assertEqual(assigned,change(tdb,m,assignment))
+        self.assertEqual(updated,change(tdb,a,update))
+        self.assertEqual(2,target.owner.execute("SELECT count(*) AS n FROM task_events").fetchone()["n"])
+        self.assertEqual({"status":"doing","version":2},target.owner.execute(
+            "SELECT status,version FROM project_tasks WHERE id=%s",(assigned["id"],)).fetchone())
         self.assertEqual(target.runtime_role, tdb.execute("SELECT current_user AS who").fetchone()["who"])
         self.assertEqual(target.owner_role, target.owner.execute("""
             SELECT pg_get_userbyid(proowner) AS who FROM pg_proc

@@ -106,6 +106,7 @@ async function loadProjects() {
 async function setProject(path) {
   clearOperation();
   selection = path;
+  $("open-tasks").href = "/tasks?project="+encodeURIComponent(path || "");
   $("record-view").value = "all";
   display(null);
   $("records").replaceChildren();

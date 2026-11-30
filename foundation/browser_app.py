@@ -13,6 +13,7 @@ from uuid import UUID
 import psycopg
 
 from .material_requests import MaterialError, Scope, command, list_requests
+from . import tasks
 from .runtime_roles import RuntimeRoleError, connect_runtime
 
 STATIC = Path(__file__).with_name("static")
@@ -20,6 +21,7 @@ COOKIE = "crm_sandbox"
 TTL = 3600
 MAX_BODY = 8192
 ROOT = r"/api/workspaces/([^/]+)/projects/([^/]+)/materials"
+TASKS = r"/api/workspaces/([^/]+)/projects/([^/]+)/tasks(?:/([^/]+))?"
 MESSAGES = {
     400: "Kiểm tra lại dữ liệu nhập.",
     401: "Vui lòng đăng nhập bằng tài khoản thử nghiệm.",
@@ -110,7 +112,7 @@ class App:
             method, path = env["REQUEST_METHOD"], env["PATH_INFO"]
             if len(path) > 300 or len(env.get("QUERY_STRING", "")) > 1024:
                 raise MaterialError(400, "URI too long")
-            asset = {"/":("index.html","text/html"), "/app.js":("app.js","text/javascript"),
+            asset = {"/tasks":("tasks.html","text/html"), "/tasks.js":("tasks.js","text/javascript"),"/":("index.html","text/html"), "/app.js":("app.js","text/javascript"),
                      "/style.css":("style.css","text/css")}.get(path)
             if asset and method == "GET":
                 filename, media = asset
@@ -187,7 +189,7 @@ class App:
 
     def api(self, env, method, path):
         query = env.get("QUERY_STRING","")
-        if path != "/api/projects" and not re.fullmatch(ROOT + r"(?:/[^/]+)?", path) and query:
+        if path != "/api/projects" and not re.fullmatch(ROOT + r"(?:/[^/]+)?", path) and not re.fullmatch(TASKS,path) and query:
             raise MaterialError(400,"Unexpected query")
         with self.connection() as db:
             if path == "/api/session" and method == "POST":
@@ -218,6 +220,23 @@ class App:
                     WHERE m.account_id=%s""" + where + " ORDER BY p.workspace_id,p.id LIMIT 51",args).fetchall()
                 next_key = rows[49]["workspace_id"].bytes + rows[49]["id"].bytes if len(rows)>50 else None
                 result = {"items":rows[:50],"after":self.cursor(f"projects/{identity['id']}/50/",anchor=next_key)}
+            elif match := re.fullmatch(TASKS,path):
+                scope = Scope(uuid(match[1]),uuid(match[2]),identity["id"])
+                item = match[3]
+                if method == "POST" and item is None and not query:
+                    return 200,tasks.change(db,scope,body(env)),[]
+                if method != "GET":
+                    raise MaterialError(405,"Unsupported")
+                binding = f"tasks/{scope.workspace}/{scope.project}/{scope.actor}/{item}/"
+                history = item not in (None,"members")
+                anchor = None
+                if query:
+                    if not re.fullmatch(r"after=[A-Za-z0-9_-]+",query):
+                        raise MaterialError(400,"Invalid page")
+                    raw = self.cursor(binding,token=query[6:],size=4 if history else 16)
+                    anchor = int.from_bytes(raw,"big") if history else UUID(bytes=raw)
+                result, after = tasks.read(db,scope,item,anchor)
+                result["after"] = self.cursor(binding,anchor=(after.to_bytes(4,"big") if history else after.bytes)) if after else None
             elif match := re.fullmatch(ROOT,path):
                 scope = Scope(uuid(match[1]),uuid(match[2]),identity["id"])
                 if method == "POST":

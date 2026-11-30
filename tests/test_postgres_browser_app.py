@@ -495,6 +495,64 @@ class BrowserTests(unittest.TestCase):
         self.assertEqual(404,self.http(author,"GET",older)[0])
         self.assertEqual(404,self.http(author,"GET",self.path+"?view=mine")[0])
 
+    def test_assign_update_and_reopen_task_in_browser(self):
+        with self.chromium() as browser:
+            for viewport in VIEWPORTS:
+                manager=browser.new_page(viewport=viewport)
+                worker=browser.new_page(viewport=viewport)
+                title="Kiểm tra "+uuid4().hex[:8]
+                self.browser_login(manager,self.manager)
+                manager.get_by_role("link",name="Công việc dự án").click()
+                manager.get_by_label("Tên công việc").fill(title)
+                manager.get_by_label("Người nhận").select_option(str(self.author["account"]))
+                manager.get_by_label("Phạm vi").fill("Tầng 2")
+                manager.get_by_label("Tiêu chí hoàn thành").fill("Có biên bản")
+                manager.get_by_label("Hạn hoàn thành").fill("2026-12-02")
+                manager.get_by_role("button",name="Giao công việc").click()
+                expect(manager.locator("#summary")).to_contain_text("Chưa bắt đầu")
+                self.browser_login(worker,self.author)
+                worker.get_by_role("link",name="Công việc dự án").click()
+                worker.get_by_role("button",name=title,exact=False).click()
+                worker.get_by_label("Trạng thái mới").select_option("done")
+                worker.get_by_role("button",name="Cập nhật trạng thái").click()
+                expect(worker.locator("#summary")).to_contain_text("Hoàn tất")
+                expect(worker.locator("#update")).to_be_hidden()
+                manager.reload()
+                manager.get_by_role("button",name=title,exact=False).click()
+                expect(manager.locator("#events li")).to_have_count(2)
+                expect(manager.locator("#events")).to_contain_text("Hiện trường A")
+                manager.get_by_label("Trạng thái mới").select_option("doing")
+                manager.get_by_role("button",name="Cập nhật trạng thái").click()
+                expect(manager.locator("#events li")).to_have_count(3)
+                manager.close()
+                worker.close()
+
+    def test_task_access_replay_and_competing_status_changes(self):
+        from concurrent.futures import ThreadPoolExecutor
+        manager,author,outside=map(self.user,(self.manager,self.author,self.outsider))
+        path=self.path.replace("/materials","/tasks")
+        assign=dict(key=str(uuid4()),assignee=str(self.author["account"]),title="Test",
+                    scope="Zone A",acceptance="Report",due="2026-12-02")
+        self.assertEqual(403,self.http(author,"POST",path,assign)[0])
+        self.assertEqual(404,self.http(manager,"POST",path,{**assign,"assignee":str(self.outsider["account"])})[0])
+        first=self.http(manager,"POST",path,assign)
+        self.assertEqual(200,first[0])
+        self.assertEqual(first,self.http(manager,"POST",path,assign,base=self.replica))
+        task=first[1]["id"]
+        self.assertEqual(404,self.http(outside,"GET",path+"/"+task)[0])
+        self.assertEqual(409,self.http(manager,"POST",path,{**assign,"title":"Changed"})[0])
+        changes=[dict(key=str(uuid4()),task=task,version=1,status=status) for status in ("done","doing")]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            runs=[pool.submit(self.http,author,"POST",path,row,base=base)
+                  for row,base in zip(changes,(self.primary,self.replica))]
+            results=[run.result(timeout=8) for run in runs]
+        self.assertEqual([200,409],sorted(result[0] for result in results))
+        winner=next(i for i,result in enumerate(results) if result[0]==200)
+        self.assertEqual(results[winner],self.http(author,"POST",path,changes[winner]))
+        self.assertEqual(2,len(self.http(manager,"GET",path+"/"+task)[1]["history"]))
+        self.db.execute("DELETE FROM project_members WHERE account_id=%s",(self.author["account"],))
+        self.assertEqual(404,self.http(author,"POST",path,changes[winner])[0])
+
     def test_current_auth_scope_and_signed_cursor_on_second_listener(self):
         author,manager,outsider=map(self.user,(self.author,self.manager,self.outsider))
         anonymous=build_opener()

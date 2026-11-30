@@ -15,9 +15,11 @@ class RuntimeRoleError(RuntimeError):
 
 # Read-only reference data; absent entries receive no runtime access.
 READ_TABLES = frozenset({"projects", "project_members", "material_requests", "material_revisions",
-                         "material_events", "material_commands", "sandbox_credentials", "sandbox_sessions"})
+                         "project_tasks", "task_events", "material_events", "material_commands", "sandbox_credentials", "sandbox_sessions"})
 TABLES = READ_TABLES | {"workspaces", "accounts", "schema_migrations"}
 INSERT_COLUMNS = {
+    "project_tasks": ("workspace_id","project_id","id","assignee","title","scope","acceptance","due"),
+    "task_events": ("workspace_id","project_id","task_id","version","actor","command_key","fingerprint","previous_status","status"),
     "material_requests": ("workspace_id", "project_id", "id", "author_id", "state", "version", "revision"),
     "material_revisions": ("workspace_id", "project_id", "request_id", "revision", "title", "justification", "estimate_vnd"),
     "material_events": ("workspace_id", "project_id", "request_id", "version", "revision", "actor_id",
@@ -25,7 +27,7 @@ INSERT_COLUMNS = {
     "material_commands": ("workspace_id", "project_id", "actor_id", "key", "fingerprint", "request_id", "version"),
     "sandbox_sessions": ("account_id", "token_hash", "expires_at"),
 }
-UPDATE_COLUMNS = {"material_requests": ("state", "version", "revision"),
+UPDATE_COLUMNS = {"project_tasks": ("status","version"), "material_requests": ("state", "version", "revision"),
                   "sandbox_sessions": ("token_hash", "expires_at")}
 TABLE_PRIVILEGES = ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER", "MAINTAIN")
 COLUMN_PRIVILEGES = ("SELECT", "INSERT", "UPDATE", "REFERENCES")

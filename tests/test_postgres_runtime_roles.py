@@ -273,7 +273,7 @@ class RuntimeRoleTests(unittest.TestCase):
                 self.assertEqual(404,caught.exception.status)
 
     def test_populated_001_and_002_upgrades_preserve_history_and_retry_receipts(self):
-        for previous_version in (1,2):
+        for previous_version in (1,2,3):
             with self.subTest(previous_version=previous_version):
                 fixture=PostgresFixture(self)
                 with TemporaryDirectory() as directory:
