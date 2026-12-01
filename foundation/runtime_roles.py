@@ -16,9 +16,15 @@ class RuntimeRoleError(RuntimeError):
 # Read-only reference data; absent entries receive no runtime access.
 READ_TABLES = frozenset({"projects", "project_members", "material_requests", "material_revisions",
                          "project_tasks", "task_events", "material_events", "material_commands", "sandbox_credentials", "sandbox_sessions",
-                         "technical_dossiers", "technical_revisions", "technical_events"})
+                         "technical_dossiers", "technical_revisions", "technical_events",
+                         "boq_work_items", "boq_baselines", "boq_lines"})
 TABLES = READ_TABLES | {"workspaces", "accounts", "schema_migrations"}
 INSERT_COLUMNS = {
+    "boq_work_items": ("workspace_id", "project_id", "id", "code", "unit"),
+    "boq_baselines": ("workspace_id", "project_id", "version", "previous_version", "row_count",
+                      "total_vnd", "actor_id", "command_key", "fingerprint"),
+    "boq_lines": ("workspace_id", "project_id", "version", "row_count", "position", "work_item_id",
+                  "parent_id", "name", "unit", "quantity", "rate_vnd"),
     "project_tasks": ("workspace_id","project_id","id","assignee","title","scope","acceptance","due"),
     "task_events": ("workspace_id","project_id","task_id","version","actor","command_key","fingerprint","previous_status","status"),
     "material_requests": ("workspace_id", "project_id", "id", "author_id", "state", "version", "revision"),

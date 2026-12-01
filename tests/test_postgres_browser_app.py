@@ -58,10 +58,10 @@ class BrowserFixture(unittest.TestCase):
         server.close()
         worker.join(3)
 
-    def http(self, client, method, path, data=None, *, base=None, origin=None):
+    def http(self, client, method, path, data=None, *, base=None, origin=None, headers=None):
         base=base or self.primary
         content=json.dumps(data).encode() if data is not None else None
-        headers={"Origin":base if origin is None else origin}
+        headers={"Origin":base if origin is None else origin} | (headers or {})
         if content:
             headers["Content-Type"]="application/json"
         try:

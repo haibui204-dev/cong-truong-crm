@@ -13,7 +13,7 @@ from uuid import UUID
 import psycopg
 
 from .material_requests import MaterialError, Scope, command, list_requests
-from . import dossiers, project_files, tasks
+from . import boq, dossiers, project_files, tasks
 from .runtime_roles import RuntimeRoleError, connect_runtime
 
 STATIC = Path(__file__).with_name("static")
@@ -23,6 +23,7 @@ MAX_BODY = 8192
 MAX_DOSSIER_BODY = 65536
 ROOT = r"/api/workspaces/([^/]+)/projects/([^/]+)/materials"
 TASKS = r"/api/workspaces/([^/]+)/projects/([^/]+)/tasks(?:/([^/]+))?"
+BOQ = r"/api/workspaces/([^/]+)/projects/([^/]+)/boq(?:/(preview|imports/[^/]+|[1-9][0-9]{0,9}))?"
 DOSSIERS = r"/api/workspaces/([^/]+)/projects/([^/]+)/dossiers(?:/([^/]+))?"
 DOSSIER_FILES = r"/api/workspaces/([^/]+)/projects/([^/]+)/dossiers/([^/]+)/revisions/([^/]+)/files(?:/([^/]+))?"
 MESSAGES = {
@@ -118,7 +119,8 @@ class App:
             method, path = env["REQUEST_METHOD"], env["PATH_INFO"]
             if len(path) > 300 or len(env.get("QUERY_STRING", "")) > 1024:
                 raise MaterialError(400, "URI too long")
-            asset = {"/tasks":("tasks.html","text/html"), "/tasks.js":("tasks.js","text/javascript"),
+            asset = {"/boq":("boq.html","text/html"), "/boq.js":("boq.js","text/javascript"),
+                     "/tasks":("tasks.html","text/html"), "/tasks.js":("tasks.js","text/javascript"),
                      "/dossiers":("dossiers.html","text/html"), "/dossiers.js":("dossiers.js","text/javascript"),
                      "/":("index.html","text/html"), "/app.js":("app.js","text/javascript"),
                      "/style.css":("style.css","text/css")}.get(path)
@@ -134,6 +136,9 @@ class App:
                     payload, mime = result, None
                 else:
                     payload = json.dumps(result, ensure_ascii=False, default=json_default).encode()
+        except boq.RowErrors as error:
+            status = error.status
+            payload = json.dumps({"message": MESSAGES[status], "errors": error.errors}, ensure_ascii=False).encode()
         except MaterialError as error:
             status = error.status
             payload = json.dumps({"message":MESSAGES[status]}, ensure_ascii=False).encode()
@@ -203,14 +208,20 @@ class App:
     def api(self, env, method, path):
         query = env.get("QUERY_STRING","")
         dossier_match = re.fullmatch(DOSSIERS,path)
+        boq_match = re.fullmatch(BOQ, path)
         file_match = re.fullmatch(DOSSIER_FILES,path)
-        if query and path != "/api/projects" and not re.fullmatch(ROOT + r"(?:/[^/]+)?", path) and not re.fullmatch(TASKS,path) and not dossier_match:
+        if query and path != "/api/projects" and not re.fullmatch(ROOT + r"(?:/[^/]+)?", path) and not re.fullmatch(TASKS,path) and not dossier_match and not boq_match:
             raise MaterialError(400,"Unexpected query")
         dossier_record = None
         if dossier_match and method == "POST" and dossier_match[3] is None:
             if query:
                 raise MaterialError(400,"Unexpected query")
             dossier_record = body(env, maximum=MAX_DOSSIER_BODY)
+        boq_record = None
+        if boq_match and method == "POST" and boq_match[3] in (None, "preview"):
+            if query:
+                raise MaterialError(400, "Unexpected query")
+            boq_record = body(env, maximum=256 * 1024)
         with self.connection() as db:
             if path == "/api/session" and method == "POST":
                 return self.login(db,env)
@@ -240,6 +251,11 @@ class App:
                     WHERE m.account_id=%s""" + where + " ORDER BY p.workspace_id,p.id LIMIT 51",args).fetchall()
                 next_key = rows[49]["workspace_id"].bytes + rows[49]["id"].bytes if len(rows)>50 else None
                 result = {"items":rows[:50],"after":self.cursor(f"projects/{identity['id']}/50/",anchor=next_key)}
+            elif boq_match:
+                expected_account = env.get("HTTP_X_CRM_ACCOUNT")
+                if expected_account is not None and expected_account != str(identity["id"]):
+                    raise MaterialError(403, "BoQ page account changed")
+                return self.boq_api(db, identity, method, boq_match, query, boq_record)
             elif dossier_match or file_match:
                 expected_account = env.get("HTTP_X_CRM_ACCOUNT")
                 if expected_account is not None and expected_account != str(identity["id"]):
@@ -311,6 +327,45 @@ class App:
                     result["history_after"] = self.cursor(binding, anchor=version.to_bytes(8, "big"))
             else:
                 raise MaterialError(404,"Unknown page")
+        return 200, result, []
+
+    def boq_api(self, db, identity, method, match, query, record):
+        scope = Scope(uuid(match[1]), uuid(match[2]), identity["id"])
+        route = match[3]
+        if record is not None:
+            preview = route == "preview"
+            if not preview:
+                record["key"] = uuid(record.get("key"))
+            result = boq.change(db, scope, record, preview=preview)
+            return (200 if preview else 201), result, []
+        if method != "GET" or route == "preview":
+            raise MaterialError(405, "Unsupported")
+        if route and route.startswith("imports/"):
+            if query:
+                raise MaterialError(400, "Unexpected query")
+            return 200, boq.import_status(db, scope, uuid(route.split("/")[1])), []
+        try:
+            fields = parse_qs(query, keep_blank_values=True, strict_parsing=True, max_num_fields=2)
+            size = fields.get("limit", ["50"])[0]
+            if (set(fields) - {"limit", "after"} or any(len(v) != 1 for v in fields.values())
+                    or not re.fullmatch(r"[0-9]{1,3}", size) or not 1 <= int(size) <= 100):
+                raise ValueError
+        except ValueError as error:
+            raise MaterialError(400, "Invalid BoQ page") from error
+        limit = int(size)
+        binding = f"boq/{scope.workspace}/{scope.project}/{scope.actor}/{route}/{limit}/"
+        anchor = None
+        if "after" in fields:
+            anchor = int.from_bytes(self.cursor(binding, token=fields["after"][0], size=4), "big")
+        if route:
+            if int(route) > boq.MAX_VERSION:
+                raise MaterialError(400, "Invalid baseline version")
+            result = boq.detail(db, scope, int(route), limit, anchor)
+        else:
+            result = boq.history(db, scope, limit, anchor)
+            result.update(account_id=identity["id"], account_name=identity["display_name"])
+        after = result["after"]
+        result["after"] = self.cursor(binding, anchor=after.to_bytes(4, "big") if after else None)
         return 200, result, []
 
     def dossier_api(self, db, identity, method, match, query, record):

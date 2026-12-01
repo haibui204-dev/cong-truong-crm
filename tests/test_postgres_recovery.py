@@ -73,6 +73,26 @@ def dossier_snapshot(db):
     }
 
 
+def boq_snapshot(db):
+    return {
+        "baselines": db.execute("SELECT * FROM boq_baselines ORDER BY workspace_id,project_id,version").fetchall(),
+        "items": db.execute("SELECT * FROM boq_work_items ORDER BY workspace_id,project_id,code").fetchall(),
+        "lines": db.execute("SELECT * FROM boq_lines ORDER BY workspace_id,project_id,version,position").fetchall(),
+    }
+
+
+def boq_payload(version, quantity):
+    return {
+        "key": str(uuid4()),
+        "base_version": version,
+        "rows": [
+            dict(code="A", parent_code="", name="Kết cấu", unit="", quantity="", rate_vnd=""),
+            dict(code="A.01", parent_code="A", name="Bê tông", unit="m3", quantity=quantity,
+                 rate_vnd="999999999999999"),
+        ],
+    }
+
+
 def attachment(filename, media_type, contents):
     return dict(filename=filename, media_type=media_type, content=b64encode(contents).decode("ascii"))
 
@@ -101,6 +121,56 @@ class RecoveryTests(unittest.TestCase):
         status, receipt, _ = request(app, "POST", path, payload, cookie=cookie)
         self.assertEqual(201 if payload["action"] == "submit" else 200, status, receipt)
         return receipt
+
+    def boq_write(self, app, path, cookie, payload):
+        status, receipt, _ = request(app, "POST", path, payload, cookie=cookie)
+        self.assertEqual(201, status, receipt)
+        return receipt
+
+    def boq_detail(self, app, path, cookie, receipt, quantity, amount):
+        status, detail, _ = request(app, "GET", f"{path}/{receipt['version']}", cookie=cookie)
+        self.assertEqual(200, status, detail)
+        self.assertEqual(receipt, detail["baseline"])
+        group, leaf = detail["items"]
+        self.assertEqual((1, "A", None, "Kết cấu", None, None, None, None), tuple(
+            group[key] for key in ("position", "code", "parent_code", "name", "unit", "quantity", "rate_vnd",
+                                  "amount_vnd")))
+        self.assertEqual(("A.01", "A", "Bê tông", "m3", quantity, "999999999999999", amount),
+                         tuple(leaf[key] for key in ("code", "parent_code", "name", "unit", "quantity",
+                                                     "rate_vnd", "amount_vnd")))
+        self.assertEqual(amount, receipt["total_vnd"])
+        return detail
+
+    def check_restored_boq(self, app, path, cookie, manager_cookie, revoked_cookie, other_paths,
+                           commands, details, late):
+        status, collection, _ = request(app, "GET", path, cookie=cookie)
+        self.assertEqual(200, status, collection)
+        self.assertEqual(2, collection["current_version"])
+        self.assertEqual(len(commands), len(collection["items"]))
+        self.assertEqual({receipt["version"]: receipt for _, receipt in commands},
+                         {receipt["version"]: receipt for receipt in collection["items"]})
+        for (payload, receipt), detail in zip(commands, details, strict=True):
+            revision_path = f"{path}/{receipt['version']}"
+            receipt_path = f"{path}/imports/{payload['key']}"
+            self.assertEqual((200, detail), request(app, "GET", revision_path, cookie=cookie)[:2])
+            self.assertEqual((200, receipt), request(app, "GET", receipt_path, cookie=manager_cookie)[:2])
+            self.assertEqual(receipt, self.boq_write(app, path, manager_cookie, payload))
+            self.assertEqual(403, request(app, "GET", receipt_path, cookie=cookie)[0])
+            self.assertEqual(403, request(app, "POST", path, payload, cookie=cookie)[0])
+            for url in (path, revision_path, receipt_path):
+                self.assertEqual(404, request(app, "GET", url, cookie=revoked_cookie)[0], url)
+            self.assertEqual(404, request(app, "POST", path, payload, cookie=revoked_cookie)[0])
+        for other_path in other_paths:
+            status, other_collection, _ = request(app, "GET", other_path, cookie=cookie)
+            self.assertEqual(200, status, other_collection)
+            self.assertEqual([], other_collection["items"])
+            self.assertEqual(404, request(app, "GET", f"{other_path}/1", cookie=cookie)[0], other_path)
+            self.assertEqual(404, request(app, "GET", other_path, cookie=manager_cookie)[0], other_path)
+            self.assertEqual(404, request(app, "GET", f"{other_path}/1", cookie=manager_cookie)[0], other_path)
+            self.assertEqual(404, request(app, "POST", other_path, commands[0][0], cookie=manager_cookie)[0],
+                             other_path)
+        self.assertEqual(404, request(app, "GET", f"{path}/3", cookie=cookie)[0])
+        self.assertEqual(404, request(app, "GET", f"{path}/imports/{late['key']}", cookie=manager_cookie)[0])
 
     def check_download(self, app, path, cookie, expected, media_type):
         status, contents, headers = request(app, "GET", path, cookie=cookie)
@@ -142,10 +212,17 @@ class RecoveryTests(unittest.TestCase):
         source.configure()
         sdb = source.runtime()
         a, m = [Scope(row["workspace"], row["project"], row["account"]) for row in (author, manager)]
+        other_project = uuid4()
         reviewer = dict(account=uuid4(), workspace=a.workspace, project=a.project,
                         login="revoked-reviewer", password=token_urlsafe(18))
         salt = token_bytes(16)
         with source.owner.transaction():
+            source.owner.execute("INSERT INTO projects VALUES (%s,%s,%s)",
+                                 (a.workspace, other_project, "Công trường cùng nhóm · Mẫu"))
+            source.owner.execute("""INSERT INTO project_members
+                VALUES (%s,%s,%s,'member'), (%s,%s,%s,'member')""",
+                                 (a.workspace, other_project, a.actor,
+                                  outside["workspace"], outside["project"], a.actor))
             source.owner.execute("INSERT INTO accounts (id) VALUES (%s)", (reviewer["account"],))
             source.owner.execute("INSERT INTO project_members VALUES (%s,%s,%s,'manager')",
                                  (a.workspace, a.project, reviewer["account"]))
@@ -162,7 +239,11 @@ class RecoveryTests(unittest.TestCase):
         source_cookies = {user["account"]: self.login(s_app, user) for user in (author, manager, outside, reviewer)}
         prior_cookie = source_cookies[a.actor]
         reviewer_cookie = source_cookies[reviewer["account"]]
+        manager_cookie = source_cookies[m.actor]
         dossier_collection = f"/api/workspaces/{a.workspace}/projects/{a.project}/dossiers"
+        boq_path = f"/api/workspaces/{a.workspace}/projects/{a.project}/boq"
+        other_boq_paths = (f"/api/workspaces/{a.workspace}/projects/{other_project}/boq",
+                           f"/api/workspaces/{outside['workspace']}/projects/{outside['project']}/boq")
         change_set = (
             (a, {"action": "submit", "title": "Ống thử", "justification": "Hồ sơ giả lập",
                  "estimate": 415_670_181}),
@@ -226,9 +307,29 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(404, request(s_app, "GET", file_path, cookie=source_cookies[outside["account"]])[0])
         dossiers_before = dossier_snapshot(source.owner)
         self.assertEqual((1,2,4), tuple(len(rows) for rows in dossiers_before.values()))
+        boq_commands, boq_details = [], []
+        for version, (quantity, amount) in enumerate((
+            ("100.125", "100124999999999900"),
+            ("101.005", "101004999999999899"),
+        ), 1):
+            payload = boq_payload(version - 1, quantity)
+            receipt = self.boq_write(s_app, boq_path, manager_cookie, payload)
+            self.assertEqual((version, 2, str(m.actor)),
+                             (receipt["version"], receipt["row_count"], receipt["actor_id"]))
+            boq_commands.append((payload, receipt))
+            boq_details.append(self.boq_detail(s_app, boq_path, reviewer_cookie, receipt, quantity, amount))
+        self.assertEqual(1, boq_commands[1][1]["previous_version"])
+        self.assertIsNone(boq_commands[0][1]["previous_version"])
+        stable_ids = [item["id"] for item in boq_details[0]["items"]]
+        self.assertEqual(2, len(set(stable_ids)))
+        self.assertEqual(stable_ids, [item["id"] for item in boq_details[1]["items"]])
+        self.assertEqual(404, request(s_app, "GET", f"{boq_path}/2",
+                                      cookie=source_cookies[outside["account"]])[0])
+        boq_before = boq_snapshot(source.owner)
+        self.assertEqual((2, 2, 4), tuple(len(rows) for rows in boq_before.values()))
         before = historical_snapshot(source.owner)
         migration_records = source.owner.execute("SELECT * FROM schema_migrations ORDER BY name").fetchall()
-        self.assertEqual(6, len(migration_records))
+        self.assertEqual(7, len(migration_records))
         self.assertEqual([415_670_181, 415_670_183],
                          [row["estimate_vnd"] for row in before["material_revisions"]])
         self.assertEqual(200, request(s_app, "GET", "/api/session", cookie=prior_cookie)[0])
@@ -248,6 +349,13 @@ class RecoveryTests(unittest.TestCase):
             # These committed changes are intentionally later than the logical backup.
             late = command(sdb, a, key=uuid4(), action="submit", title="Sau bản sao",
                            justification="Không có trong điểm khôi phục", estimate=97)
+            late_boq = boq_payload(2, "3.125")
+            late_boq["rows"][1]["code"] = "A.02"
+            late_boq_receipt = self.boq_write(s_app, boq_path, manager_cookie, late_boq)
+            self.assertEqual(3, late_boq_receipt["version"])
+            self.assertEqual((200, late_boq_receipt), request(
+                s_app, "GET", f"{boq_path}/imports/{late_boq['key']}", cookie=manager_cookie)[:2])
+            self.assertEqual((3, 3, 6), tuple(len(rows) for rows in boq_snapshot(source.owner).values()))
             late_dossier = self.dossier_write(s_app, dossier_collection, prior_cookie, dict(
                 submission, action="submit", key=str(uuid4()), title="Bản vẽ sau bản sao", reference="MAU-LATE",
                 file=attachment("sau-ban-sao.txt", "text/plain", b"After the backup\n")))
@@ -299,11 +407,13 @@ class RecoveryTests(unittest.TestCase):
             "SELECT count(*) AS n FROM project_members WHERE account_id=%s", (outside["account"],)).fetchone()["n"])
         self.assertIsNone(target.owner.execute(reviewer_grant, reviewer_scope).fetchone())
         self.assertEqual(dossiers_before, dossier_snapshot(target.owner))
+        self.assertEqual(boq_before, boq_snapshot(target.owner))
 
         t_app = App(target.runtime_dsn, target.schema, ORIGIN, token_bytes(32),
                     object_store=ObjectStore(target_objects))
         self.assertEqual(401, request(t_app, "GET", "/api/session", cookie=prior_cookie)[0])
         self.assertEqual(401, request(t_app, "GET", file_path, cookie=reviewer_cookie)[0])
+        self.assertEqual(401, request(t_app, "GET", boq_path, cookie=prior_cookie)[0])
         self.assertEqual(401, request(t_app, "POST", "/api/session", {
             "login": outside["login"], "password": outside["password"],
         })[0])
@@ -313,6 +423,8 @@ class RecoveryTests(unittest.TestCase):
         revoked_cookie = target_cookies[reviewer["account"]]
         self.assertEqual(404, request(t_app, "GET", file_path, cookie=revoked_cookie)[0])
         self.assertEqual(404, request(t_app, "GET", current_files, cookie=revoked_cookie)[0])
+        self.check_restored_boq(t_app, boq_path, cookie, target_cookies[m.actor], revoked_cookie,
+                                other_boq_paths, boq_commands, boq_details, late_boq)
 
         tdb = target.runtime()
         for actor,payload,receipt in dossier_commands:
@@ -320,7 +432,9 @@ class RecoveryTests(unittest.TestCase):
                                                         target_cookies[actor.actor], payload))
         self.assertEqual(set(objects.values()), set(target_objects.iterdir()))
         for statement in ("UPDATE technical_dossiers SET policy_version=policy_version",
-                          "UPDATE technical_revisions SET evidence=evidence", "DELETE FROM technical_events"):
+                          "UPDATE technical_revisions SET evidence=evidence", "DELETE FROM technical_events",
+                          "UPDATE boq_baselines SET total_vnd=total_vnd", "UPDATE boq_lines SET name=name",
+                          "DELETE FROM boq_work_items"):
             for db, error in ((tdb, psycopg.errors.InsufficientPrivilege),
                               (target.owner, psycopg.errors.CheckViolation)):
                 with self.subTest(statement=statement, role=db.info.user):
@@ -328,6 +442,7 @@ class RecoveryTests(unittest.TestCase):
                         db.execute(statement)
                         self.fail("Restored history allowed a rewrite")
         self.assertEqual(dossiers_before,dossier_snapshot(target.owner))
+        self.assertEqual(boq_before, boq_snapshot(target.owner))
         self.assertEqual(assigned,change_task(tdb,m,assignment))
         self.assertEqual(updated,change_task(tdb,a,update))
         self.assertEqual(2,target.owner.execute("SELECT count(*) AS n FROM task_events").fetchone()["n"])

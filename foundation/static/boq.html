@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cơ cấu công việc và BoQ · Công Trường CRM</title><link rel="stylesheet" href="/style.css"><script defer src="/boq.js"></script></head>
+<body class="boq"><header><strong>Công Trường CRM</strong><span class="tag">Môi trường giả lập</span></header><main>
+<div class="intro"><h1>Cơ cấu công việc &amp; BoQ</h1><a href="/">Chọn dự án / Đề xuất mua vật tư</a></div>
+<p id="notice" role="status" aria-live="polite" hidden></p><button id="retry-project" type="button" hidden>Tải lại dự án</button>
+<section id="workspace" hidden>
+<div class="card toolbar"><strong id="context"></strong><span id="account"></span></div>
+<div class="columns"><section class="card"><div class="row"><h2>Lịch sử phiên bản</h2><button id="reload" type="button">Tải lại</button></div>
+<p>Mỗi lần nhập tạo một phiên bản riêng; các phiên bản trước được giữ nguyên.</p><ul id="list" aria-label="Danh sách phiên bản BoQ"></ul><button id="more" type="button" hidden>Xem thêm phiên bản</button></section>
+<section class="card"><article id="detail" hidden><h2 id="detail-heading" tabindex="-1"></h2><p id="summary"></p><div class="table-wrap"><table><caption>Danh sách công việc và khối lượng</caption><thead><tr><th scope="col">Mã</th><th scope="col">Mã cha</th><th scope="col">Công việc</th><th scope="col">Đơn vị</th><th scope="col">Khối lượng</th><th scope="col">Đơn giá (VND)</th><th scope="col">Thành tiền (VND)</th></tr></thead><tbody id="rows"></tbody></table></div><button id="more-rows" type="button" hidden>Xem thêm dòng</button></article>
+<form id="editor" hidden><h2>Nhập phiên bản mới</h2><p>Chỉ dùng dữ liệu giả lập. Mỗi lần nhập thay thế toàn bộ danh sách trong phiên bản mới.</p>
+<label for="csv">Nội dung CSV</label><textarea id="csv" name="csv" required spellcheck="false" aria-describedby="csv-help"></textarea>
+<small id="csv-help">Dòng đầu: code,parent_code,name,unit,quantity,rate_vnd. Tối đa 200 dòng. Mã cha để trống cho cấp gốc; dòng nhóm để trống đơn vị, khối lượng và đơn giá. Đơn vị: m, m2, m3, kg, t, cai, bo, cong, ls. Khối lượng dùng dấu chấm thập phân; đơn giá là số nguyên VND.</small>
+<div id="row-errors" role="alert" tabindex="-1" hidden></div><button id="submit" class="primary" type="submit">Kiểm tra dữ liệu</button></form>
+<section id="preview" class="recovery saved" aria-labelledby="preview-heading" hidden><h3 id="preview-heading">Xác nhận nhập</h3><p id="preview-summary"></p><p>Kiểm tra số dòng và tổng trước khi tạo phiên bản mới.</p><div class="row"><button id="confirm-import" class="primary" type="button">Nhập phiên bản</button><button id="edit-import" type="button">Sửa CSV</button></div></section>
+<section id="conflict" class="recovery" hidden><h3>Phiên bản đã thay đổi</h3><p>Nội dung CSV đã được giữ lại. Tải phiên bản mới nhất, kiểm tra nội dung rồi gửi lại để tạo phiên bản mới.</p><button id="latest" type="button">Tải phiên bản mới nhất</button></section>
+<section id="retry-panel" class="recovery" hidden><p>Chưa xác nhận được kết quả. Thử lại cùng lần gửi để tránh tạo phiên bản trùng.</p><button id="retry" type="button">Thử lại lần gửi</button></section>
+<section id="saved-panel" class="recovery saved" hidden><p>Đã lưu phiên bản. Tải lại để xem kết quả.</p><button id="refresh-saved" type="button">Tải phiên bản đã lưu</button></section>
+</section></div></section></main></body></html>
