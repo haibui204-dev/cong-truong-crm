@@ -37,7 +37,10 @@ li button[aria-current="true"] { background: #e1f3f4; border-color: #075d66; }
 .recovery .row { justify-content: flex-start; }
 [hidden] { display: none !important; }
 .dossiers .toolbar, .dossiers #events { overflow-wrap: anywhere; }
-.dossiers #identity-fields { display: grid; gap: .8rem; }
+.dossiers #editor, .dossiers #editor label { grid-template-columns: minmax(0,1fr); min-width: 0; }
+.dossiers #editor input[type="file"] { width: 100%; min-width: 0; }
+.dossiers #retained-file { overflow-wrap: anywhere; }
+.dossiers #identity-fields { display: grid; gap: .8rem; min-width: 0; }
 .dossiers #new { margin-top: .7rem; }
 .dossiers #events { padding-left: 1.35rem; }
 .dossiers #events li + li { border-top: 1px solid #cfdae0; padding-top: .75rem; }
