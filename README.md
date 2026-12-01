@@ -12,6 +12,10 @@ Bắt đầu tác vụ mới từ ứng viên tích hợp **`integration/product
 
 QA đầy đủ hiện chạy trên Ubuntu; Windows nên dùng WSL2 cho bộ kiểm thử hiện tại. Hướng dẫn ghi rõ giới hạn native Windows và bằng chứng còn thiếu trên macOS. Nhánh chung và các PR tiếp tục ở phạm vi dữ liệu giả/draft cho đến khi có quyết định tích hợp hoặc triển khai riêng.
 
+## Bàn giao PostgreSQL ngày 01/12/2026
+
+Ứng viên Pilot 0.6 bổ sung nhập và kiểm tra BoQ theo dự án. Xem [bàn giao và bước tiếp theo](docs/handoff-2026-12-01.md) và [hướng dẫn thử BoQ](docs/pilot-0.6.md).
+
 ## Bản pilot hiện tại
 
 Các nhánh sprint và nhánh audit chứa ứng dụng Python/SQLite trong **`pilot/`**. Bản này có đăng nhập thử, phân quyền dự án, giao việc, đề xuất vật tư, hồ sơ kỹ thuật/thanh toán/thương mại, đối soát và công văn. `site/` là bản M0 cũ, lưu dữ liệu trong trình duyệt; mở `site/index.html` không mở bản pilot mới.

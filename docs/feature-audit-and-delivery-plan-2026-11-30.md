@@ -4,6 +4,8 @@
 
 **Decision.** Continue development from the reviewed integration candidate. The highest-value missing loop is a site engineer posting installed work against a bill of quantities (BoQ), a supervisor certifying it, and a project manager seeing the resulting progress, stock and payment position. The pilot already has approval workflows worth porting. Creating more standalone approval screens will leave that loop incomplete.
 
+For progress since this audit, see the [1 December engineering handoff](handoff-2026-12-01.md). The PR inventory and scores below describe the 30 November review.
+
 ## What the evidence establishes
 
 I reviewed the metadata, descriptions and returned changes for all 17 PRs, checked Actions runs for each head, inspected the default README, integration pilot schema, product scope and audit documents, and checked the clean-restore contract. Evidence comes from GitHub and recorded CI. No fresh test run, physical-device test, live deployment inspection or authenticated vendor-tenant walkthrough was performed.
