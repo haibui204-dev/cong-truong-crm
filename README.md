@@ -14,7 +14,9 @@ QA đầy đủ hiện chạy trên Ubuntu; Windows nên dùng WSL2 cho bộ ki�
 
 ## Bàn giao PostgreSQL ngày 01/12/2026
 
-Ứng viên Pilot 0.6 bổ sung nhập và kiểm tra BoQ theo dự án. Xem [bàn giao và bước tiếp theo](docs/handoff-2026-12-01.md) và [hướng dẫn thử BoQ](docs/pilot-0.6.md).
+Ứng viên Pilot 0.7 bổ sung tiến độ thi công, các mốc và quan hệ phụ thuộc, cùng biểu đồ so sánh với kế hoạch gốc. [Bàn giao Pilot 0.7](docs/handoff-pilot-0.7.md) · [Hướng dẫn thử tiến độ](docs/pilot-0.7.md)
+
+Pilot 0.6 bổ sung nhập và kiểm tra BoQ theo dự án. [Bàn giao Pilot 0.6](docs/handoff-2026-12-01.md) · [Hướng dẫn thử BoQ](docs/pilot-0.6.md)
 
 ## Bản pilot hiện tại
 

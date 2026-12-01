@@ -13,7 +13,7 @@ from uuid import UUID
 import psycopg
 
 from .material_requests import MaterialError, Scope, command, list_requests
-from . import boq, dossiers, project_files, tasks
+from . import boq, dossiers, project_files, schedule, tasks
 from .runtime_roles import RuntimeRoleError, connect_runtime
 
 STATIC = Path(__file__).with_name("static")
@@ -24,6 +24,7 @@ MAX_DOSSIER_BODY = 65536
 ROOT = r"/api/workspaces/([^/]+)/projects/([^/]+)/materials"
 TASKS = r"/api/workspaces/([^/]+)/projects/([^/]+)/tasks(?:/([^/]+))?"
 BOQ = r"/api/workspaces/([^/]+)/projects/([^/]+)/boq(?:/(preview|imports/[^/]+|[1-9][0-9]{0,9}))?"
+SCHEDULE = r"/api/workspaces/([^/]+)/projects/([^/]+)/schedule(?:/(commands/[^/]+|[1-9][0-9]{0,9}))?"
 DOSSIERS = r"/api/workspaces/([^/]+)/projects/([^/]+)/dossiers(?:/([^/]+))?"
 DOSSIER_FILES = r"/api/workspaces/([^/]+)/projects/([^/]+)/dossiers/([^/]+)/revisions/([^/]+)/files(?:/([^/]+))?"
 MESSAGES = {
@@ -120,6 +121,7 @@ class App:
             if len(path) > 300 or len(env.get("QUERY_STRING", "")) > 1024:
                 raise MaterialError(400, "URI too long")
             asset = {"/boq":("boq.html","text/html"), "/boq.js":("boq.js","text/javascript"),
+                     "/schedule":("schedule.html","text/html"), "/schedule.js":("schedule.js","text/javascript"),
                      "/tasks":("tasks.html","text/html"), "/tasks.js":("tasks.js","text/javascript"),
                      "/dossiers":("dossiers.html","text/html"), "/dossiers.js":("dossiers.js","text/javascript"),
                      "/":("index.html","text/html"), "/app.js":("app.js","text/javascript"),
@@ -209,6 +211,7 @@ class App:
         query = env.get("QUERY_STRING","")
         dossier_match = re.fullmatch(DOSSIERS,path)
         boq_match = re.fullmatch(BOQ, path)
+        schedule_match = re.fullmatch(SCHEDULE, path)
         file_match = re.fullmatch(DOSSIER_FILES,path)
         if query and path != "/api/projects" and not re.fullmatch(ROOT + r"(?:/[^/]+)?", path) and not re.fullmatch(TASKS,path) and not dossier_match and not boq_match:
             raise MaterialError(400,"Unexpected query")
@@ -222,6 +225,9 @@ class App:
             if query:
                 raise MaterialError(400, "Unexpected query")
             boq_record = body(env, maximum=256 * 1024)
+        schedule_record = None
+        if schedule_match and method == "POST" and schedule_match[3] is None:
+            schedule_record = body(env, maximum=schedule.MAX_BODY)
         with self.connection() as db:
             if path == "/api/session" and method == "POST":
                 return self.login(db,env)
@@ -256,6 +262,11 @@ class App:
                 if expected_account is not None and expected_account != str(identity["id"]):
                     raise MaterialError(403, "BoQ page account changed")
                 return self.boq_api(db, identity, method, boq_match, query, boq_record)
+            elif schedule_match:
+                expected_account = env.get("HTTP_X_CRM_ACCOUNT")
+                if expected_account is not None and expected_account != str(identity["id"]):
+                    raise MaterialError(403, "Schedule page account changed")
+                return self.schedule_api(db, identity, method, schedule_match, schedule_record)
             elif dossier_match or file_match:
                 expected_account = env.get("HTTP_X_CRM_ACCOUNT")
                 if expected_account is not None and expected_account != str(identity["id"]):
@@ -366,6 +377,19 @@ class App:
             result.update(account_id=identity["id"], account_name=identity["display_name"])
         after = result["after"]
         result["after"] = self.cursor(binding, anchor=after.to_bytes(4, "big") if after else None)
+        return 200, result, []
+
+    def schedule_api(self, db, identity, method, match, record):
+        scope = Scope(uuid(match[1]), uuid(match[2]), identity["id"])
+        if record is not None:
+            return 201, schedule.change(db, scope, record), []
+        if method != "GET":
+            raise MaterialError(405, "Unsupported")
+        route = match[3]
+        if route and route.startswith("commands/"):
+            return 200, schedule.command_status(db, scope, uuid(route.split("/")[1])), []
+        result = schedule.read(db, scope, int(route) if route else None)
+        result.update(account_id=identity["id"], account_name=identity["display_name"])
         return 200, result, []
 
     def dossier_api(self, db, identity, method, match, query, record):

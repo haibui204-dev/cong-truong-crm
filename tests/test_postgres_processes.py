@@ -21,7 +21,7 @@ from foundation.seed_browser import seed
 from postgres_fixture import PostgresFixture
 
 
-class ProcessTests(unittest.TestCase):
+class LoopbackProcessFixture:
     def start_process(self, fixture, key, *, object_root=None):
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
@@ -53,6 +53,8 @@ class ProcessTests(unittest.TestCase):
             proc.kill()
         proc.wait(timeout=10)
 
+
+class ProcessTests(LoopbackProcessFixture, unittest.TestCase):
     def test_file_body_bound_and_shared_object_across_independent_launchers(self):
         fixture = PostgresFixture(self, create_schema=False)
         author, _, _ = seed(fixture.owner, fixture.schema)

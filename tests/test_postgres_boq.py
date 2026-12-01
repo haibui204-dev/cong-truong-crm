@@ -656,7 +656,8 @@ class BoqUpgradeTests(BrowserFixture):
         self.assertEqual(before, snapshot())
         after = owner.execute("SELECT * FROM schema_migrations ORDER BY name").fetchall()
         self.assertEqual(applied, after[:6])
-        self.assertEqual(["007_work_breakdown_boq.sql"], [row["name"] for row in after[6:]])
+        self.assertEqual(["007_work_breakdown_boq.sql", "008_construction_schedule.sql"],
+                         [row["name"] for row in after[6:]])
         fixture.migrate()
         fixture.configure()
         validate_runtime(runtime, fixture.schema)
