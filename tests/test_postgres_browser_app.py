@@ -34,10 +34,14 @@ class BrowserFixture(unittest.TestCase):
         self.author,self.manager,self.outsider = seed(self.db,schema)
         self.fixture.configure()
         self.runtime=self.fixture.runtime()
-        app = App(self.fixture.runtime_dsn,schema,"http://127.0.0.1:8765",key)
+        options = self.app_options()
+        app = App(self.fixture.runtime_dsn,schema,"http://127.0.0.1:8765",key,**options)
         self.primary = self.start(app)
-        self.replica = self.start(App(self.fixture.runtime_dsn,schema,"http://127.0.0.1:8765",key))
+        self.replica = self.start(App(self.fixture.runtime_dsn,schema,"http://127.0.0.1:8765",key,**options))
         self.path = f"/api/workspaces/{self.author['workspace']}/projects/{self.author['project']}/materials"
+
+    def app_options(self):
+        return {}
 
     def start(self, app):
         server = create_server(app, host="127.0.0.1",port=0,threads=4)

@@ -28,7 +28,8 @@ INSERT_COLUMNS = {
     "material_commands": ("workspace_id", "project_id", "actor_id", "key", "fingerprint", "request_id", "version"),
     "sandbox_sessions": ("account_id", "token_hash", "expires_at"),
     "technical_dossiers": ("workspace_id", "project_id", "id", "author_id", "title", "category", "due", "state", "version", "revision"),
-    "technical_revisions": ("workspace_id", "project_id", "dossier_id", "revision", "reference", "scope", "evidence"),
+    "technical_revisions": ("workspace_id", "project_id", "dossier_id", "revision", "reference", "scope", "evidence",
+                            "file_id", "file_name", "file_media_type", "file_size", "file_sha256"),
     "technical_events": ("workspace_id", "project_id", "dossier_id", "version", "revision", "author_id", "actor_id",
                          "previous_state", "state", "policy_version", "reason", "command_key", "fingerprint"),
 }

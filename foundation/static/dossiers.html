@@ -49,6 +49,10 @@
           <label>Phạm vi<textarea name="scope" maxlength="1500" required></textarea></label>
           <label>Minh chứng<textarea name="evidence" maxlength="1500" required aria-describedby="evidence-help"></textarea></label>
           <small id="evidence-help">Mô tả minh chứng giả lập bằng văn bản.</small>
+          <label>Tệp đính kèm (không bắt buộc)<input name="file" type="file" accept=".txt,.png,text/plain,image/png" aria-describedby="file-help"></label>
+          <small id="file-help">Chỉ dùng tệp giả lập. Chọn tệp văn bản UTF-8 (.txt) hoặc ảnh PNG (.png), tối đa 16 KB. Mỗi phiên bản có tệp riêng.</small>
+          <p id="retained-file" hidden></p>
+          <button id="remove-retained-file" type="button" hidden>Bỏ tệp đã giữ</button>
           <button class="primary" type="submit" id="submit">Trình hồ sơ</button>
         </form>
         <form id="review" hidden>

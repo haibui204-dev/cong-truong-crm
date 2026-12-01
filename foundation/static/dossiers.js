@@ -4,6 +4,7 @@ const $ = id => document.getElementById(id);
 const states = {submitted:"Chờ duyệt", returned:"Đã trả bổ sung", approved:"Đã duyệt"};
 const categories = {drawing:"Bản vẽ", inspection:"Kiểm tra hiện trường", acceptance:"Nghiệm thu", handover:"Bàn giao"};
 const actionStates = {submit:"submitted", resubmit:"submitted", return:"returned", approve:"approved"};
+const maxFileBytes = 16384;
 const revisionFields = ["reference","scope","evidence"];
 const uuid = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 const uuidPattern = new RegExp("^"+uuid+"$");
@@ -15,7 +16,7 @@ const fields = $("editor").elements;
 const reviewFields = $("review").elements;
 
 let selected = null, listAfter = null, historyAfter = null;
-let accountId = null, operation = null, dirty = false, busy = false;
+let accountId = null, operation = null, dirty = false, busy = false, retainedFile = null;
 
 function notice(message = "") {
   $("notice").textContent = message;
@@ -79,6 +80,10 @@ function accessDenied(error) {
 function clearPrivate() {
   accountId = selected = listAfter = historyAfter = operation = null;
   dirty = false;
+  retainedFile = null;
+  $("retained-file").replaceChildren();
+  $("retained-file").hidden = true;
+  $("remove-retained-file").hidden = true;
   $("workspace").hidden = true;
   $("record-view").value = "mine";
   $("editor").reset();
@@ -192,6 +197,51 @@ async function loadList(append = false) {
   renderList(await api(listUrl(append ? listAfter : null)), append);
 }
 
+
+async function downloadFile(dossier, revision, file) {
+  const url = base+"/"+encodeURIComponent(dossier)+"/revisions/"+encodeURIComponent(revision)+"/files/"+encodeURIComponent(file.id);
+  let response;
+  try { response = await fetch(url, {headers:{"X-CRM-Account":accountId}, cache:"no-store", signal:AbortSignal.timeout(9000)}); }
+  catch { throw new Error("Không thể tải tệp. Hãy thử lại."); }
+  if (!response.ok) {
+    const problem = await response.json().catch(() => ({}));
+    throw Object.assign(new Error(problem.message || "Không thể tải tệp."), {status:response.status});
+  }
+  // Read at most the advertised limit, even if the server returns a bad response.
+  if (!response.body) throw new Error("Không thể đọc tệp. Hãy thử lại.");
+  const reader = response.body.getReader(), chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const {done, value} = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxFileBytes) { await reader.cancel(); throw new Error("Tệp vượt quá kích thước cho phép."); }
+      chunks.push(value);
+    }
+  } finally { reader.releaseLock(); }
+  if (total !== file.size) throw new Error("Tệp tải về không đầy đủ. Hãy thử lại.");
+  const urlObject = URL.createObjectURL(new Blob(chunks, {type:"application/octet-stream"}));
+  const link = document.createElement("a");
+  link.href = urlObject;
+  link.download = file.filename;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(urlObject), 1000);
+}
+
+async function encodeFile(file) {
+  if (!file) return null;
+  if (!file.size || file.size > maxFileBytes) throw new Error("Tệp phải có nội dung và không vượt quá 16 KB.");
+  const ext = file.name.toLowerCase().endsWith(".txt") ? "text/plain" : file.name.toLowerCase().endsWith(".png") ? "image/png" : null;
+  if (!ext) throw new Error("Chỉ hỗ trợ tệp .txt hoặc .png.");
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  let binary = "";
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return {filename:file.name, media_type:ext, content:btoa(binary)};
+}
+
 function renderHistory(row, append = false) {
   if (!append) $("events").replaceChildren();
   for (const revision of row.history) {
@@ -201,6 +251,16 @@ function renderHistory(row, append = false) {
     li.append(element("strong", "Bản "+revision.revision+" · "+revision.reference), submission,
       element("p", "Phạm vi: "+revision.scope), element("p", "Minh chứng: "+revision.evidence),
       element("p", "Phiên bản quy trình duyệt: "+revision.policy_version));
+    if (revision.file) {
+      const file = revision.file;
+      const attachment = element("p", "Tệp đính kèm: "+file.filename+" · "+file.size+" byte ");
+      const button = element("button", "Tải xuống");
+      button.type = "button";
+      button.setAttribute("aria-label", "Tải xuống "+file.filename+" của bản "+revision.revision);
+      button.onclick = () => void work(() => downloadFile(row.id, revision.revision, file));
+      attachment.append(button);
+      li.append(attachment);
+    } else li.append(element("p", "Không có tệp đính kèm."));
     if (revision.outcome) {
       const decision = element("p", states[revision.outcome]+" · "+revision.reviewer+" · ");
       decision.append(time(revision.decided_at));
@@ -229,6 +289,10 @@ function showDetail(row) {
 }
 
 function setForms() {
+  retainedFile = null;
+  $("retained-file").replaceChildren();
+  $("retained-file").hidden = true;
+  $("remove-retained-file").hidden = true;
   $("editor").reset();
   $("review").reset();
   dirty = false;
@@ -286,6 +350,7 @@ function renderConflictDraft() {
   const heading = data.dossier ? "Nội dung đã nhập cho bản "+revision : "Nội dung đã nhập";
   const draft = $("draft-summary");
   draft.replaceChildren(element("h3", heading));
+  if (data.file) draft.append(element("p", "Tệp đính kèm: "+data.file.filename));
   if (data.reason !== undefined) draft.append(element("p", "Ý kiến: "+data.reason));
   if (data.title !== undefined) {
     draft.append(element("p", data.title+" · "+categories[data.category]+" · Hạn "+data.due));
@@ -371,8 +436,16 @@ $("editor").onsubmit = event => {
   const action = selected ? "resubmit" : "submit";
   if (busy || operation || event.currentTarget.hidden || (selected && !selected.actions.includes(action))) return;
   const data = Object.fromEntries(new FormData(event.currentTarget));
+  const file = data.file;
+  delete data.file;
   if (selected) Object.assign(data, {dossier:selected.id,version:selected.version});
-  begin({...data,action});
+  void work(async () => {
+    const encoded = file?.name ? await encodeFile(file) : retainedFile;
+    if (encoded) data.file = encoded;
+    operation = {phase:"sending", data:Object.freeze({...data,action,key:crypto.randomUUID()}),
+      revision:selected?.revision || 0, wasUnknown:false};
+    await send();
+  });
 };
 
 $("review").onsubmit = event => {
@@ -380,6 +453,21 @@ $("review").onsubmit = event => {
   const action = event.submitter?.value;
   if (busy || operation || event.currentTarget.hidden || !selected?.actions.includes(action)) return;
   begin({action,dossier:selected.id,version:selected.version,reason:reviewFields.reason.value});
+};
+
+$("remove-retained-file").onclick = () => {
+  retainedFile = null;
+  $("retained-file").replaceChildren();
+  $("retained-file").hidden = true;
+  $("remove-retained-file").hidden = true;
+  fields.file.focus();
+};
+
+fields.file.onchange = () => {
+  retainedFile = null;
+  $("retained-file").replaceChildren();
+  $("retained-file").hidden = true;
+  $("remove-retained-file").hidden = true;
 };
 
 for (const form of [$("editor"),$("review")]) {
@@ -423,6 +511,12 @@ $("apply").onclick = () => {
   setForms();
   if (data.action === "resubmit") {
     for (const name of revisionFields) fields[name].value = data[name];
+    retainedFile = data.file || null;
+    if (retainedFile) {
+      $("retained-file").textContent = "Tệp đã giữ: "+retainedFile.filename+". Chọn tệp khác để thay thế.";
+      $("retained-file").hidden = false;
+      $("remove-retained-file").hidden = false;
+    }
   } else {
     reviewFields.reason.value = data.reason;
   }

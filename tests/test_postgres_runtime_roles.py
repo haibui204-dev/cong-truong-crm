@@ -15,6 +15,7 @@ from psycopg import sql
 from psycopg.rows import dict_row
 
 from foundation.dossiers import change as change_dossier
+from foundation.dossiers import detail as dossier_detail
 from foundation.material_requests import MaterialError, Scope, command, list_requests
 from foundation.migrate import MIGRATIONS
 from foundation.runtime_roles import RuntimeRoleError, connect_runtime, validate_runtime
@@ -100,6 +101,8 @@ class RuntimeRoleTests(unittest.TestCase):
             "UPDATE technical_dossiers SET title=title WHERE false",
             "UPDATE technical_dossiers SET policy_version=policy_version WHERE false",
             "UPDATE technical_revisions SET reference=reference WHERE false",
+            "UPDATE technical_revisions SET file_id=file_id WHERE false",
+            "UPDATE technical_revisions SET file_sha256=file_sha256 WHERE false",
             "UPDATE technical_events SET reason=reason WHERE false",
         ]
         for table in ("material_revisions","material_events","material_commands",
@@ -392,8 +395,8 @@ class RuntimeRoleTests(unittest.TestCase):
                 self.assertEqual(fixture.runtime_role,runtime.info.user)
                 if previous_version == 4:
                     applied = fixture.owner.execute("SELECT * FROM schema_migrations ORDER BY name").fetchall()
-                    self.assertEqual(prior_migrations, applied[:-1])
-                    self.assertEqual("005_technical_dossiers.sql", applied[-1]["name"])
+                    self.assertEqual(prior_migrations, applied[:previous_version])
+                    self.assertEqual("005_technical_dossiers.sql", applied[previous_version]["name"])
                     for scope, payload, receipt, _ in task_commands:
                         self.assertEqual(receipt, change_task(runtime, scope, payload))
                     dossier = change_dossier(runtime, author, dict(
@@ -409,6 +412,59 @@ class RuntimeRoleTests(unittest.TestCase):
                 fixture.configure()
                 validate_runtime(runtime,fixture.schema)
                 self.assertEqual(before,historical_snapshot(fixture.owner))
+
+    def test_populated_dossier_upgrade_preserves_history_and_receipts(self):
+        fixture = PostgresFixture(self)
+        with TemporaryDirectory() as directory:
+            for path in MIGRATIONS.glob("00[1-5]_*.sql"):
+                copy(path, directory)
+            fixture.migrate(Path(directory))
+        author, manager, _ = historical_material(fixture.owner)
+        owner = fixture.owner
+        target = (author.workspace, author.project, uuid4())
+        submission = dict(action="submit", key=str(uuid4()), title="Hồ sơ trước nâng cấp", category="drawing",
+                          due="2026-12-02", reference="MAU-UPGRADE", scope="Tầng 1", evidence="Minh chứng gốc")
+        returned = dict(action="return", key=str(uuid4()), dossier=str(target[2]), version=1, reason="Bổ sung ảnh")
+        commands = ((author, submission, 1, None, "submitted"), (manager, returned, 2, "submitted", "returned"))
+        with owner.transaction():
+            owner.execute("""INSERT INTO technical_dossiers
+                (workspace_id,project_id,id,author_id,title,category,due,state,version,revision)
+                VALUES (%s,%s,%s,%s,%s,'drawing','2026-12-02','submitted',1,1)""",
+                          (*target, author.actor, submission["title"]))
+            owner.execute("""INSERT INTO technical_revisions
+                (workspace_id,project_id,dossier_id,revision,reference,scope,evidence) VALUES (%s,%s,%s,1,%s,%s,%s)""",
+                          (*target, submission["reference"], submission["scope"], submission["evidence"]))
+            for scope, command_data, version, previous, state in commands:
+                key = command_data["key"]
+                canonical = json.dumps({name: value for name, value in command_data.items() if name != "key"},
+                                       ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                if previous is not None:
+                    owner.execute("""UPDATE technical_dossiers SET state=%s,version=%s
+                        WHERE (workspace_id,project_id,id)=(%s,%s,%s)""", (state, version, *target))
+                owner.execute("""INSERT INTO technical_events
+                    (workspace_id,project_id,dossier_id,version,revision,author_id,actor_id,previous_state,state,
+                     policy_version,reason,command_key,fingerprint) VALUES (%s,%s,%s,%s,1,%s,%s,%s,%s,1,%s,%s,%s)""",
+                              (*target, version, author.actor, scope.actor, previous, state, command_data.get("reason"),
+                               key, sha256(canonical.encode()).digest()))
+
+        before = owner.execute("SELECT * FROM technical_events ORDER BY version").fetchall()
+        migrations = owner.execute("SELECT * FROM schema_migrations ORDER BY name").fetchall()
+        self.assertEqual([1, 2, 3, 4, 5], [int(row["name"][:3]) for row in migrations])
+        fixture.migrate()
+        fixture.configure()
+        runtime = fixture.runtime()
+        self.assertEqual(fixture.runtime_role, runtime.info.user)
+        self.assertEqual(migrations, owner.execute("SELECT * FROM schema_migrations ORDER BY name LIMIT 5").fetchall())
+        for scope, command_data, version, _, state in commands:
+            self.assertEqual(dict(id=target[2], state=state, version=version, revision=1),
+                             change_dossier(runtime, scope, command_data))
+        detail = dossier_detail(runtime, author, target[2])
+        self.assertIsNone(detail["file"])
+        self.assertEqual(1, len(detail["history"]))
+        historical = detail["history"][0]
+        self.assertEqual((1, "returned", "Bổ sung ảnh", "Minh chứng gốc", None),
+                         tuple(historical[field] for field in ("revision", "outcome", "reason", "evidence", "file")))
+        self.assertEqual(before, owner.execute("SELECT * FROM technical_events ORDER BY version").fetchall())
 
 
 if __name__=="__main__":

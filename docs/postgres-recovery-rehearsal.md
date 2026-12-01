@@ -1,19 +1,20 @@
 # PostgreSQL logical recovery rehearsal · synthetic only
 
-This adds an isolated recovery gate to the [restricted PostgreSQL pilot](postgres-runtime-roles.md) and the [production capacity plan](production-capacity-plan.md). It does not change the running application, accept data imports, or provide a production restore command.
+This isolated recovery gate covers the [restricted PostgreSQL pilot](postgres-runtime-roles.md) and the [Pilot 0.5 private attachment workflow](pilot-0.5.md). It uses new synthetic fixtures in disposable clusters.
 
-The [recovery workflow](../.github/workflows/postgres-recovery.yml) initializes two PostgreSQL 17 service containers and verifies they are distinct clusters before making fixtures. The source gets a synthetic material proposal with a return, revised exact-VND estimate and approval. One schema is backed up to a private, automatically removed local file. No archives, credentials, rows or tokens are uploaded as CI artifacts. The test then commits a change after the backup, and proves that change is not in the restored snapshot.
+The [recovery workflow](../.github/workflows/postgres-recovery.yml) initializes two PostgreSQL 17 service containers and verifies they are distinct clusters before making fixtures. The source gets a synthetic material proposal with a return, revised exact-VND estimate and approval, and a technical dossier with a text attachment and a PNG on successive revisions. With fixture writes paused, the test dumps one schema and copies its private object directory to a separate snapshot. Temporary snapshots are private and removed automatically. The test then submits another dossier with an attachment after the snapshot and verifies its absence from the recovery point.
 
-The destination starts with no copy of the schema. A new local migration owner and restricted app login are provisioned independently; the archive doesn't supply roles or runtime ACLs. The restore uses one PostgreSQL transaction, restores objects under the new owner and keeps the destination isolated. Before any application request goes to it, the test rebuilds the intended permissions, invalidates restored sessions and reapplies a known post-backup access revocation. In a real incident, reconcile revocations against an authoritative record independent of the backup. Do not simply accept the restored access state.
+The destination uses a newly initialized database and a separate private object root. A new local migration owner and restricted app login are provisioned independently. The restore uses one PostgreSQL transaction and assigns database objects to the new owner. The test copies the object snapshot into the destination root, checks the file inventory, permissions and SHA-256 digests, rebuilds runtime grants, invalidates restored sessions and reapplies known post-backup access changes before serving requests. Recovery depends on an authoritative record of access changes independent of the backup.
 
 ## Acceptance evidence
 
-- Exact migration records/checksums and domain state, including both VND revisions, audit actors and timestamps, original command fingerprints and receipts.
+- Exact migration records, checksums and domain state, including both VND revisions, dossier attachment metadata, audit actors and timestamps, original command fingerprints and receipts.
 - Restricted runtime identity and ownership of the restored membership helper. Direct runtime history modification remains denied.
 - Replay of all four original command keys returns exactly the original receipts, with no extra revision, event, request or command.
-- Old cookies fail, the reconciled disabled account cannot log in, and a fresh authorized request can read the recovered dossier through the WSGI app entry point.
-- A write made after the archive point is absent. Archive dump/restore durations describe only the tiny synthetic fixture.
+- Old cookies fail and the disabled account cannot sign in. A manager who can still sign in loses access to the restored dossier and linked files after a reconciled membership revocation.
+- A fresh authorized session downloads the original text and PNG from separate dossier revisions through the WSGI application. Each payload matches the source bytes. Requests for a missing object or an object with same-length corruption return a generic 503 with no file bytes.
+- The dossier and attachment created after the snapshot are absent. The recorded dump and restore durations describe the synthetic database fixture.
 
-This is logical restore, not physical backup, WAL replay, PITR, failover, production RPO/RTO, attachment recovery or financial-ledger reconciliation. There is no new deployment. Keep jobs or external side effects disabled on real restores until access, job deduplication, exact balances and private object contents have been reconciled against authoritative records. An operator must separately qualify those gates.
+The rehearsal covers a quiesced logical snapshot of PostgreSQL and local private files. Production recovery requires separate evidence for point-in-time recovery, retained object versions and keys, access and ledger reconciliation, failover, and recovery time and data-loss objectives. See the [production capacity plan](production-capacity-plan.md#7-recovery-change-safety-and-operational-ownership) for those gates.
 
 References: [PostgreSQL 17 pg_dump](https://www.postgresql.org/docs/17/app-pgdump.html) · [PostgreSQL 17 pg_restore](https://www.postgresql.org/docs/17/app-pgrestore.html).

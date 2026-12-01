@@ -5,7 +5,8 @@ from psycopg_pool import ConnectionPool
 import os
 from waitress import serve
 
-from .browser_app import App
+from .browser_app import App, MAX_DOSSIER_BODY
+from .project_files import ObjectStore
 from .runtime_roles import configure_schema, validate_runtime
 
 
@@ -18,8 +19,13 @@ def main():
     opts = parser.parse_args()
     if not 1024 <= opts.port <= 65535:
         parser.error("Choose an unprivileged TCP port")
+    object_root = os.environ.get("CRM_SANDBOX_OBJECT_ROOT")
+    try:
+        object_store = ObjectStore(object_root) if object_root else None
+    except ValueError as error:
+        parser.error(str(error))
     app = App(os.environ["CRM_RUNTIME_DSN"],opts.schema,f"http://127.0.0.1:{opts.port}",
-              bytes.fromhex(os.environ["CRM_SANDBOX_CURSOR_KEY"]))
+              bytes.fromhex(os.environ["CRM_SANDBOX_CURSOR_KEY"]), object_store=object_store)
     def configure(db):
         configure_schema(db, opts.schema)
         validate_runtime(db, opts.schema)
@@ -32,8 +38,9 @@ def main():
                         max_lifetime=300, open=False) as pool:
         pool.wait(timeout=8)
         app.connection = pool.connection
+        # Waitress rejects the configured size itself, while the JSON limit is inclusive.
         serve(app,host="127.0.0.1",port=opts.port,threads=4,connection_limit=24,
-              backlog=24,max_request_header_size=8192,max_request_body_size=32768,
+              backlog=24,max_request_header_size=8192,max_request_body_size=MAX_DOSSIER_BODY+1,
               channel_timeout=15,cleanup_interval=5,channel_request_lookahead=0)
 
 

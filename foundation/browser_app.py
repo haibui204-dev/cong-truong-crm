@@ -13,16 +13,18 @@ from uuid import UUID
 import psycopg
 
 from .material_requests import MaterialError, Scope, command, list_requests
-from . import dossiers, tasks
+from . import dossiers, project_files, tasks
 from .runtime_roles import RuntimeRoleError, connect_runtime
 
 STATIC = Path(__file__).with_name("static")
 COOKIE = "crm_sandbox"
 TTL = 3600
 MAX_BODY = 8192
+MAX_DOSSIER_BODY = 65536
 ROOT = r"/api/workspaces/([^/]+)/projects/([^/]+)/materials"
 TASKS = r"/api/workspaces/([^/]+)/projects/([^/]+)/tasks(?:/([^/]+))?"
 DOSSIERS = r"/api/workspaces/([^/]+)/projects/([^/]+)/dossiers(?:/([^/]+))?"
+DOSSIER_FILES = r"/api/workspaces/([^/]+)/projects/([^/]+)/dossiers/([^/]+)/revisions/([^/]+)/files(?:/([^/]+))?"
 MESSAGES = {
     400: "Kiểm tra lại dữ liệu nhập.",
     401: "Vui lòng đăng nhập bằng tài khoản thử nghiệm.",
@@ -71,8 +73,10 @@ def body(env, maximum=MAX_BODY):
     if size > maximum:
         raise MaterialError(413, "Too large")
     try:
-        record = json.loads(env["wsgi.input"].read(size).decode("utf-8"),
-                            object_pairs_hook=no_duplicate_fields)
+        raw = env["wsgi.input"].read(size)
+        if len(raw) != size:
+            raise ValueError
+        record = json.loads(raw.decode("utf-8"), object_pairs_hook=no_duplicate_fields)
         if not isinstance(record, dict):
             raise ValueError
         return record
@@ -87,13 +91,14 @@ def json_default(value):
 
 
 class App:
-    def __init__(self, dsn, schema, origin, cursor_key):
+    def __init__(self, dsn, schema, origin, cursor_key, *, object_store=None):
         if not re.fullmatch(r"crm_(?:sandbox|test)_[a-z0-9_]{1,40}", schema):
             raise ValueError("Use a dedicated synthetic schema")
         if not re.fullmatch(r"http://127\.0\.0\.1:[0-9]{1,5}", origin) or len(cursor_key) < 32:
             raise ValueError("Use an explicit loopback origin and shared signing key")
         self.dsn, self.schema = dsn, schema
         self.origin, self.host, self.cursor_key = origin, origin.removeprefix("http://"), cursor_key
+        self.object_store = object_store
 
     def connect(self):
         return connect_runtime(self.dsn, self.schema)
@@ -125,14 +130,19 @@ class App:
                     raise MaterialError(403, "Unexpected origin")
                 status, result, extra = self.api(env, method, path)
                 headers += extra
-                payload = json.dumps(result, ensure_ascii=False, default=json_default).encode()
+                if isinstance(result, bytes):
+                    payload, mime = result, None
+                else:
+                    payload = json.dumps(result, ensure_ascii=False, default=json_default).encode()
         except MaterialError as error:
             status = error.status
             payload = json.dumps({"message":MESSAGES[status]}, ensure_ascii=False).encode()
         except (RuntimeRoleError, psycopg.OperationalError, psycopg.errors.QueryCanceled, psycopg.errors.LockNotAvailable):
             status = 503
             payload = json.dumps({"message":MESSAGES[status]}, ensure_ascii=False).encode()
-        respond(f"{status} {STATUS[status]}", headers + [("Content-Type",mime),("Content-Length",str(len(payload)))])
+        if mime is not None:
+            headers.append(("Content-Type", mime))
+        respond(f"{status} {STATUS[status]}", headers + [("Content-Length",str(len(payload)))])
         return [payload]
 
     def token_hash(self, env):
@@ -193,13 +203,14 @@ class App:
     def api(self, env, method, path):
         query = env.get("QUERY_STRING","")
         dossier_match = re.fullmatch(DOSSIERS,path)
+        file_match = re.fullmatch(DOSSIER_FILES,path)
         if query and path != "/api/projects" and not re.fullmatch(ROOT + r"(?:/[^/]+)?", path) and not re.fullmatch(TASKS,path) and not dossier_match:
             raise MaterialError(400,"Unexpected query")
         dossier_record = None
         if dossier_match and method == "POST" and dossier_match[3] is None:
             if query:
                 raise MaterialError(400,"Unexpected query")
-            dossier_record = body(env, maximum=32768)
+            dossier_record = body(env, maximum=MAX_DOSSIER_BODY)
         with self.connection() as db:
             if path == "/api/session" and method == "POST":
                 return self.login(db,env)
@@ -229,10 +240,12 @@ class App:
                     WHERE m.account_id=%s""" + where + " ORDER BY p.workspace_id,p.id LIMIT 51",args).fetchall()
                 next_key = rows[49]["workspace_id"].bytes + rows[49]["id"].bytes if len(rows)>50 else None
                 result = {"items":rows[:50],"after":self.cursor(f"projects/{identity['id']}/50/",anchor=next_key)}
-            elif dossier_match:
+            elif dossier_match or file_match:
                 expected_account = env.get("HTTP_X_CRM_ACCOUNT")
                 if expected_account is not None and expected_account != str(identity["id"]):
                     raise MaterialError(403, "Dossier page account changed")
+                if file_match:
+                    return self.dossier_file_api(db, identity, method, file_match)
                 return self.dossier_api(db, identity, method, dossier_match, query, dossier_record)
             elif match := re.fullmatch(TASKS,path):
                 scope = Scope(uuid(match[1]),uuid(match[2]),identity["id"])
@@ -303,7 +316,7 @@ class App:
     def dossier_api(self, db, identity, method, match, query, record):
         scope = Scope(uuid(match[1]),uuid(match[2]),identity["id"])
         if record is not None:
-            receipt = dossiers.change(db, scope, record)
+            receipt = dossiers.change(db, scope, record, object_store=self.object_store)
             return (201 if record["action"] == "submit" else 200), receipt, []
         if method != "GET":
             raise MaterialError(405,"Unsupported")
@@ -340,6 +353,22 @@ class App:
             result["account_id"] = identity["id"]
             result["account_name"] = identity["display_name"]
         return 200,result,[]
+
+    def dossier_file_api(self, db, identity, method, match):
+        if method != "GET":
+            raise MaterialError(405, "Unsupported")
+        if not re.fullmatch(r"[1-9][0-9]{0,9}", match[4]):
+            raise MaterialError(400, "Invalid revision")
+        scope = Scope(uuid(match[1]), uuid(match[2]), identity["id"])
+        file_id = uuid(match[5]) if match[5] is not None else None
+        result = dossiers.revision_files(db, scope, uuid(match[3]), int(match[4]), file_id,
+                                         object_store=self.object_store)
+        if file_id is None:
+            return 200, result, []
+        metadata, content = result
+        return 200, content, [("Content-Type", metadata["media_type"]),
+                              ("Content-Disposition", project_files.attachment_header(metadata)),
+                              ("Cross-Origin-Resource-Policy", "same-origin")]
 
     def execute(self, db, scope, env):
         record = body(env)

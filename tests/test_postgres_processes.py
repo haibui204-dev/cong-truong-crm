@@ -1,4 +1,5 @@
 """Exercise the shipped loopback launcher in independent processes with synthetic data."""
+from base64 import b64encode
 from concurrent.futures import ThreadPoolExecutor
 from http.client import RemoteDisconnected
 from math import ceil
@@ -8,25 +9,30 @@ import os
 import socket
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import time
 import unittest
 from urllib.error import HTTPError, URLError
 from urllib.request import build_opener, HTTPCookieProcessor, Request
 from uuid import uuid4
 
+from foundation.browser_app import MAX_DOSSIER_BODY
 from foundation.seed_browser import seed
 from postgres_fixture import PostgresFixture
 
 
 class ProcessTests(unittest.TestCase):
-    def start_process(self, fixture, key):
+    def start_process(self, fixture, key, *, object_root=None):
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
         base = f"http://127.0.0.1:{port}"
         env = os.environ.copy()
         env.pop("CRM_TEST_ADMIN_DSN", None)
+        env.pop("CRM_SANDBOX_OBJECT_ROOT", None)
         env.update(CRM_RUNTIME_DSN=fixture.runtime_dsn, CRM_SANDBOX_CURSOR_KEY=key)
+        if object_root is not None:
+            env["CRM_SANDBOX_OBJECT_ROOT"] = object_root
         proc = subprocess.Popen([sys.executable, "-m", "foundation.run_browser", "--port",
                                  str(port), "--pool-size", "1", "--schema", fixture.schema], env=env)
         self.addCleanup(self.stop_process, proc)
@@ -46,6 +52,51 @@ class ProcessTests(unittest.TestCase):
         if proc.poll() is None:
             proc.kill()
         proc.wait(timeout=10)
+
+    def test_file_body_bound_and_shared_object_across_independent_launchers(self):
+        fixture = PostgresFixture(self, create_schema=False)
+        author, _, _ = seed(fixture.owner, fixture.schema)
+        fixture.configure()
+        root = self.enterContext(TemporaryDirectory())
+        key = os.urandom(32).hex()
+        primary, first = self.start_process(fixture, key, object_root=root)
+        _, replica = self.start_process(fixture, key, object_root=root)
+        client = build_opener(HTTPCookieProcessor(CookieJar()))
+        dossier_path = f"/api/workspaces/{author['workspace']}/projects/{author['project']}/dossiers"
+
+        def post(base, route, body):
+            request = Request(base + route, data=body, headers={"Origin": base, "Content-Type": "application/json"})
+            try:
+                return client.open(request, timeout=8)
+            except HTTPError as error:
+                return error
+
+        credentials = json.dumps(dict(login=author["login"], password=author["password"])).encode()
+        with post(first, "/api/session", credentials) as session:
+            self.assertEqual(200, session.status)
+        content = "Nội dung giả lập\n".encode()
+        command = json.dumps(dict(action="submit", key=str(uuid4()), title="Hồ sơ hai tiến trình", category="drawing",
+                                  due="2026-12-02", reference="MAU-TEP01", scope="Tầng 1", evidence="Bản giả lập",
+                                  file=dict(filename="minh-chung.txt", media_type="text/plain",
+                                            content=b64encode(content).decode()))).encode()
+        at_limit = command.ljust(MAX_DOSSIER_BODY, b" ")
+        with post(first, dossier_path, at_limit + b" ") as too_large:
+            self.assertEqual(413, too_large.status)
+        with post(first, dossier_path, at_limit) as created:
+            self.assertEqual(201, created.status, created.read() if created.status != 201 else None)
+            record = json.load(created)
+        self.stop_process(primary)
+
+        with post(replica, dossier_path, command) as replayed:
+            self.assertEqual(201, replayed.status)
+            self.assertEqual(record, json.load(replayed))
+        files_url = f"{replica}{dossier_path}/{record['id']}/revisions/{record['revision']}/files"
+        with client.open(files_url, timeout=8) as response:
+            self.assertEqual(200, response.status)
+            [item] = json.load(response)["items"]
+        with client.open(files_url + "/" + item["id"], timeout=8) as response:
+            self.assertEqual(200, response.status)
+            self.assertEqual(content, response.read())
 
     def test_process_loss_and_bounded_admission(self):
         fixture = PostgresFixture(self, create_schema=False)

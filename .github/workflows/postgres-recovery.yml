@@ -37,7 +37,7 @@ jobs:
           python3 --version
           python3 -m venv "$RUNNER_TEMP/crm-recovery"
           "$RUNNER_TEMP/crm-recovery/bin/pip" install -r foundation/browser-requirements.txt
-      - name: Restore synthetic business data into an independently initialized cluster
+      - name: Restore synthetic business data and private files into a clean target
         env:
           CRM_RECOVERY_SOURCE_CONTAINER: ${{ job.services.source.id }}
           CRM_RECOVERY_TARGET_CONTAINER: ${{ job.services.target.id }}

@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 from psycopg.pq import TransactionStatus
 from psycopg.rows import dict_row
 
+from . import project_files
 from .material_requests import MaterialError, _membership, _short
 from .tasks import identifier
 
@@ -39,7 +40,10 @@ def _draft(record):
     action = record.get("action")
     if not isinstance(action, str) or action not in COMMAND_FIELDS:
         raise MaterialError(400, "Unknown dossier action")
-    if set(record) != COMMAND_FIELDS[action] | {"action", "key"}:
+    fields = COMMAND_FIELDS[action] | {"action", "key"}
+    if "file" in record and action in ("submit", "resubmit"):
+        fields.add("file")
+    if set(record) != fields:
         raise MaterialError(400, "Unexpected dossier command fields")
     text = {name: _short(record[name], limit) for name, limit in TEXT_LIMITS.items() if name in record}
     draft = {**record, **text}
@@ -73,11 +77,15 @@ def _current(cur, scope, role, dossier, action):
     return row
 
 
-def change(db, scope, record):
+def change(db, scope, record, *, object_store=None):
     draft = _draft(record)
     action = draft["action"]
     key = identifier(draft.pop("key"))
     dossier = uuid4() if action == "submit" else identifier(draft["dossier"])
+    attachment = project_files.upload(draft["file"]) if "file" in draft else None
+    if attachment:
+        draft["file"] = {"filename": attachment.filename, "media_type": attachment.media_type,
+                         "size": len(attachment.content), "sha256": attachment.digest.hex()}
     canonical = json.dumps(draft, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     fingerprint = sha256(canonical.encode()).digest()
     project = (scope.workspace, scope.project)
@@ -98,6 +106,9 @@ def change(db, scope, record):
             if receipt.pop("fingerprint") != fingerprint:
                 raise MaterialError(409, "Command key already used for different input")
             return receipt
+        if attachment and object_store is None:
+            raise MaterialError(503, "Private attachment store is unavailable")
+        file_id = uuid4() if attachment else None
 
         if current is None:
             author, previous, state, version, revision = scope.actor, None, "submitted", 1, 1
@@ -116,14 +127,23 @@ def change(db, scope, record):
             cur.execute("""UPDATE technical_dossiers SET state=%s,version=%s,revision=%s
                 WHERE workspace_id=%s AND project_id=%s AND id=%s""", (state, version, revision, *project, dossier))
         if state == "submitted":
-            cur.execute("""INSERT INTO technical_revisions (workspace_id,project_id,dossier_id,revision,reference,scope,evidence)
-                VALUES (%s,%s,%s,%s,%s,%s,%s)""",
-                        (*project, dossier, revision, draft["reference"], draft["scope"], draft["evidence"]))
-        return cur.execute("""INSERT INTO technical_events (workspace_id,project_id,dossier_id,version,revision,author_id,
+            link = ((file_id, attachment.filename, attachment.media_type, len(attachment.content), attachment.digest)
+                    if attachment else (None,) * 5)
+            cur.execute("""INSERT INTO technical_revisions (workspace_id,project_id,dossier_id,revision,reference,
+                scope,evidence,file_id,file_name,file_media_type,file_size,file_sha256)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                        (*project, dossier, revision, draft["reference"], draft["scope"], draft["evidence"], *link))
+        receipt = cur.execute("""INSERT INTO technical_events (workspace_id,project_id,dossier_id,version,revision,author_id,
             actor_id,previous_state,state,policy_version,reason,command_key,fingerprint)
             VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING dossier_id AS id,state,version,revision""",
-                           (*project, dossier, version, revision, author, scope.actor, previous, state, policy,
-                            draft.get("reason"), key, fingerprint)).fetchone()
+                              (*project, dossier, version, revision, author, scope.actor, previous, state, policy,
+                               draft.get("reason"), key, fingerprint)).fetchone()
+        if attachment:
+            # Check deferred SQL invariants before durably writing the small, local object.
+            # A commit of unknown outcome can leave an unlinked object for offline reconciliation.
+            cur.execute("SET CONSTRAINTS technical_current_event IMMEDIATE")
+            object_store.put(file_id, attachment.content)
+        return receipt
 
 
 def _project(cur, scope):
@@ -178,24 +198,28 @@ def detail(db, scope, dossier, *, before=None):
         role = _project(cur, scope)["role"]
         target = (scope.workspace, scope.project, dossier)
         row = cur.execute("""SELECT d.id,d.author_id,d.title,d.category,d.due,d.state,d.version,d.revision,d.policy_version,
-            r.reference,r.scope,r.evidence FROM technical_dossiers d JOIN technical_revisions r
+            r.reference,r.scope,r.evidence,r.file_id,r.file_name,r.file_media_type,r.file_size,r.file_sha256
+            FROM technical_dossiers d JOIN technical_revisions r
             ON (r.workspace_id,r.project_id,r.dossier_id,r.revision)=(d.workspace_id,d.project_id,d.id,d.revision)
             WHERE d.workspace_id=%s AND d.project_id=%s AND d.id=%s AND (d.author_id=%s OR %s='manager')""",
                           (*target, scope.actor, role)).fetchone()
         if row is None:
             raise MaterialError(404, "Unknown dossier")
         own = row.pop("author_id") == scope.actor
+        row["file"] = project_files.take_metadata(row)
         row["actions"] = []
         if own and row["state"] == "returned":
             row["actions"] = ["resubmit"]
         elif not own and role == "manager" and row["state"] == "submitted":
             row["actions"] = ["return", "approve"]
         revisions = cur.execute("""WITH page AS (
-                SELECT workspace_id,project_id,dossier_id,revision,reference,scope,evidence,submitted_at
+                SELECT workspace_id,project_id,dossier_id,revision,reference,scope,evidence,submitted_at,
+                    file_id,file_name,file_media_type,file_size,file_sha256
                 FROM technical_revisions WHERE workspace_id=%s AND project_id=%s AND dossier_id=%s AND revision<%s
                 ORDER BY revision DESC LIMIT %s
             )
             SELECT r.revision,r.reference,r.scope,r.evidence,r.submitted_at,s.policy_version,
+            r.file_id,r.file_name,r.file_media_type,r.file_size,r.file_sha256,
             e.state AS outcome,e.reason,e.occurred_at AS decided_at,
             CASE WHEN e.actor_id IS NOT NULL THEN COALESCE(c.display_name,'Tài khoản cũ') END AS reviewer
             FROM page r JOIN technical_events s
@@ -208,5 +232,32 @@ def detail(db, scope, dossier, *, before=None):
             ORDER BY r.revision DESC""",
                                 (*target, before if before is not None else 2**31, HISTORY_PAGE_SIZE + 1)).fetchall()
         row["history"] = revisions[:HISTORY_PAGE_SIZE]
+        for revision in row["history"]:
+            revision["file"] = project_files.take_metadata(revision)
         row["after"] = revisions[HISTORY_PAGE_SIZE - 1]["revision"] if len(revisions) > HISTORY_PAGE_SIZE else None
         return row
+
+
+def revision_files(db, scope, dossier, revision, file_id=None, *, object_store=None):
+    if (not isinstance(dossier, UUID) or type(revision) is not int or not 1 <= revision < 2**31
+            or (file_id is not None and not isinstance(file_id, UUID))):
+        raise MaterialError(400, "Invalid dossier revision or file")
+    _idle(db)
+    with db.transaction(), db.cursor(row_factory=dict_row) as cur:
+        role = _membership(cur, scope)
+        row = cur.execute("""SELECT r.file_id,r.file_name,r.file_media_type,r.file_size,r.file_sha256
+            FROM technical_revisions r JOIN technical_dossiers d
+            ON (r.workspace_id,r.project_id,r.dossier_id)=(d.workspace_id,d.project_id,d.id)
+            WHERE r.workspace_id=%s AND r.project_id=%s AND r.dossier_id=%s AND r.revision=%s
+            AND (d.author_id=%s OR %s='manager')""",
+                          (scope.workspace, scope.project, dossier, revision, scope.actor, role)).fetchone()
+        if row is None:
+            raise MaterialError(404, "Unknown dossier revision")
+        metadata = project_files.take_metadata(row)
+        if file_id is None:
+            return {"items": [metadata] if metadata else []}
+        if metadata is None or metadata["id"] != file_id:
+            raise MaterialError(404, "Unknown attachment")
+        if object_store is None:
+            raise MaterialError(503, "Private attachment store is unavailable")
+        return metadata, object_store.read(file_id, metadata["size"], metadata["sha256"])
