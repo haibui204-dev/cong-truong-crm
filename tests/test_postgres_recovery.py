@@ -575,7 +575,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(404, request(t_app, "GET", diary_path + "/2026-12-02", cookie=revoked_cookie)[0])
         self.assertEqual(404, request(t_app, "GET", diary_path + "/2026-12-03", cookie=cookie)[0])
         self.assertEqual((404,), request(t_app, "GET", diary_path + "/commands/" + diary_draft["key"],
-                                         cookie=manager_cookie)[:1])
+                                         cookie=target_cookies[m.actor])[:1])
         self.assertEqual((201, diary_saved), request(
             t_app, "POST", diary_path, diary_draft, cookie=cookie)[:2])
         self.assertEqual(404, request(t_app, "POST", diary_path, diary_draft, cookie=revoked_cookie)[0])
