@@ -1,0 +1,88 @@
+# Pilot 0.8 handoff · Daily field diary
+
+## Task and ownership
+
+- Register row 8, daily field diary, Pilot 0.8 rebuild. Kanban task `t_a04aac0f`.
+- Implementer: `c59-worker-a`. Independent reviewer: `c59-review`. Acceptance: `c59-lead` / project owner.
+- Base: `integration/production-foundation-20261129` @ `53dce912b5e7a780d3bc240c73b522de08ef13ae`.
+- Verified cumulative parent: `5e8a3c6553b2889f7ae87e86c4bb2892029a2a8f` (Pilot 0.7, PR #24), tree `71d0ff30e2c9df8d67cd92e7fcf0c1f573603efa`.
+- Candidate branch: `feat/pilot-0.8-daily-diary`, created locally from the verified head. The exact local head and tree are recorded on the Kanban card; no push or PR was made because publication is not yet authorized.
+
+## Purpose and fixture
+
+One scheduled, BoQ-linked task is recorded for two Vietnam business dates (`2026-12-02`, `2026-12-03`) by one crew. Each day stores work done, labor, materials and site conditions. The author saves and submits; a manager who is not the author approves; the manager can reopen an approved day; the author corrects it as revision 2 while revision 1 and its approval decision stay readable. Synthetic data only.
+
+## Changed files
+
+- `foundation/migrations/009_daily_field_diary.sql` (new) — five tables, immutability triggers, transition trigger, deferred completeness/pin trigger. Migrations 001–008 are unchanged.
+- `foundation/diary.py` (new) — bounded commands, idempotent receipts, Vietnam business date, pinned schedule/BoQ resolution, list/detail reads and history.
+- `foundation/browser_app.py` — `/diary` assets and `/api/.../diary` routing, list cursor, day detail, receipt endpoint, account binding.
+- `foundation/runtime_roles.py` — read/insert/update grants and the exact table contract for the five diary tables.
+- `foundation/static/diary.html`, `foundation/static/diary.js`, `foundation/static/style.css`, `foundation/static/index.html`, `foundation/static/app.js` — mobile-first Vietnamese diary page and project navigation.
+- `tests/test_postgres_diary.py` (new) — 10 API/domain tests including upgrade from populated 008.
+- `tests/test_postgres_diary_browser.py` (new) — 3 Chromium journeys at 1440×900 and 390×844.
+- `.github/workflows/postgres-foundation.yml` — runs both new suites.
+- `tests/README.md`, `docs/pilot-0.8.md` (new) — commands and workflow contract.
+- `tests/test_postgres_boq.py`, `tests/test_postgres_schedule.py` — updated migration-head assertions for 009.
+- `tests/test_postgres_recovery.py` — diary history is created, dumped, restored, re-authorized and checked for immutability; late diary writes must be absent.
+
+## Contracts and invariants
+
+- `diary_days` has one row per project and Vietnam business date, with `draft → submitted → approved → reopened`. Only the author saves/submits; only a non-author manager approves/reopens.
+- Each save inserts an immutable `diary_revisions` row with labor and material children. `approve`/`reopen` events bind to the revision they decided. Reopening never rewrites revision 1.
+- A day pins `schedule_revision`, `schedule_item_id`, `boq_version` and `boq_item_id` on revision 1. Corrections must keep those pins; the date must stay inside the pinned task window. Later schedule/BoQ revisions do not drift existing days.
+- Commands are idempotent per `(actor, command_key)`. A key reused with different input, a stale `base_revision`, or a stale review revision returns 409. Receipts are readable through `GET /diary/commands/{key}` by their actor only.
+- Bounds: body 64 KiB; 10 labor rows; 20 material rows; crew 100; work done 2000; note 500; temperature −10…60; hours 0.5…24; material quantity > 0 with at most three decimals; list page 50 default and 100 maximum.
+- PostgreSQL rejects updates/deletes on revisions, labor, materials and events, deletes of days, day updates without a matching event, incomplete revisions, changed pins and day/history divergence. Runtime roles have no DELETE and no mutable-column UPDATE beyond `diary_days(state, version, revision)`.
+
+## Environment actually used
+
+- Native Windows 10 (19045), MSYS bash; documented in `AGENTS.md` as not the full-QA OS.
+- Python 3.12.10 in an isolated venv at `D:/fastcons-work/venv-c07`.
+- PostgreSQL 17.7, disposable cluster at `127.0.0.1:55432`, database `crm_test`; no real data.
+- Node 24.19.0; Playwright 1.65.2 with Chromium headless shell; psycopg 3.3.4; waitress 3.0.2.
+
+## Verification evidence
+
+Run from the candidate checkout with `CRM_TEST_ADMIN_DSN=postgresql://crm_admin@127.0.0.1:55432/crm_test`:
+
+| Suite | Result |
+| --- | --- |
+| `test_postgres_material_requests.py` | 10 tests OK |
+| `test_postgres_runtime_roles.py` | 12 tests OK |
+| `test_postgres_browser_app.py` | 12 tests OK |
+| `test_postgres_dossiers.py` | 7 tests OK |
+| `test_postgres_project_files.py` | 9 errors — rejects non-POSIX object directories on native Windows |
+| `test_postgres_processes.py` | 2 run, 1 failure — loopback launcher exits on the same documented object-directory requirement |
+| `test_postgres_boq.py` | 13 run; 1 error from the same POSIX object directory and 1 pre-existing mobile Chromium assertion that also failed before this change |
+| `test_postgres_schedule.py` | 8 tests OK |
+| `test_postgres_schedule_browser.py` | 4 tests OK |
+| `test_postgres_diary.py` | 10 tests OK |
+| `test_postgres_diary_browser.py` | 3 tests OK |
+| Legacy `test_pilot_server.py` | 25 run, 1 failure — native-Windows backup file mode 0666 vs POSIX 0600 |
+| Legacy `test_pilot_reads.py` | 8 tests OK |
+| Legacy `test_payment_flow.py` | 3 tests OK |
+| `node --test tests/model.test.js tests/pilot_planning.test.js` | 7 pass |
+| `node --check pilot/ui.js` | OK |
+
+Restore rehearsal: `pg_dump --format=custom --schema=<synthetic>` then `pg_restore --single-transaction --no-owner --no-acl --role=<owner>` into a second disposable database. Restored diary read returned `approved`, revision 1, BoQ `MONG`, material `20.000`, three history events; refreshed grants passed `validate_runtime`; an owner rewrite of `diary_events` was rejected with `CheckViolation`.
+
+Migration checks: 009 applied cleanly as a non-superuser owner in a fresh schema; `test_postgres_diary.py::DiaryUpgradeTests` applies 001–008 with material and BoQ/schedule history, then 009, and confirms the old snapshots and receipts are unchanged.
+
+## Findings and repairs during implementation
+
+- Initial material validation accepted a zero quantity and produced a 500 instead of 400; added a positive minimum and explicit weather validation.
+- The detail endpoint originally omitted `diary_date`; fixed so the UI can label the selected day.
+- The UI pre-filled a blank labor row with worker/hour defaults and treated a default material unit as content; both produced avoidable 400s. Rows now require a trade or material name.
+- The historical-revision view re-showed the editor; controls now require `selected_revision === revision`.
+- Existing BoQ and schedule upgrade tests asserted the old migration head; updated to include 009.
+
+## CI, publication and blockers
+
+No CI run exists for this candidate and no PR was opened. Opening the draft PR is conditional on explicit owner publication authorization. Until then the branch stays local; the task worktree is `D:/fastcons-work/candidate-07`.
+
+Known limitations: the recovery suite cannot execute on this host because it requires Docker and two service containers; the local dump/restore rehearsal above covers the same diary path. Three foundation suites and the legacy backup assertion require the POSIX environment that `AGENTS.md` assigns to Ubuntu/WSL2; they were not weakened or skipped.
+
+## Next action
+
+Independent review by `c59-review`. The implementer will repair actionable findings and return the corrected head. After owner authorization: push the branch, open the draft PR against `integration/production-foundation-20261129`, confirm 3/3 CI, and update remote synthetic coverage from 7/30 to 8/30.

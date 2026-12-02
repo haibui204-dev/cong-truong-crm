@@ -1,6 +1,7 @@
 """Loopback-only WSGI adapter for the synthetic PostgreSQL slice."""
 from base64 import urlsafe_b64encode, urlsafe_b64decode
 from contextlib import closing
+from datetime import date
 from hashlib import scrypt, sha256
 from hmac import compare_digest, digest
 import json
@@ -13,7 +14,7 @@ from uuid import UUID
 import psycopg
 
 from .material_requests import MaterialError, Scope, command, list_requests
-from . import boq, dossiers, project_files, schedule, tasks
+from . import boq, diary, dossiers, project_files, schedule, tasks
 from .runtime_roles import RuntimeRoleError, connect_runtime
 
 STATIC = Path(__file__).with_name("static")
@@ -25,6 +26,7 @@ ROOT = r"/api/workspaces/([^/]+)/projects/([^/]+)/materials"
 TASKS = r"/api/workspaces/([^/]+)/projects/([^/]+)/tasks(?:/([^/]+))?"
 BOQ = r"/api/workspaces/([^/]+)/projects/([^/]+)/boq(?:/(preview|imports/[^/]+|[1-9][0-9]{0,9}))?"
 SCHEDULE = r"/api/workspaces/([^/]+)/projects/([^/]+)/schedule(?:/(commands/[^/]+|[1-9][0-9]{0,9}))?"
+DIARY = r"/api/workspaces/([^/]+)/projects/([^/]+)/diary(?:/(commands/[^/]+|[0-9]{4}-[0-9]{2}-[0-9]{2}))?"
 DOSSIERS = r"/api/workspaces/([^/]+)/projects/([^/]+)/dossiers(?:/([^/]+))?"
 DOSSIER_FILES = r"/api/workspaces/([^/]+)/projects/([^/]+)/dossiers/([^/]+)/revisions/([^/]+)/files(?:/([^/]+))?"
 MESSAGES = {
@@ -122,6 +124,7 @@ class App:
                 raise MaterialError(400, "URI too long")
             asset = {"/boq":("boq.html","text/html"), "/boq.js":("boq.js","text/javascript"),
                      "/schedule":("schedule.html","text/html"), "/schedule.js":("schedule.js","text/javascript"),
+                     "/diary":("diary.html","text/html"), "/diary.js":("diary.js","text/javascript"),
                      "/tasks":("tasks.html","text/html"), "/tasks.js":("tasks.js","text/javascript"),
                      "/dossiers":("dossiers.html","text/html"), "/dossiers.js":("dossiers.js","text/javascript"),
                      "/":("index.html","text/html"), "/app.js":("app.js","text/javascript"),
@@ -212,8 +215,9 @@ class App:
         dossier_match = re.fullmatch(DOSSIERS,path)
         boq_match = re.fullmatch(BOQ, path)
         schedule_match = re.fullmatch(SCHEDULE, path)
+        diary_match = re.fullmatch(DIARY, path)
         file_match = re.fullmatch(DOSSIER_FILES,path)
-        if query and path != "/api/projects" and not re.fullmatch(ROOT + r"(?:/[^/]+)?", path) and not re.fullmatch(TASKS,path) and not dossier_match and not boq_match:
+        if query and path != "/api/projects" and not re.fullmatch(ROOT + r"(?:/[^/]+)?", path) and not re.fullmatch(TASKS,path) and not dossier_match and not boq_match and not diary_match:
             raise MaterialError(400,"Unexpected query")
         dossier_record = None
         if dossier_match and method == "POST" and dossier_match[3] is None:
@@ -228,6 +232,11 @@ class App:
         schedule_record = None
         if schedule_match and method == "POST" and schedule_match[3] is None:
             schedule_record = body(env, maximum=schedule.MAX_BODY)
+        diary_record = None
+        if diary_match and method == "POST" and diary_match[3] is None:
+            if query:
+                raise MaterialError(400, "Unexpected query")
+            diary_record = body(env, maximum=diary.MAX_BODY)
         with self.connection() as db:
             if path == "/api/session" and method == "POST":
                 return self.login(db,env)
@@ -267,6 +276,11 @@ class App:
                 if expected_account is not None and expected_account != str(identity["id"]):
                     raise MaterialError(403, "Schedule page account changed")
                 return self.schedule_api(db, identity, method, schedule_match, schedule_record)
+            elif diary_match:
+                expected_account = env.get("HTTP_X_CRM_ACCOUNT")
+                if expected_account is not None and expected_account != str(identity["id"]):
+                    raise MaterialError(403, "Diary page account changed")
+                return self.diary_api(db, identity, method, diary_match, query, diary_record)
             elif dossier_match or file_match:
                 expected_account = env.get("HTTP_X_CRM_ACCOUNT")
                 if expected_account is not None and expected_account != str(identity["id"]):
@@ -389,6 +403,54 @@ class App:
         if route and route.startswith("commands/"):
             return 200, schedule.command_status(db, scope, uuid(route.split("/")[1])), []
         result = schedule.read(db, scope, int(route) if route else None)
+        result.update(account_id=identity["id"], account_name=identity["display_name"])
+        return 200, result, []
+
+    def diary_api(self, db, identity, method, match, query, record):
+        scope = Scope(uuid(match[1]), uuid(match[2]), identity["id"])
+        if record is not None:
+            receipt = diary.change(db, scope, record)
+            return (201 if record.get("action") == "save" else 200), receipt, []
+        if method != "GET":
+            raise MaterialError(405, "Unsupported")
+        route = match[3]
+        if route and route.startswith("commands/"):
+            if query:
+                raise MaterialError(400, "Unexpected query")
+            return 200, diary.command_status(db, scope, uuid(route.split("/")[1])), []
+        if route:
+            revision = None
+            if query:
+                try:
+                    fields = parse_qs(query, keep_blank_values=True, strict_parsing=True, max_num_fields=1)
+                except ValueError as error:
+                    raise MaterialError(400, "Invalid diary revision page") from error
+                size = fields.get("revision", [""])[0]
+                if set(fields) != {"revision"} or not re.fullmatch(r"[1-9][0-9]{0,9}", size):
+                    raise MaterialError(400, "Invalid diary revision page")
+                revision = int(size)
+            result = diary.read(db, scope, route, revision)
+        else:
+            try:
+                fields = parse_qs(query, keep_blank_values=True, strict_parsing=True, max_num_fields=2)
+                size = fields.get("limit", ["50"])[0]
+                if (set(fields) - {"limit", "after"} or any(len(v) != 1 for v in fields.values())
+                        or not re.fullmatch(r"[0-9]{1,3}", size) or not 1 <= int(size) <= 100):
+                    raise ValueError
+            except ValueError as error:
+                raise MaterialError(400, "Invalid diary page") from error
+            limit = int(size)
+            binding = f"diary/{scope.workspace}/{scope.project}/{scope.actor}/{limit}/"
+            after = None
+            if "after" in fields:
+                ordinal = int.from_bytes(self.cursor(binding, token=fields["after"][0], size=4), "big")
+                try:
+                    after = date.fromordinal(ordinal)
+                except ValueError as error:
+                    raise MaterialError(400, "Invalid diary page") from error
+            result = diary.read(db, scope, limit=limit, after=after)
+            result["after"] = (self.cursor(binding, anchor=result["after"].toordinal().to_bytes(4, "big"))
+                               if result["after"] else None)
         result.update(account_id=identity["id"], account_name=identity["display_name"])
         return 200, result, []
 

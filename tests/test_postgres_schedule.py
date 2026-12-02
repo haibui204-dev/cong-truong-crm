@@ -394,7 +394,8 @@ class ScheduleUpgradeTests(BrowserFixture):
         fixture.configure()
         after = db.execute("SELECT * FROM schema_migrations ORDER BY name").fetchall()
         self.assertEqual(old_migrations, after[:7])
-        self.assertEqual(["008_construction_schedule.sql"], [row["name"] for row in after[7:]])
+        self.assertEqual(["008_construction_schedule.sql", "009_daily_field_diary.sql"],
+                         [row["name"] for row in after[7:]])
         validate_runtime(fixture.runtime(), fixture.schema)
         self.primary = self.start(App(fixture.runtime_dsn, fixture.schema, "http://127.0.0.1:8765",
                                       token_bytes(32)))

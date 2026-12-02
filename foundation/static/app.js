@@ -110,6 +110,7 @@ async function setProject(path) {
   $("open-dossiers").href = "/dossiers?project="+encodeURIComponent(path || "");
   $("open-boq").href = "/boq?project="+encodeURIComponent(path || "");
   $("open-schedule").href = "/schedule?project="+encodeURIComponent(path || "");
+  $("open-diary").href = "/diary?project="+encodeURIComponent(path || "");
   $("record-view").value = "all";
   display(null);
   $("records").replaceChildren();

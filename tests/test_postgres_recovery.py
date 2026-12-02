@@ -91,6 +91,30 @@ def schedule_snapshot(db):
     }
 
 
+def diary_snapshot(db):
+    return {
+        "days": db.execute("SELECT * FROM diary_days ORDER BY workspace_id,project_id,diary_date").fetchall(),
+        "revisions": db.execute(
+            "SELECT * FROM diary_revisions ORDER BY workspace_id,project_id,diary_date,revision").fetchall(),
+        "labor": db.execute(
+            "SELECT * FROM diary_labor ORDER BY workspace_id,project_id,diary_date,revision,position").fetchall(),
+        "materials": db.execute(
+            "SELECT * FROM diary_materials ORDER BY workspace_id,project_id,diary_date,revision,position").fetchall(),
+        "events": db.execute(
+            "SELECT * FROM diary_events ORDER BY workspace_id,project_id,diary_date,version").fetchall(),
+    }
+
+
+def diary_payload(item_id, day, *, key=None, crew="Tổ móng khôi phục", work_done="Đổ bê tông khôi phục"):
+    return {
+        "action": "save", "key": str(key or uuid4()), "diary_date": day, "base_revision": 0,
+        "schedule_item_id": str(item_id), "crew": crew, "work_done": work_done,
+        "weather": "sunny", "temperature_c": 30, "conditions_note": "Điều kiện khôi phục",
+        "labor": [dict(trade="Thợ chính", workers=4, hours="8")],
+        "materials": [dict(name="Bê tông tươi", unit="m3", quantity="20.000")],
+    }
+
+
 def schedule_revision(base_revision, task, milestone, day):
     return dict(key=str(uuid4()), base_revision=base_revision, items=[
         dict(id=task, start_on="2026-12-01", finish_on=day),
@@ -403,9 +427,34 @@ class RecoveryTests(unittest.TestCase):
         schedule_before = schedule_snapshot(source.owner)
         self.assertEqual((2, 2, 4, 1), tuple(len(rows) for rows in schedule_before.values()))
 
+        diary_path = schedule_path.removesuffix("/schedule") + "/diary"
+        diary_draft = diary_payload(task, "2026-12-02")
+        status, diary_saved = request(s_app, "POST", diary_path, diary_draft, cookie=prior_cookie)
+        self.assertEqual(201, status, diary_saved)
+        self.assertEqual((1, 1, "draft"), (diary_saved["version"], diary_saved["revision"],
+                                           diary_saved["state"]))
+        status, diary_submitted = request(s_app, "POST", diary_path, {
+            "action": "submit", "key": str(uuid4()), "diary_date": "2026-12-02", "revision": 1,
+        }, cookie=prior_cookie)
+        self.assertEqual((200, "submitted"), (status, diary_submitted["state"]))
+        status, diary_approved = request(s_app, "POST", diary_path, {
+            "action": "approve", "key": str(uuid4()), "diary_date": "2026-12-02", "revision": 1,
+            "note": "Duyệt trước bản sao",
+        }, cookie=manager_cookie)
+        self.assertEqual((200, "approved"), (status, diary_approved["state"]))
+        status, diary_detail = request(s_app, "GET", diary_path + "/2026-12-02", cookie=prior_cookie)
+        self.assertEqual((200, "approved", 1, "A.01", "20.000"),
+                         (status, diary_detail["state"], diary_detail["revision"],
+                          diary_detail["revision_detail"]["boq_code"],
+                          diary_detail["materials"][0]["quantity"]))
+        diary_before = diary_snapshot(source.owner)
+        self.assertEqual((1, 1, 1, 1, 3), tuple(len(rows) for rows in diary_before.values()))
+        self.assertEqual(404, request(s_app, "GET", diary_path + "/2026-12-02",
+                                      cookie=source_cookies[outside["account"]])[0])
+
         before = historical_snapshot(source.owner)
         migration_records = source.owner.execute("SELECT * FROM schema_migrations ORDER BY name").fetchall()
-        self.assertEqual(8, len(migration_records))
+        self.assertEqual(9, len(migration_records))
         self.assertEqual([415_670_181, 415_670_183],
                          [row["estimate_vnd"] for row in before["material_revisions"]])
         self.assertEqual(200, request(s_app, "GET", "/api/session", cookie=prior_cookie)[0])
@@ -440,6 +489,9 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual((200, late_schedule_receipt), request(
                 s_app, "GET", f"{schedule_path}/commands/{late_schedule['key']}", cookie=manager_cookie)[:2])
             self.assertEqual((3, 2, 6, 1), tuple(len(rows) for rows in schedule_snapshot(source.owner).values()))
+            late_diary = diary_payload(task, "2026-12-03", crew="Ghi sau bản sao")
+            status, late_diary_receipt = request(s_app, "POST", diary_path, late_diary, cookie=prior_cookie)
+            self.assertEqual(201, status, late_diary_receipt)
             late_dossier = self.dossier_write(s_app, dossier_collection, prior_cookie, dict(
                 submission, action="submit", key=str(uuid4()), title="Bản vẽ sau bản sao", reference="MAU-LATE",
                 file=attachment("sau-ban-sao.txt", "text/plain", b"After the backup\n")))
@@ -493,6 +545,9 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(dossiers_before, dossier_snapshot(target.owner))
         self.assertEqual(boq_before, boq_snapshot(target.owner))
         self.assertEqual(schedule_before, schedule_snapshot(target.owner))
+        self.assertEqual(diary_before, diary_snapshot(target.owner))
+        self.assertIsNone(target.owner.execute(
+            "SELECT diary_date FROM diary_days WHERE diary_date='2026-12-03'").fetchone())
 
         t_app = App(target.runtime_dsn, target.schema, ORIGIN, token_bytes(32),
                     object_store=ObjectStore(target_objects))
@@ -500,6 +555,8 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(401, request(t_app, "GET", file_path, cookie=reviewer_cookie)[0])
         self.assertEqual(401, request(t_app, "GET", boq_path, cookie=prior_cookie)[0])
         self.assertEqual(401, request(t_app, "GET", schedule_path, cookie=prior_cookie)[0])
+        self.assertEqual(401, request(t_app, "GET", diary_path, cookie=prior_cookie)[0])
+        self.assertEqual(401, request(t_app, "GET", diary_path + "/2026-12-02", cookie=prior_cookie)[0])
         self.assertEqual(401, request(t_app, "POST", "/api/session", {
             "login": outside["login"], "password": outside["password"],
         })[0])
@@ -513,6 +570,15 @@ class RecoveryTests(unittest.TestCase):
                                 other_boq_paths, boq_commands, boq_details, late_boq)
         self.check_restored_schedule(t_app, schedule_path, cookie, target_cookies[m.actor], revoked_cookie,
                                      other_schedule_paths, schedule_commands, schedule_details, late_schedule)
+        self.assertEqual((200, diary_detail), request(
+            t_app, "GET", diary_path + "/2026-12-02", cookie=cookie)[:2])
+        self.assertEqual(404, request(t_app, "GET", diary_path + "/2026-12-02", cookie=revoked_cookie)[0])
+        self.assertEqual(404, request(t_app, "GET", diary_path + "/2026-12-03", cookie=cookie)[0])
+        self.assertEqual((404,), request(t_app, "GET", diary_path + "/commands/" + diary_draft["key"],
+                                         cookie=manager_cookie)[:1])
+        self.assertEqual((201, diary_saved), request(
+            t_app, "POST", diary_path, diary_draft, cookie=cookie)[:2])
+        self.assertEqual(404, request(t_app, "POST", diary_path, diary_draft, cookie=revoked_cookie)[0])
 
         tdb = target.runtime()
         for actor,payload,receipt in dossier_commands:
@@ -522,9 +588,14 @@ class RecoveryTests(unittest.TestCase):
         for statement in ("UPDATE technical_dossiers SET policy_version=policy_version",
                           "UPDATE technical_revisions SET evidence=evidence", "DELETE FROM technical_events",
                           "UPDATE boq_baselines SET total_vnd=total_vnd", "UPDATE boq_lines SET name=name",
-                          "DELETE FROM boq_work_items", "UPDATE schedule_revisions SET created_at=created_at",
+                          "DELETE FROM boq_work_items",                          "UPDATE schedule_revisions SET created_at=created_at",
                           "UPDATE schedule_items SET title=title", "UPDATE schedule_dates SET finish_on=finish_on",
-                          "DELETE FROM schedule_dependencies"):
+                          "DELETE FROM schedule_dependencies",
+                          "UPDATE diary_revisions SET crew=crew", "UPDATE diary_labor SET trade=trade",
+                          "UPDATE diary_materials SET name=name", "UPDATE diary_events SET reason=reason",
+                          "DELETE FROM diary_revisions", "DELETE FROM diary_labor",
+                          "DELETE FROM diary_materials", "DELETE FROM diary_events",
+                          "DELETE FROM diary_days"):
             for db, error in ((tdb, psycopg.errors.InsufficientPrivilege),
                               (target.owner, psycopg.errors.CheckViolation)):
                 with self.subTest(statement=statement, role=db.info.user):
@@ -534,6 +605,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(dossiers_before,dossier_snapshot(target.owner))
         self.assertEqual(boq_before, boq_snapshot(target.owner))
         self.assertEqual(schedule_before, schedule_snapshot(target.owner))
+        self.assertEqual(diary_before, diary_snapshot(target.owner))
         self.assertEqual(assigned,change_task(tdb,m,assignment))
         self.assertEqual(updated,change_task(tdb,a,update))
         self.assertEqual(2,target.owner.execute("SELECT count(*) AS n FROM task_events").fetchone()["n"])

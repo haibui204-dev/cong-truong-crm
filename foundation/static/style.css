@@ -73,3 +73,23 @@ li button[aria-current="true"] { background: #e1f3f4; border-color: #075d66; }
 .schedule fieldset { min-width: 0; border: 1px solid #cfdae0; border-radius: .5rem; display: grid; gap: .6rem; margin: .7rem 0; }
 .schedule fieldset input, .schedule fieldset select { width: 100%; }
 .schedule #edit-rows { min-width: 0; }
+.diary .diary-card, .diary #editor { margin-top: 1rem; }
+.diary .diary-fields { display: grid; grid-template-columns: repeat(auto-fit,minmax(13rem,1fr)); gap: .7rem; }
+.diary .diary-fields label, .diary #editor > label { min-width: 0; }
+.diary #editor fieldset { min-width: 0; border: 1px solid #cfdae0; border-radius: .5rem; display: grid; gap: .5rem; margin: .7rem 0; }
+.diary .repeat-rows { display: grid; gap: .5rem; }
+.diary .repeat-rows fieldset { grid-template-columns: repeat(auto-fit,minmax(8rem,1fr)); align-items: end; margin: 0; padding: .6rem; }
+.diary .repeat-rows fieldset input, .diary .repeat-rows fieldset select { width: 100%; min-width: 0; }
+.diary #day-content dl { display: grid; gap: .55rem; margin: 0 0 1rem; }
+.diary #day-content dt { font-weight: 650; }
+.diary #day-content dd { margin: .1rem 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.diary #day-content h3 { font-size: 1rem; margin: 1rem 0 .35rem; }
+.diary #day-content ul { list-style: disc; padding-left: 1.25rem; }
+.diary #history { padding-left: 1.3rem; }
+.diary #history li { border-top: 1px solid #cfdae0; padding-top: .45rem; overflow-wrap: anywhere; }
+.diary #history li p { margin: .25rem 0 0; white-space: pre-wrap; }
+.diary #day-pins { overflow-wrap: anywhere; }
+.diary #days li button { align-items: start; }
+.diary #days li button span:last-child { white-space: nowrap; color: #173f55; }
+.diary .hint { color: #4a5360; font-size: .9rem; }
+@media (max-width: 690px) { .diary .diary-fields, .diary .repeat-rows fieldset { grid-template-columns: 1fr; } }

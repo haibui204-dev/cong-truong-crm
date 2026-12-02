@@ -54,6 +54,8 @@ python3 -B -m unittest discover -s tests -p test_postgres_dossiers.py -v
 python3 -B -m unittest discover -s tests -p test_postgres_boq.py -v
 python3 -B -m unittest discover -s tests -p test_postgres_schedule.py -v
 python3 -B -m unittest discover -s tests -p test_postgres_schedule_browser.py -v
+python3 -B -m unittest discover -s tests -p test_postgres_diary.py -v
+python3 -B -m unittest discover -s tests -p test_postgres_diary_browser.py -v
 ```
 
 Cài dependency từ `foundation/browser-requirements.txt` cùng Playwright/Chromium đã pin trong CI. Bộ quyền kiểm tra các thao tác bị từ chối tại PostgreSQL, giả tài khoản qua `SET ROLE`, bảng tạm giả quyền, thứ tự khóa giữa lệnh và thu hồi thành viên. Bộ này cũng kiểm tra nâng cấp database từ 001–004 có lịch sử và biên nhận gửi lại lên bản hiện tại. Fixture được tạo trực tiếp theo định dạng cũ trước khi chạy dịch vụ sau nâng cấp bằng tài khoản runtime. Khi thiếu database, dùng bằng chứng CI của đúng commit và ghi rõ môi trường đã kiểm chứng.
@@ -63,6 +65,8 @@ Cài dependency từ `foundation/browser-requirements.txt` cùng Playwright/Chro
 `test_postgres_boq.py` kiểm tra xem trước mà không ghi dữ liệu, lỗi theo dòng, tổng VND chính xác, nhập đồng thời, gửi lại sau lỗi và quyền đọc lịch sử. Bộ này kiểm tra nâng cấp schema 006 có dữ liệu lên 007 và luồng nhập trên Chromium ở cả hai kích thước viewport. [Hướng dẫn Pilot 0.6](../docs/pilot-0.6.md) có dữ liệu mẫu, quy tắc đơn vị và làm tròn, cùng cách nâng cấp schema thử nghiệm.
 
 Các bộ kiểm thử tiến độ đi qua kế hoạch gốc có liên kết BoQ, quan hệ phụ thuộc và mốc. Chúng kiểm tra so sánh ngày theo phiên bản, giữ đúng phiên bản BoQ, giới hạn và quyền hiện tại, ghi đồng thời, gửi lại cùng khóa, nâng cấp từ schema 007 và sử dụng biểu đồ trên Chromium desktop và viewport điện thoại. [Hướng dẫn Pilot 0.7](../docs/pilot-0.7.md)
+
+`test_postgres_diary.py` kiểm tra nhật ký hiện trường theo ngày nghiệp vụ Việt Nam: một công việc đã lập tiến độ, một tổ, công việc/nhân công/vật tư/điều kiện, trình–duyệt–mở lại, bản sửa bất biến, ghim phiên bản tiến độ và BoQ, gửi lại cùng khóa, xung đột phiên bản, giới hạn đầu vào, quyền hiện tại và nâng cấp từ schema 008 có dữ liệu. `test_postgres_diary_browser.py` đi qua luồng nhập trên Chromium 1440×900 và 390×844, mất biên nhận, đổi tài khoản và thu hồi quyền. [Hướng dẫn Pilot 0.8](../docs/pilot-0.8.md)
 
 ## M0 cũ
 

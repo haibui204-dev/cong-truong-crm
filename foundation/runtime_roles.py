@@ -18,7 +18,8 @@ READ_TABLES = frozenset({"projects", "project_members", "material_requests", "ma
                          "project_tasks", "task_events", "material_events", "material_commands", "sandbox_credentials", "sandbox_sessions",
                          "technical_dossiers", "technical_revisions", "technical_events",
                          "boq_work_items", "boq_baselines", "boq_lines",
-                         "schedule_revisions", "schedule_items", "schedule_dates", "schedule_dependencies"})
+                         "schedule_revisions", "schedule_items", "schedule_dates", "schedule_dependencies",
+                         "diary_days", "diary_revisions", "diary_labor", "diary_materials", "diary_events"})
 TABLES = READ_TABLES | {"workspaces", "accounts", "schema_migrations"}
 INSERT_COLUMNS = {
     "boq_work_items": ("workspace_id", "project_id", "id", "code", "unit"),
@@ -33,6 +34,17 @@ INSERT_COLUMNS = {
     "schedule_dates": ("workspace_id", "project_id", "revision", "item_id", "start_on", "finish_on"),
     "schedule_dependencies": ("workspace_id", "project_id", "item_id", "position", "predecessor_count",
                               "predecessor_id"),
+    "diary_days": ("workspace_id", "project_id", "diary_date", "author_id", "state", "version", "revision"),
+    "diary_revisions": ("workspace_id", "project_id", "diary_date", "revision", "schedule_revision",
+                        "schedule_item_id", "boq_version", "boq_item_id", "crew", "work_done", "weather",
+                        "temperature_c", "conditions_note", "labor_count", "material_count", "author_id"),
+    "diary_labor": ("workspace_id", "project_id", "diary_date", "revision", "position", "labor_count",
+                    "trade", "workers", "hours"),
+    "diary_materials": ("workspace_id", "project_id", "diary_date", "revision", "position", "material_count",
+                        "name", "unit", "quantity"),
+    "diary_events": ("workspace_id", "project_id", "diary_date", "version", "revision", "action",
+                     "previous_state", "state", "actor_id", "policy_version", "reason", "command_key",
+                     "fingerprint"),
     "project_tasks": ("workspace_id","project_id","id","assignee","title","scope","acceptance","due"),
     "task_events": ("workspace_id","project_id","task_id","version","actor","command_key","fingerprint","previous_status","status"),
     "material_requests": ("workspace_id", "project_id", "id", "author_id", "state", "version", "revision"),
@@ -49,6 +61,7 @@ INSERT_COLUMNS = {
 }
 UPDATE_COLUMNS = {"project_tasks": ("status","version"), "material_requests": ("state", "version", "revision"),
                   "technical_dossiers": ("state", "version", "revision"),
+                  "diary_days": ("state", "version", "revision"),
                   "sandbox_sessions": ("token_hash", "expires_at")}
 TABLE_PRIVILEGES = ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER", "MAINTAIN")
 COLUMN_PRIVILEGES = ("SELECT", "INSERT", "UPDATE", "REFERENCES")
