@@ -588,7 +588,7 @@ class RecoveryTests(unittest.TestCase):
         for statement in ("UPDATE technical_dossiers SET policy_version=policy_version",
                           "UPDATE technical_revisions SET evidence=evidence", "DELETE FROM technical_events",
                           "UPDATE boq_baselines SET total_vnd=total_vnd", "UPDATE boq_lines SET name=name",
-                          "DELETE FROM boq_work_items",                          "UPDATE schedule_revisions SET created_at=created_at",
+                          "DELETE FROM boq_work_items", "UPDATE schedule_revisions SET created_at=created_at",
                           "UPDATE schedule_items SET title=title", "UPDATE schedule_dates SET finish_on=finish_on",
                           "DELETE FROM schedule_dependencies",
                           "UPDATE diary_revisions SET crew=crew", "UPDATE diary_labor SET trade=trade",

@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from copy import copy
 from datetime import date, datetime, timezone
+from decimal import Decimal
 from hashlib import sha256
 from http.cookiejar import CookieJar
 import json
@@ -322,6 +323,98 @@ class DiaryTests(LoopbackProcessFixture, BrowserFixture):
                 self.assertEqual(expected, self.send(member, query)[0])
         self.assertEqual(1, self.save(member, base)["revision"])
         self.assertEqual(409, self.send(member, base | {"key": str(uuid4())})[0])
+
+    def test_labor_hours_decimals_round_trip_through_corrections(self):
+        manager, item_id = self.setup_work()
+        member = self.user(self.author)
+        revision = 0
+        for hours in ("0.5", "0.50", "0.75"):
+            with self.subTest(saved=hours):
+                revision += 1
+                saved = self.save(member, diary_save(
+                    item_id, day="2026-12-02", base_revision=revision - 1,
+                    labor=[dict(trade="Thợ chính", workers=1, hours=hours)]))
+                self.assertEqual(revision, saved["revision"])
+                stored = self.read(member, "/2026-12-02")["labor"]
+                self.assertEqual((1, Decimal(hours)), (len(stored), Decimal(stored[0]["hours"])))
+                revision += 1
+                corrected = self.save(member, diary_save(
+                    item_id, day="2026-12-02", base_revision=revision - 1,
+                    work_done="Sửa giờ công " + hours,
+                    labor=[dict(trade="Thợ chính", workers=1, hours=stored[0]["hours"])]))
+                self.assertEqual(revision, corrected["revision"])
+                self.assertEqual(Decimal(hours),
+                                 Decimal(self.read(member, "/2026-12-02")["labor"][0]["hours"]))
+        for hours in ("0.4", "0.49", "24.01"):
+            with self.subTest(rejected=hours):
+                status, error = self.send(member, diary_save(
+                    item_id, day="2026-12-02", base_revision=revision,
+                    labor=[dict(trade="Phụ hồ", workers=1, hours=hours)]))
+                self.assertEqual(400, status, error)
+        self.assertEqual(revision, self.read(member, "/2026-12-02")["revision"])
+
+    def test_cross_project_work_items_and_days_stay_scoped(self):
+        manager, item_a = self.setup_work()
+        status, boq_a_detail = self.http(manager, "GET", self.project_path + "/boq/1")
+        self.assertEqual(200, status, boq_a_detail)
+        boq_a = {row["code"]: row["id"] for row in boq_a_detail["items"]}["MONG"]
+        member = self.user(self.author)
+        self.save(member, diary_save(item_a, day="2026-12-02"))
+        other = self.outsider
+        other_path = f"/api/workspaces/{other['workspace']}/projects/{other['project']}"
+        # The same account belongs to both projects; the manager also manages both.
+        self.db.execute("""INSERT INTO project_members VALUES (%s,%s,%s,'member'),(%s,%s,%s,'manager')""",
+                        (other["workspace"], other["project"], self.author["account"],
+                         other["workspace"], other["project"], self.manager["account"]))
+        manager_b = self.user(self.manager)
+        status, boq_receipt = self.http(manager_b, "POST", other_path + "/boq", dict(
+            key=str(uuid4()), base_version=0, rows=[boq_line("MONG")]))
+        self.assertEqual(201, status, boq_receipt)
+        status, boq_detail = self.http(manager_b, "GET",
+                                       f"{other_path}/boq/{boq_receipt['version']}")
+        self.assertEqual(200, status, boq_detail)
+        boq_b = {row["code"]: row["id"] for row in boq_detail["items"]}["MONG"]
+        cross = schedule_item(title="Vượt BoQ dự án", boq_id=boq_a)
+        status, error = self.http(manager_b, "POST", other_path + "/schedule",
+                                  schedule_baseline(boq_receipt["version"], cross))
+        self.assertEqual(400, status, error)
+        self.assertEqual(0, self.db.execute("""SELECT count(*) AS n FROM schedule_revisions
+            WHERE workspace_id=%s AND project_id=%s""",
+                                            (other["workspace"], other["project"])).fetchone()["n"])
+        item_b = schedule_item(title="Đổ bê tông móng B", boq_id=boq_b)
+        status, schedule_receipt = self.http(manager_b, "POST", other_path + "/schedule",
+                                             schedule_baseline(boq_receipt["version"], item_b))
+        self.assertEqual(201, status, schedule_receipt)
+        status, saved_b = self.http(member, "POST", other_path + "/diary", diary_save(
+            item_b["id"], day="2026-12-02", crew="Tổ móng B", work_done="Đổ bê tông móng trục B"))
+        self.assertEqual(201, status, saved_b)
+        status, error = self.http(member, "POST", other_path + "/diary",
+                                  diary_save(item_a, day="2026-12-03"))
+        self.assertEqual(400, status, error)
+        status, error = self.http(member, "POST", self.path,
+                                  diary_save(item_b["id"], day="2026-12-03"))
+        self.assertEqual(400, status, error)
+        status, listing_b = self.http(member, "GET", other_path + "/diary")
+        self.assertEqual((200, ["2026-12-02"]),
+                         (status, [row["diary_date"] for row in listing_b["items"]]))
+        status, listing_a = self.http(member, "GET", self.path)
+        self.assertEqual((200, ["2026-12-02"]),
+                         (status, [row["diary_date"] for row in listing_a["items"]]))
+        status, detail_b = self.http(member, "GET", other_path + "/diary/2026-12-02")
+        self.assertEqual((200, "Tổ móng B", str(boq_b)),
+                         (status, detail_b["revision_detail"]["crew"],
+                          detail_b["revision_detail"]["boq_item_id"]))
+        status, detail_a = self.http(member, "GET", self.path + "/2026-12-02")
+        self.assertEqual((200, "Tổ móng A", str(boq_a)),
+                         (status, detail_a["revision_detail"]["crew"],
+                          detail_a["revision_detail"]["boq_item_id"]))
+        self.assertEqual(404, self.http(member, "GET", other_path + "/diary/2026-12-03")[0])
+        self.assertEqual(404, self.http(member, "GET", self.path + "/2026-12-03")[0])
+        for project, foreign in (((other["workspace"], other["project"]), item_a),
+                                 ((self.author["workspace"], self.author["project"]), item_b["id"])):
+            self.assertEqual(0, self.db.execute("""SELECT count(*) AS n FROM diary_revisions
+                WHERE workspace_id=%s AND project_id=%s AND schedule_item_id=%s""",
+                                                (*project, foreign)).fetchone()["n"])
 
     def test_current_membership_account_and_manager_authority_cover_every_endpoint(self):
         manager, item_id = self.setup_work()

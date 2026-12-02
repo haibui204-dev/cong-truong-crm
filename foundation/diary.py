@@ -22,7 +22,7 @@ MAX_BODY = 64 * 1024
 VIETNAM = ZoneInfo("Asia/Ho_Chi_Minh")
 WEATHER = ("sunny", "cloudy", "rain", "storm")
 UNITS = ("m", "m2", "m3", "kg", "t", "cai", "bo", "cong", "ls")
-HOURS = r"(?:0\.[5-9]|(?:[1-9]|1[0-9]|2[0-3])(?:\.[0-9]{1,2})?|24(?:\.0{1,2})?)"
+HOURS = r"(?:0\.(?:[5-9][0-9]?)|(?:[1-9]|1[0-9]|2[0-3])(?:\.[0-9]{1,2})?|24(?:\.0{1,2})?)"
 QUANTITY = r"(?:0|[1-9][0-9]{0,8})(?:\.[0-9]{1,3})?"
 RECEIPT = "version, revision, state"
 

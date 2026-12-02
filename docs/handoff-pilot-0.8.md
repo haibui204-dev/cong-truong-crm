@@ -19,7 +19,7 @@ One scheduled, BoQ-linked task is recorded for two Vietnam business dates (`2026
 - `foundation/browser_app.py` — `/diary` assets and `/api/.../diary` routing, list cursor, day detail, receipt endpoint, account binding.
 - `foundation/runtime_roles.py` — read/insert/update grants and the exact table contract for the five diary tables.
 - `foundation/static/diary.html`, `foundation/static/diary.js`, `foundation/static/style.css`, `foundation/static/index.html`, `foundation/static/app.js` — mobile-first Vietnamese diary page and project navigation.
-- `tests/test_postgres_diary.py` (new) — 10 API/domain tests including upgrade from populated 008.
+- `tests/test_postgres_diary.py` (new) — 12 API/domain tests including upgrade from populated 008, a labor-hours decimal round-trip through a correction, and a two-project scoping test.
 - `tests/test_postgres_diary_browser.py` (new) — 3 Chromium journeys at 1440×900 and 390×844.
 - `.github/workflows/postgres-foundation.yml` — runs both new suites.
 - `tests/README.md`, `docs/pilot-0.8.md` (new) — commands and workflow contract.
@@ -57,7 +57,7 @@ Run from the candidate checkout with `CRM_TEST_ADMIN_DSN=postgresql://crm_admin@
 | `test_postgres_boq.py` | 13 run; 1 error from the same POSIX object directory and 1 pre-existing mobile Chromium assertion that also failed before this change |
 | `test_postgres_schedule.py` | 8 tests OK |
 | `test_postgres_schedule_browser.py` | 4 tests OK |
-| `test_postgres_diary.py` | 10 tests OK |
+| `test_postgres_diary.py` | 12 tests OK |
 | `test_postgres_diary_browser.py` | 3 tests OK |
 | Legacy `test_pilot_server.py` | 25 run, 1 failure — native-Windows backup file mode 0666 vs POSIX 0600 |
 | Legacy `test_pilot_reads.py` | 8 tests OK |
@@ -77,6 +77,13 @@ Migration checks: 009 applied cleanly as a non-superuser owner in a fresh schema
 - The historical-revision view re-showed the editor; controls now require `selected_revision === revision`.
 - Existing BoQ and schedule upgrade tests asserted the old migration head; updated to include 009.
 
+## Review round 1 findings and repairs
+
+- `HOURS` in `foundation/diary.py` allowed one decimal only in the `0.x` branch, so a day saved with `0.5` hours read back from PostgreSQL as `"0.50"` and could not be re-saved as a correction. The branch now accepts `0.5`–`0.99` with one or two decimals (`0\.(?:[5-9][0-9]?)`), matching the migration check `hours >= 0.5 AND scale(hours) <= 2` and the documented 0.5–24 range. Boundary probe: `0.5`, `0.50`, `0.75`, `0.9`, `0.99`, `1.75`, `23.99`, `24`, `24.0` accepted; `0.4`, `0.49`, `0.05`, `0.500`, `24.01`, `8.123` rejected.
+- Added `test_labor_hours_decimals_round_trip_through_corrections`: saves `0.5`, `0.50` and `0.75`, reads each revision back and re-saves the returned `numeric(5,2)` value as the next revision, then confirms `0.4`, `0.49` and `24.01` are rejected without creating a revision.
+- Added `test_cross_project_work_items_and_days_stay_scoped`: one account is a member of two projects; project A's `schedule_item_id` is rejected by project B (400, nothing written), project A's BoQ item cannot be pinned by a project B schedule baseline (400), project B's item is rejected by project A, both projects can list and read the same date with their own crew/BoQ, and no revision stores the other project's work item.
+- Restored the original formatting of the `DELETE FROM boq_work_items` entry in `tests/test_postgres_recovery.py`; no content change.
+
 ## CI, publication and blockers
 
 No CI run exists for this candidate and no PR was opened. Opening the draft PR is conditional on explicit owner publication authorization. Until then the branch stays local; the task worktree is `D:/fastcons-work/candidate-07`.
@@ -85,4 +92,4 @@ Known limitations: the recovery suite cannot execute on this host because it req
 
 ## Next action
 
-Independent review by `c59-review`. The implementer will repair actionable findings and return the corrected head. After owner authorization: push the branch, open the draft PR against `integration/production-foundation-20261129`, confirm 3/3 CI, and update remote synthetic coverage from 7/30 to 8/30.
+Review round 2 by `c59-review` on the corrected head: confirm the labor-hours round-trip, the new cross-project test, and the recovery-file formatting, then re-run the diary and neighbouring suites. After owner authorization: push the candidate branch, open the draft PR against `integration/production-foundation-20261129`, confirm 3/3 CI, and update remote synthetic coverage from 7/30 to 8/30.
