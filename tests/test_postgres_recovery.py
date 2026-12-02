@@ -429,20 +429,20 @@ class RecoveryTests(unittest.TestCase):
 
         diary_path = schedule_path.removesuffix("/schedule") + "/diary"
         diary_draft = diary_payload(task, "2026-12-02")
-        status, diary_saved = request(s_app, "POST", diary_path, diary_draft, cookie=prior_cookie)
+        status, diary_saved, _ = request(s_app, "POST", diary_path, diary_draft, cookie=prior_cookie)
         self.assertEqual(201, status, diary_saved)
         self.assertEqual((1, 1, "draft"), (diary_saved["version"], diary_saved["revision"],
                                            diary_saved["state"]))
-        status, diary_submitted = request(s_app, "POST", diary_path, {
+        status, diary_submitted, _ = request(s_app, "POST", diary_path, {
             "action": "submit", "key": str(uuid4()), "diary_date": "2026-12-02", "revision": 1,
         }, cookie=prior_cookie)
         self.assertEqual((200, "submitted"), (status, diary_submitted["state"]))
-        status, diary_approved = request(s_app, "POST", diary_path, {
+        status, diary_approved, _ = request(s_app, "POST", diary_path, {
             "action": "approve", "key": str(uuid4()), "diary_date": "2026-12-02", "revision": 1,
             "note": "Duyệt trước bản sao",
         }, cookie=manager_cookie)
         self.assertEqual((200, "approved"), (status, diary_approved["state"]))
-        status, diary_detail = request(s_app, "GET", diary_path + "/2026-12-02", cookie=prior_cookie)
+        status, diary_detail, _ = request(s_app, "GET", diary_path + "/2026-12-02", cookie=prior_cookie)
         self.assertEqual((200, "approved", 1, "A.01", "20.000"),
                          (status, diary_detail["state"], diary_detail["revision"],
                           diary_detail["revision_detail"]["boq_code"],
@@ -490,7 +490,7 @@ class RecoveryTests(unittest.TestCase):
                 s_app, "GET", f"{schedule_path}/commands/{late_schedule['key']}", cookie=manager_cookie)[:2])
             self.assertEqual((3, 2, 6, 1), tuple(len(rows) for rows in schedule_snapshot(source.owner).values()))
             late_diary = diary_payload(task, "2026-12-03", crew="Ghi sau bản sao")
-            status, late_diary_receipt = request(s_app, "POST", diary_path, late_diary, cookie=prior_cookie)
+            status, late_diary_receipt, _ = request(s_app, "POST", diary_path, late_diary, cookie=prior_cookie)
             self.assertEqual(201, status, late_diary_receipt)
             late_dossier = self.dossier_write(s_app, dossier_collection, prior_cookie, dict(
                 submission, action="submit", key=str(uuid4()), title="Bản vẽ sau bản sao", reference="MAU-LATE",

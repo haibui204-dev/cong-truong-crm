@@ -6,7 +6,7 @@
 - Implementer: `c59-worker-a`. Independent reviewer: `c59-review`. Acceptance: `c59-lead` / project owner.
 - Base: `integration/production-foundation-20261129` @ `53dce912b5e7a780d3bc240c73b522de08ef13ae`.
 - Verified cumulative parent: `5e8a3c6553b2889f7ae87e86c4bb2892029a2a8f` (Pilot 0.7, PR #24), tree `71d0ff30e2c9df8d67cd92e7fcf0c1f573603efa`.
-- Candidate branch: `feat/pilot-0.8-daily-diary`, created locally from the verified head. The exact local head and tree are recorded on the Kanban card; no push or PR was made because publication is not yet authorized.
+- Candidate branch: `feat/pilot-0.8-daily-diary`, created from the verified head. After the owner's 2026-12-02 publication authorization it is pushed and draft PR [#25](https://github.com/haibui204-dev/cong-truong-crm/pull/25) targets `integration/production-foundation-20261129`; no merge or deploy. The exact head and tree are recorded on the Kanban card and PR.
 
 ## Purpose and fixture
 
@@ -86,10 +86,12 @@ Migration checks: 009 applied cleanly as a non-superuser owner in a fresh schema
 
 ## CI, publication and blockers
 
-No CI run exists for this candidate and no PR was opened. Opening the draft PR is conditional on explicit owner publication authorization. Until then the branch stays local; the task worktree is `D:/fastcons-work/candidate-07`.
+Owner publication authorization was recorded on 2026-12-02. Draft PR [#25](https://github.com/haibui204-dev/cong-truong-crm/pull/25) targets `integration/production-foundation-20261129`; no merge, deploy or real data. The task worktree is `D:/fastcons-work/candidate-07`.
+
+The first Ubuntu run on `fc6d08d` passed `pilot-qa` and `postgres-foundation` but failed `postgres-recovery`: the diary assertions added to `tests/test_postgres_recovery.py` unpacked five `request(...)` results as two values while the helper returns `(status, body, headers)`. The repair unpacks three values at those five sites; no assertion content or other recovery step changed. This failure was not observable on native Windows because the recovery suite needs Docker and two service containers.
 
 Known limitations: the recovery suite cannot execute on this host because it requires Docker and two service containers; the local dump/restore rehearsal above covers the same diary path. Three foundation suites and the legacy backup assertion require the POSIX environment that `AGENTS.md` assigns to Ubuntu/WSL2; they were not weakened or skipped.
 
 ## Next action
 
-Review round 2 by `c59-review` on the corrected head: confirm the labor-hours round-trip, the new cross-project test, and the recovery-file formatting, then re-run the diary and neighbouring suites. After owner authorization: push the candidate branch, open the draft PR against `integration/production-foundation-20261129`, confirm 3/3 CI, and update remote synthetic coverage from 7/30 to 8/30.
+Verify 3/3 Ubuntu CI on the repaired head (`pilot-qa`, `postgres-foundation`, `postgres-recovery`), then request an independent re-review of the recovery-test repair. After 3/3 CI succeeds on the same tested merge, record remote synthetic coverage as 8/30 (26.7%). No merge or deploy without a separate owner decision.
