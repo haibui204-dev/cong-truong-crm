@@ -225,6 +225,33 @@ class DiaryTests(LoopbackProcessFixture, BrowserFixture):
             (7, "approve", 2, "submitted", "approved", "Duyệt bản sửa"),
         ], history)
 
+    def test_historical_view_is_not_actionable(self):
+        manager, item_id = self.setup_work()
+        member = self.user(self.author)
+        self.save(member, diary_save(item_id))
+        self.save(member, diary_save(item_id, base_revision=1, work_done="Nội dung mới"))
+        self.save(member, decision("submit", "2026-12-02", 2))
+        old = self.read(manager, "/2026-12-02?revision=1")
+        self.assertEqual((1, 2), (old["selected_revision"], old["revision"]))
+        self.assertEqual([], old["actions"], "A historical view must not offer a current decision")
+        self.assertEqual(["approve"], self.read(manager, "/2026-12-02")["actions"])
+
+    def test_uncommitted_decision_cannot_cross_reopen_resubmit_cycle(self):
+        manager, item_id = self.setup_work()
+        member = self.user(self.author)
+        self.save(member, diary_save(item_id))
+        self.save(member, decision("submit", "2026-12-02", 1))
+        first_view = self.read(manager, "/2026-12-02")
+        stale = decision("approve", "2026-12-02", first_view["revision"])
+        self.save(manager, decision("approve", "2026-12-02", 1))
+        self.save(manager, decision("reopen", "2026-12-02", 1, reason="Mở lại"))
+        self.save(member, decision("submit", "2026-12-02", 1))
+        before = self.read(manager, "/2026-12-02")
+        self.assertEqual((5, 1, "submitted"), (before["version"], before["revision"], before["state"]))
+        self.assertEqual(409, self.send(manager, stale)[0],
+                         "An unused decision from the previous submission must not commit")
+        self.assertEqual(before, self.read(manager, "/2026-12-02"))
+
     def test_retries_stale_revisions_pages_and_receipt_access(self):
         manager, item_id = self.setup_work()
         member = self.user(self.author)
