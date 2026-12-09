@@ -364,6 +364,9 @@ class RuntimeRoleTests(unittest.TestCase):
                 (workspace,project,dossier_id,author_id,manager_id,"Duyệt trước nâng cấp",approve_key,approve_fp))
         first={"id":dossier_id,"state":"submitted","version":1,"revision":1}
         approved={"id":dossier_id,"state":"approved","version":2,"revision":1}
+        # 006 lacks the 007 attachment columns, so the guard must fail closed before upgrade.
+        with self.assertRaises(RuntimeRoleError):
+            fixture.configure()
         # Only 007 remains; attachment columns and refreshed grants arrive here.
         fixture.migrate()
         self.assertEqual(["001_material_requests.sql","002_browser_sessions.sql",

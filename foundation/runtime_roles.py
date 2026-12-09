@@ -36,6 +36,34 @@ INSERT_COLUMNS = {
 UPDATE_COLUMNS = {"project_tasks": ("status","version"), "material_requests": ("state", "version", "revision"),
                   "technical_dossiers": ("state", "version", "revision"),
                   "sandbox_sessions": ("token_hash", "expires_at")}
+EXPECTED_COLUMNS = {
+    "workspaces": ("id",),
+    "accounts": ("id",),
+    "projects": ("workspace_id", "id", "name"),
+    "project_members": ("workspace_id", "project_id", "account_id", "role"),
+    "material_requests": ("workspace_id", "project_id", "id", "author_id", "state", "version", "revision",
+                          "policy_version"),
+    "material_revisions": ("workspace_id", "project_id", "request_id", "revision", "title", "justification",
+                           "estimate_vnd", "submitted_at"),
+    "material_events": ("workspace_id", "project_id", "request_id", "version", "revision", "actor_id",
+                        "previous_state", "state", "policy_version", "reason", "occurred_at"),
+    "material_commands": ("workspace_id", "project_id", "actor_id", "key", "fingerprint", "request_id", "version"),
+    "sandbox_credentials": ("account_id", "login", "display_name", "salt", "verifier", "enabled"),
+    "sandbox_sessions": ("account_id", "token_hash", "expires_at"),
+    "project_tasks": ("workspace_id", "project_id", "id", "assignee", "title", "scope", "acceptance", "due",
+                      "status", "version"),
+    "task_events": ("workspace_id", "project_id", "task_id", "version", "actor", "command_key", "fingerprint",
+                    "previous_status", "status", "occurred_at"),
+    "technical_dossiers": ("workspace_id", "project_id", "id", "author_id", "title", "category", "due",
+                           "state", "version", "revision", "policy_version"),
+    "technical_revisions": ("workspace_id", "project_id", "dossier_id", "revision", "reference", "scope",
+                            "evidence", "submitted_at", "file_id", "file_name", "file_media_type",
+                            "file_size", "file_sha256"),
+    "technical_events": ("workspace_id", "project_id", "dossier_id", "version", "revision", "author_id",
+                         "actor_id", "previous_state", "state", "policy_version", "reason", "occurred_at",
+                         "command_key", "fingerprint"),
+    "schema_migrations": ("name", "sha256", "applied_at"),
+}
 TABLE_PRIVILEGES = ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER", "MAINTAIN")
 COLUMN_PRIVILEGES = ("SELECT", "INSERT", "UPDATE", "REFERENCES")
 
@@ -147,6 +175,12 @@ def _boundary(cur, schema, role):
         FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid=a.attrelid
         WHERE c.relnamespace=%s AND c.relkind='r' AND a.attnum>0 AND NOT a.attisdropped""",
                           (oid,list(COLUMN_PRIVILEGES),oid,list(COLUMN_PRIVILEGES),info["oid"])).fetchall()
+    actual = {}
+    for row in columns:
+        actual.setdefault(row["relname"], set()).add(row["attname"])
+    for table, expected_columns in EXPECTED_COLUMNS.items():
+        if actual.get(table, set()) != set(expected_columns):
+            raise RuntimeRoleError("Runtime schema does not match the supported migration contract")
     for row in columns:
         name, column = row["relname"], row["attname"]
         expected = [name in READ_TABLES, column in INSERT_COLUMNS.get(name,()),
@@ -222,6 +256,15 @@ def configure_runtime(connection, schema, runtime_role):
             raise RuntimeRoleError("Configure grants as the directly authenticated, non-superuser schema owner")
         role = _runtime_identity(cur, runtime_role)
         cur.execute("SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(%s,20304))", (schema,))
+        shapes = {row["relname"]: set(row["names"]) for row in cur.execute(
+            """SELECT c.relname,array_agg(a.attname) AS names
+            FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+            JOIN pg_catalog.pg_attribute a ON a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped
+            WHERE n.nspname=%s AND c.relkind IN ('r','p','v','m','f') GROUP BY c.relname""",
+            (schema,)).fetchall()}
+        for table, expected_columns in EXPECTED_COLUMNS.items():
+            if shapes.get(table, set()) != set(expected_columns):
+                raise RuntimeRoleError("Runtime schema does not match the supported migration contract")
         target, runtime = sql.Identifier(schema), sql.Identifier(runtime_role)
         cur.execute(sql.SQL("REVOKE ALL ON SCHEMA {} FROM PUBLIC, {}").format(target,runtime))
         cur.execute(sql.SQL("REVOKE ALL ON ALL TABLES IN SCHEMA {} FROM PUBLIC, {}").format(target,runtime))

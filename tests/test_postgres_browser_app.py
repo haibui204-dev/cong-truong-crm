@@ -684,6 +684,40 @@ class BrowserTests(BrowserFixture):
             expect(older.locator("#records")).to_be_empty()
             expect(older.locator("#detail")).to_be_empty()
 
+    def test_stale_tasks_and_dossiers_links_enforce_expected_account(self):
+        author, manager = map(self.user, (self.author, self.manager))
+        author_id = str(self.author["account"])
+        manager_id = str(self.manager["account"])
+        task_path = self.path.replace("/materials", "/tasks")
+        dossier_path = self.path.replace("/materials", "/dossiers")
+        assign = dict(key=str(uuid4()), assignee=author_id, title="Liên kết cũ",
+                      scope="Zone A", acceptance="Report", due="2026-12-02")
+        self.assertEqual(200, self.http(manager, "POST", task_path, assign,
+                                        headers={"X-CRM-Account": manager_id})[0])
+        submission = dict(action="submit", key=str(uuid4()), category="drawing", due="2026-12-02",
+                          title="Hồ sơ liên kết cũ", reference="MAU-LINK01", scope="Tầng 1",
+                          evidence="Minh chứng")
+        self.assertEqual(201, self.http(author, "POST", dossier_path, submission)[0])
+        with self.chromium() as browser:
+            for link in ("#open-tasks", "#open-dossiers"):
+                with self.subTest(link=link):
+                    with browser.new_context(viewport=VIEWPORTS[1]) as context:
+                        older = context.new_page()
+                        self.browser_login(older, self.author)
+                        href = older.locator(link).get_attribute("href")
+                        self.assertIn("project=", href)
+                        self.assertIn("account=" + author_id, href)
+                        newer = context.new_page()
+                        newer.goto(self.primary)
+                        newer.locator("#logout").click()
+                        expect(newer.locator("#login-name")).to_be_visible()
+                        self.browser_login(newer, self.manager)
+                        expect(newer.locator("#account")).to_have_text("Quản lý A")
+                        # Stale tab follows its old bound link after the shared cookie switched.
+                        older.goto(self.primary + href)
+                        expect(older.locator("#workspace")).to_be_hidden()
+                        self.assertEqual("", (older.locator("#context").text_content() or "").strip())
+
     def test_stale_project_continuation_after_account_switch_resets_selector(self):
         author_id = self.author["account"]
         workspace = self.author["workspace"]

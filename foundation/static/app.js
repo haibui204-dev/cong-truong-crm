@@ -124,8 +124,9 @@ async function loadProjects() {
 async function setProject(path) {
   clearOperation();
   selection = path;
-  $("open-tasks").href = "/tasks?project="+encodeURIComponent(path || "");
-  $("open-dossiers").href = "/dossiers?project="+encodeURIComponent(path || "");
+  const account = accountId ? "&account="+encodeURIComponent(accountId) : "";
+  $("open-tasks").href = "/tasks?project="+encodeURIComponent(path || "")+account;
+  $("open-dossiers").href = "/dossiers?project="+encodeURIComponent(path || "")+account;
   $("record-view").value = "all";
   display(null);
   $("records").replaceChildren();

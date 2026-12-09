@@ -2,6 +2,7 @@
 const $ = id => document.getElementById(id);
 const names = {todo:"Chưa bắt đầu",doing:"Đang làm",blocked:"Bị chặn",done:"Hoàn tất"};
 const project = new URLSearchParams(location.search).get("project") || "";
+const expectedAccount = new URLSearchParams(location.search).get("account") || "";
 const base = /^\/api\/workspaces\/[0-9a-f-]{36}\/projects\/[0-9a-f-]{36}\/materials$/.test(project)
   ? project.replace(/materials$/, "tasks") : null;
 let busy=false, pending=null, pendingAccount=null, acknowledged=null, current=null, nextList=null, nextMembers=null, nextHistory=null;
@@ -118,6 +119,9 @@ $("older").onclick=()=>run(async()=>history(await api(pageUrl(base+"/"+current.i
 void run(async()=>{
   if (!base) throw new Error("Hãy chọn dự án tại màn hình đề xuất mua vật tư.");
   accountId=(await api("/api/session")).id;
+  if (expectedAccount && accountId !== expectedAccount) {
+    throw Object.assign(new Error("Tài khoản đã thay đổi. Hãy mở lại từ danh sách dự án."),{status:403});
+  }
   const role=await list();
   if (role==="manager") { await members(); $("assign").hidden=false; }
   $("workspace").hidden=false;

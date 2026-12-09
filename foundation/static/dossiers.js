@@ -9,6 +9,7 @@ const revisionFields = ["reference","scope","evidence"];
 const uuid = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 const uuidPattern = new RegExp("^"+uuid+"$");
 const project = new URLSearchParams(location.search).get("project") || "";
+const expectedAccount = new URLSearchParams(location.search).get("account") || "";
 const projectPattern = new RegExp("^/api/workspaces/"+uuid+"/projects/"+uuid+"/materials$");
 const base = projectPattern.test(project) ? project.replace(/materials$/, "dossiers") : null;
 const timestamp = new Intl.DateTimeFormat("vi-VN", {dateStyle:"short", timeStyle:"short", timeZone:"Asia/Ho_Chi_Minh"});
@@ -161,6 +162,9 @@ function markSelected() {
 function renderList(page, append = false) {
   if (typeof page.account_id !== "string" || !uuidPattern.test(page.account_id)) {
     throw new Error("Không thể xác nhận tài khoản. Hãy tải lại.");
+  }
+  if (expectedAccount && page.account_id !== expectedAccount) {
+    throw Object.assign(new Error("Tài khoản đã thay đổi. Hãy mở lại từ danh sách dự án."), {status:403});
   }
   accountId = page.account_id;
   $("context").textContent = page.project_name;
