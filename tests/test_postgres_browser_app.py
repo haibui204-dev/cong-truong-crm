@@ -571,7 +571,7 @@ class BrowserTests(BrowserFixture):
     def test_task_reload_during_revocation_returns_404_and_clears(self):
         import time
         from threading import Thread
-        manager, author = map(self.user,(self.manager,self.author))
+        manager = self.user(self.manager)
         manager_id, author_id = str(self.manager["account"]), str(self.author["account"])
         task_path = self.path.replace("/materials","/tasks")
         assign = dict(key=str(uuid4()),assignee=author_id,title="Tải lại khi thu hồi",
@@ -586,6 +586,13 @@ class BrowserTests(BrowserFixture):
             self.browser_login(page,self.author)
             href = page.locator("#open-tasks").get_attribute("href")
             self.assertIn("account=" + author_id,href)
+            # Browser login rotates the single sandbox session token, so reuse
+            # the browser's current cookie for the worker. A pre-login HTTP
+            # client would send a stale token and be rejected before the
+            # FOR SHARE membership lock.
+            token = next(c["value"] for c in context.cookies() if c["name"] == "crm_sandbox")
+            author = build_opener(HTTPCookieProcessor(CookieJar()))
+            cookie = {"Cookie": f"crm_sandbox={token}"}
             # Hold the membership row lock so the reload blocks inside the
             # FOR SHARE membership helper, then commit the revocation before release.
             blocker = self.fixture.migration()
@@ -597,7 +604,8 @@ class BrowserTests(BrowserFixture):
                 outcome = {}
                 def reload():
                     try:
-                        outcome["status"], outcome["body"] = self.http(author,"GET",task_path)
+                        outcome["status"], outcome["body"] = self.http(author,"GET",task_path,
+                                                                       headers=cookie)
                     except Exception as exc:
                         outcome["error"] = exc
                 worker = Thread(target=reload,daemon=True)
