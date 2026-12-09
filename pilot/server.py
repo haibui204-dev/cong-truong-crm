@@ -579,6 +579,15 @@ def authenticate(con, headers):
         raise Denied(401,"Phiên đã hết hạn. Hãy đăng nhập lại.")
     return row, hashed
 
+def require_session(con, session):
+    # Revalidate the already-authenticated token inside the write txn:
+    # a logout (DELETE FROM sessions) during the body read must deny
+    # with 401 before any authority check or insert.
+    row=con.execute("SELECT 1 FROM sessions WHERE token=? AND expires>?",
+                    (session,int(time.time()))).fetchone()
+    if row is None:
+        raise Denied(401,"Phiên đã hết hạn. Hãy đăng nhập lại.")
+
 class Handler(BaseHTTPRequestHandler):
     server_version="CRM-Sandbox"
     sys_version=""
@@ -711,6 +720,9 @@ class Handler(BaseHTTPRequestHandler):
             con.execute("BEGIN IMMEDIATE")
             # Recheck membership inside the write txn: a revocation
             # during the body read must deny without inserting new rows.
+            # Revalidate the session first: a logout during the body read
+            # deletes the token and must deny with 401 before any write.
+            require_session(con,session)
             role=member(con,uid,project)
             rid=secrets.token_hex(12)
             now=int(time.time())
@@ -774,6 +786,9 @@ class Handler(BaseHTTPRequestHandler):
             con.execute("BEGIN IMMEDIATE")
             # Recheck membership inside the write txn: a revocation
             # during the body read must deny without inserting new rows.
+            # Revalidate the session first: a logout during the body read
+            # deletes the token and must deny with 401 before any write.
+            require_session(con,session)
             member(con,uid,project)
             cid=secrets.token_hex(12)
             now=int(time.time())

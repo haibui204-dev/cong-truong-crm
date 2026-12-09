@@ -340,6 +340,61 @@ class PilotTocTouTests(unittest.TestCase):
             self.assertEqual(before_cases, self._count(database, "SELECT COUNT(*) FROM payment_cases"),
                              "revoked HTTP POST must not insert new payment-case rows")
 
+    def test_session_revocation_during_body_read_denies_dossier_and_payment_without_new_rows(self):
+        # Dossier/payment create auth once before the body read, then BEGIN
+        # IMMEDIATE + membership recheck. A logout (DELETE FROM sessions)
+        # during the body read must deny with 401 before any authority
+        # check or insert, without new case/history rows.
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "pilot-session-toctou.sqlite3"
+            pilot_server.init(str(database))
+            now = int(time.time())
+            cases = [
+                ("/api/projects/A/technical",
+                 {"title": "Ho so thu hoi", "category": "drawing", "due": "2026-12-02",
+                  "reference": "MAU-TECH01", "scope": "Pham vi hop le", "evidence": "Bang chung hop le"},
+                 [("SELECT COUNT(*) FROM technical_cases", ()),
+                  ("SELECT COUNT(*) FROM technical_revisions", ())]),
+                ("/api/projects/A/payment-cases",
+                 {"title": "Ho so thanh toan thu hoi", "invoice_ref": "MAU-INV01",
+                  "period_ref": "MAU-PER01", "due": "2026-12-02"},
+                 [("SELECT COUNT(*) FROM payment_cases", ()),
+                  ("SELECT COUNT(*) FROM payment_case_events", ())]),
+            ]
+            for path, body, counts in cases:
+                with self.subTest(endpoint=path):
+                    token = secrets.token_urlsafe(32)
+                    with closing(pilot_server.db(str(database))) as con, con:
+                        con.execute("INSERT INTO sessions VALUES(?,?,?)",
+                                    (hashlib.sha256(token.encode()).digest(), "site-a", now + 3600))
+                    before = [self._count(database, sql, args) for sql, args in counts]
+                    handler = pilot_server.Handler.__new__(pilot_server.Handler)
+                    handler.headers = {"Cookie": f"crm_session={token}"}
+                    handler.server = type("Server", (), {
+                        "cursor_key": secrets.token_bytes(32),
+                        "business_date": pilot_server.vietnam_today,
+                    })()
+                    db_path = str(database)
+
+                    def revoking_body(body=dict(body), db_path=db_path, token=token):
+                        # Simulate logout during the slow body read: the token
+                        # is deleted but membership is left intact, so only a
+                        # post-BEGIN session revalidation can deny.
+                        with closing(pilot_server.db(db_path)) as logout, logout:
+                            logout.execute("DELETE FROM sessions WHERE token=?",
+                                           (hashlib.sha256(token.encode()).digest(),))
+                        return dict(body)
+
+                    handler.read_json = revoking_body
+                    with closing(pilot_server.db(str(database))) as con, con:
+                        with self.assertRaises(pilot_server.Denied) as denied:
+                            handler.route(con, "POST", path)
+                    self.assertEqual(401, denied.exception.status,
+                                     f"{path} logout during body read must deny as 401")
+                    after = [self._count(database, sql, args) for sql, args in counts]
+                    self.assertEqual(before, after,
+                                     f"{path} revoked session must not insert new rows")
+
     def test_collection_reads_begin_before_authority_lookup(self):
         # Policy and data must share one snapshot: BEGIN must precede the
         # membership/manager lookup, otherwise a revocation/demotion just
