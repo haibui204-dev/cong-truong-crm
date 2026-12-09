@@ -225,6 +225,19 @@ class App:
             if query:
                 raise MaterialError(400,"Unexpected query")
             dossier_record = body(env, maximum=MAX_DOSSIER_BODY)
+        # Read task/material bodies before resolving identity: a logout,
+        # rotation or expiry during the network read must deny with 401
+        # before any authority check or write (same as dossier POST above).
+        task_record = None
+        task_pre = re.fullmatch(TASKS, path)
+        if task_pre and method == "POST" and task_pre[3] is None and not query:
+            task_record = body(env, maximum=32768)
+        material_record = None
+        material_pre = re.fullmatch(ROOT, path)
+        if material_pre and method == "POST":
+            if query:
+                raise MaterialError(400,"Unexpected query")
+            material_record = body(env)
         with self.connection() as db:
             if path == "/api/session" and method == "POST":
                 return self.login(db,env)
@@ -277,7 +290,11 @@ class App:
                 item = match[3]
                 self.require_account(env, identity)
                 if method == "POST" and item is None and not query:
-                    return 200,tasks.change(db,scope,body(env, maximum=32768)),[]
+                    if task_record is None:
+                        raise MaterialError(400,"Invalid task payload")
+                    # Pre-read body is used so a session invalidation during
+                    # the network read is observed by identity() above as 401.
+                    return 200,tasks.change(db,scope,task_record),[]
                 if method != "GET":
                     raise MaterialError(405,"Unsupported")
                 binding = f"tasks/{scope.workspace}/{scope.project}/{scope.actor}/{item}/"
@@ -302,7 +319,11 @@ class App:
                 if method == "POST":
                     if query:
                         raise MaterialError(400,"Unexpected query")
-                    return self.execute(db,scope,env)
+                    if material_record is None:
+                        raise MaterialError(400,"Invalid purchase payload")
+                    # Pre-read body is used so a session invalidation during
+                    # the network read is observed by identity() above as 401.
+                    return self.execute(db,scope,material_record)
                 if method != "GET":
                     raise MaterialError(405,"Unsupported")
                 try:
@@ -404,8 +425,7 @@ class App:
                               ("Content-Disposition", project_files.attachment_header(metadata)),
                               ("Cross-Origin-Resource-Policy", "same-origin")]
 
-    def execute(self, db, scope, env):
-        record = body(env)
+    def execute(self, db, scope, record):
         action = record.get("action")
         submit = {"title","justification","estimate"}
         target = {"request","version"}
