@@ -585,7 +585,7 @@ class BrowserTests(BrowserFixture):
         self.assertEqual(403,self.http(manager,"POST",self.path,payload,
                                        headers={"X-CRM-Account":author_id})[0])
         self.assertEqual(1,self.db.execute(
-            "SELECT count(*) AS n FROM material_requests WHERE title='Chuyển tài khoản'").fetchone()["n"])
+            "SELECT count(*) AS n FROM material_revisions WHERE title=%s",("Chuyển tài khoản",)).fetchone()["n"])
         # Task update prepared as the assignee: same key under a different account is a new
         # receipt, so the stale bound account must be rejected instead of writing again.
         task_path=self.path.replace("/materials","/tasks")
