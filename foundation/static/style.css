@@ -36,4 +36,15 @@ li button[aria-current="true"] { background: #e1f3f4; border-color: #075d66; }
 .retained-draft h3 { font-size: 1rem; margin: 0 0 .5rem; }
 .recovery .row { justify-content: flex-start; }
 [hidden] { display: none !important; }
+/* Mobile 390px containment: unbreakable dossier refs/titles must shrink and wrap inside cards, lists and history. */
+.toolbar > *, .row > *, .account > *, .columns > *, header > * { min-width: 0; max-width: 100%; }
+#detail, #summary, #name, #notice, #review, #events > li, .retained-draft { overflow-wrap: anywhere; }
+#detail, #events > li, .retained-draft { min-width: 0; max-width: 100%; }
+dl { display: grid; gap: .25rem; margin: 0 0 .7rem; min-width: 0; }
+dt { min-width: 0; }
+dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+li button > span { min-width: 0; }
+li button > span:first-child { flex: 1 1 auto; }
+.badge { flex-shrink: 0; }
+input, select, textarea { min-width: 0; width: 100%; }
 @media (max-width: 690px) { .columns { grid-template-columns: 1fr; } .toolbar label { width: 100%; } #project-content { scroll-margin: 1rem; } }

@@ -343,6 +343,27 @@ class DossierTests(BrowserFixture):
                     expect(older.locator("#retry")).to_be_hidden()
                     self.assertEqual([], self.read(self.user(self.manager))["items"])
 
+    def assert_fits_mobile_viewport(self, page):
+        report = page.evaluate("""() => {
+            const offenders = [];
+            for (const el of document.querySelectorAll("*")) {
+                const rect = el.getBoundingClientRect();
+                if (rect.right > window.innerWidth + 1 || rect.left < -1) {
+                    const style = getComputedStyle(el);
+                    const text = (el.textContent || "").trim().replace(/\\s+/g, " ").slice(0, 80);
+                    offenders.push(el.tagName + "#" + (el.id || "") + "." +
+                        (typeof el.className === "string" ? el.className : "") +
+                        " L=" + Math.round(rect.left) + " R=" + Math.round(rect.right) +
+                        " wrap=" + style.overflowWrap + " minw=" + style.minWidth + " <" + text + ">");
+                }
+            }
+            return {innerWidth: window.innerWidth,
+                    scrollWidth: document.documentElement.scrollWidth,
+                    offenders: offenders.slice(0, 12)};
+        }""")
+        self.assertTrue(report["scrollWidth"] <= report["innerWidth"],
+                        f"mobile 390px overflow: {report}")
+
     def browser_flow(self, author, manager, width):
         self.open_dossiers(author, self.author)
         self.open_dossiers(manager, self.manager, base=self.replica)
@@ -354,7 +375,7 @@ class DossierTests(BrowserFixture):
         author_item = author.locator("#list").get_by_role("button", name=title)
         manager_item = manager.locator("#list").get_by_role("button", name=title)
         self.fill_draft(author, title, first_reference)
-        self.assertTrue(author.evaluate("document.documentElement.scrollWidth <= innerWidth"))
+        self.assert_fits_mobile_viewport(author)
 
         attempts, receipts = [], []
 
@@ -447,7 +468,7 @@ class DossierTests(BrowserFixture):
             for field in (*fields, "Quản lý A", "Phiên bản quy trình duyệt: 1"):
                 expect(versions.nth(index)).to_contain_text(field)
             expect(versions.nth(index).locator("time")).to_have_count(2)
-        self.assertTrue(manager.evaluate("document.documentElement.scrollWidth <= innerWidth"))
+        self.assert_fits_mobile_viewport(manager)
 
     def test_stale_review_requires_reading_new_revision_and_explicit_resend(self):
         self.add_member(self.outsider, "manager")
