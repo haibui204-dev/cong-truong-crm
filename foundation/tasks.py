@@ -129,10 +129,14 @@ def read(db, scope, item, anchor):
                                      (scope.actor,role,*project,task)).fetchone()
                     if row is None:
                         raise MaterialError(404,"Unknown task")
+                    # READ COMMITTED evaluates each statement at its own
+                    # snapshot, so a concurrent update committing between the
+                    # task and event reads would otherwise skew N vs N+1.
+                    # Cap the history at the observed task version.
                     events = db.execute("""SELECT e.version,e.previous_status,e.status,e.occurred_at,c.display_name AS actor
                         FROM task_events e JOIN sandbox_credentials c ON c.account_id=e.actor
-                        WHERE workspace_id=%s AND project_id=%s AND task_id=%s AND version<%s
-                        ORDER BY version DESC LIMIT 21""",(*project,task,anchor or 2**31)).fetchall()
+                        WHERE workspace_id=%s AND project_id=%s AND task_id=%s AND e.version<%s AND e.version<=%s
+                        ORDER BY version DESC LIMIT 21""",(*project,task,anchor or 2**31,row["version"])).fetchall()
                     return {**row,"role":role,"history":events[:20]}, events[19]["version"] if len(events)>20 else None
                 project_name = db.execute("SELECT name FROM projects WHERE workspace_id=%s AND id=%s",project).fetchone()["name"]
                 return {"role":role,"project_name":project_name,"items":rows[:50]}, rows[49]["id"] if len(rows)>50 else None

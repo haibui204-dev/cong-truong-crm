@@ -6,6 +6,7 @@ import unittest
 from secrets import token_bytes
 
 from psycopg_pool import ConnectionPool
+from psycopg_pool.errors import PoolTimeout, TooManyRequests
 
 from foundation.browser_app import App, MESSAGES
 from postgres_fixture import PostgresFixture
@@ -53,6 +54,9 @@ class PoolAdmissionTests(unittest.TestCase):
             with pool.connection():
                 # Timeout: the only connection is held, so acquisition waits
                 # past timeout=0.3 and raises PoolTimeout.
+                with self.assertRaises(PoolTimeout):
+                    with pool.connection(timeout=0.05):
+                        pass
                 status, payload, headers = call(app)
                 self.assertEqual(503, status)
                 self.assertEqual({"message": MESSAGES[503]}, payload)
@@ -90,6 +94,9 @@ class PoolAdmissionTests(unittest.TestCase):
                         self.fail("queue-full waiter never queued; cannot verify TooManyRequests path")
                     time.sleep(0.01)
                 try:
+                    with self.assertRaises(TooManyRequests):
+                        with pool.connection(timeout=5):
+                            pass
                     status, payload, headers = call(app)
                 finally:
                     release.set()

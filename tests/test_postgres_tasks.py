@@ -4,7 +4,7 @@ import unittest
 from uuid import uuid4
 
 from foundation.material_requests import MaterialError, Scope
-from foundation.tasks import change
+from foundation.tasks import change, read as read_task
 from postgres_fixture import PostgresFixture
 
 
@@ -73,3 +73,35 @@ class TaskTests(unittest.TestCase):
         self.expect(409,self.update,self.member,assigned["id"],1,"todo")
         tasks, events = self.counts()
         self.assertEqual((1,2),(tasks,events))
+
+    def test_history_capped_at_task_version_when_update_commits_between_reads(self):
+        from foundation.tasks import change as task_change
+        assigned=self.assign(self.manager,self.member.actor)
+        self.update(self.member,assigned["id"],1,"doing")
+        other=self.fixture.runtime()
+
+        def commit_between_reads():
+            task_change(other,self.manager,{"key":str(uuid4()),"task":str(assigned["id"]),
+                "version":2,"status":"blocked"})
+
+        inner=self.db
+        class ReadProbe:
+            def __init__(self, hooked):
+                self._hooked=hooked
+                self._fired=False
+            def transaction(self):
+                return inner.transaction()
+            def execute(self, query, params=None):
+                result=inner.execute(query,params) if params is not None else inner.execute(query)
+                if not self._fired and isinstance(query,str) and "FROM project_tasks t JOIN" in query:
+                    self._fired=True
+                    self._hooked()
+                return result
+        result,after=read_task(ReadProbe(commit_between_reads),self.member,str(assigned["id"]),None)
+        # The task row observed version 2; the concurrent version 3 commit
+        # between the two READ COMMITTED statements must not skew history.
+        self.assertEqual(2,result["version"])
+        self.assertEqual([2,1],[e["version"] for e in result["history"]])
+        self.assertIsNone(after)
+        self.assertEqual(3,self.owner.execute(
+            "SELECT version FROM project_tasks WHERE id=%s",(assigned["id"],)).fetchone()["version"])
