@@ -1331,6 +1331,177 @@ class BrowserTests(BrowserFixture):
         self.db.execute("UPDATE sandbox_sessions SET expires_at=now() WHERE account_id=%s",(self.author["account"],))
         self.assertEqual(401,self.http(newer,"GET",self.path,base=self.replica)[0])
 
+    def test_material_promotion_plus_expiry_denies_without_summary(self):
+        """Promotion pending + expiry during membership wait must 401 (synthetic only).
+
+        Materials list/detail lock the session before the membership SHARE lock
+        and recheck expiry after the wait. A member promoted to manager while
+        blocked must not receive another author's summary under an expired
+        token that was never simultaneously valid with the new role.
+        """
+        from time import monotonic, sleep
+        import time
+        author, manager = map(self.user, (self.author, self.manager))
+        status, receipt = self.http(author, "POST", self.path, self.purchase("Mẫu tóm tắt nhạy cảm"))
+        self.assertEqual(201, status)
+        material_id = receipt["id"]
+        targets = [self.path, self.path + "/" + material_id]
+        for target in targets:
+            with self.subTest(target=target):
+                self.db.execute("""INSERT INTO project_members VALUES (%s,%s,%s,'member')
+                    ON CONFLICT (workspace_id,project_id,account_id) DO UPDATE SET role='member'""",
+                                (self.author["workspace"], self.author["project"], self.outsider["account"]))
+                viewer = self.user(self.outsider)
+                viewer_id = str(self.outsider["account"])
+                if target.endswith(material_id):
+                    self.assertEqual(404, self.http(viewer, "GET", target,
+                                                    headers={"X-CRM-Account": viewer_id})[0])
+                else:
+                    code, body = self.http(viewer, "GET", target, headers={"X-CRM-Account": viewer_id})
+                    self.assertEqual(200, code)
+                    self.assertNotIn("Mẫu tóm tắt nhạy cảm", json.dumps(body, ensure_ascii=False))
+                self.db.execute("UPDATE sandbox_sessions SET expires_at=clock_timestamp()+make_interval(secs=>1)"
+                                " WHERE account_id=%s", (self.outsider["account"],))
+                promoter = self.fixture.migration()
+                promoter.execute("BEGIN")
+                try:
+                    promoter.execute("""SELECT role FROM project_members
+                        WHERE workspace_id=%s AND project_id=%s AND account_id=%s FOR UPDATE""",
+                                     (self.author["workspace"], self.author["project"], self.outsider["account"]))
+                    promoter_pid = promoter.info.backend_pid
+                    outcome = {}
+
+                    def run():
+                        try:
+                            outcome["status"], outcome["body"] = self.http(
+                                viewer, "GET", target, headers={"X-CRM-Account": viewer_id})
+                        except Exception as error:  # noqa: BLE001 - captured for assertion
+                            outcome["error"] = error
+
+                    thread = Thread(target=run, daemon=True)
+                    thread.start()
+                    deadline = monotonic() + 5
+                    while True:
+                        waiting = self.db.execute(
+                            "SELECT pid FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid))",
+                            (promoter_pid,)).fetchall()
+                        if waiting:
+                            break
+                        if monotonic() > deadline:
+                            self.fail("material read never blocked on promotion membership lock")
+                        sleep(0.01)
+                    time.sleep(1.3)
+                    promoter.execute("""UPDATE project_members SET role='manager'
+                        WHERE workspace_id=%s AND project_id=%s AND account_id=%s""",
+                                     (self.author["workspace"], self.author["project"], self.outsider["account"]))
+                    promoter.execute("COMMIT")
+                finally:
+                    try:
+                        promoter.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                thread.join(timeout=8)
+                self.assertNotIn("error", outcome, str(outcome.get("error")))
+                self.assertEqual(401, outcome["status"], outcome.get("body"))
+                self.assertNotIn("Mẫu tóm tắt nhạy cảm", json.dumps(outcome.get("body"), ensure_ascii=False))
+                self.assertEqual({"message": "Vui lòng đăng nhập bằng tài khoản thử nghiệm."}, outcome["body"])
+                fresh = self.user(self.outsider)
+                code, body = self.http(fresh, "GET", target, headers={"X-CRM-Account": viewer_id})
+                self.assertEqual(200, code, body)
+                self.assertIn("Mẫu tóm tắt nhạy cảm", json.dumps(body, ensure_ascii=False))
+                self.db.execute("""UPDATE project_members SET role='member'
+                    WHERE workspace_id=%s AND project_id=%s AND account_id=%s""",
+                                (self.author["workspace"], self.author["project"], self.outsider["account"]))
+
+    def test_task_promotion_plus_expiry_denies_without_roster(self):
+        """Promotion pending + expiry during membership wait must 401 (synthetic only).
+
+        Tasks list/detail/members lock the session before the membership SHARE
+        lock and recheck expiry after the wait. A member promoted to manager
+        while blocked must not receive the manager roster (or another task
+        summary) under an expired token that was never simultaneously valid
+        with the new role.
+        """
+        from time import monotonic, sleep
+        import time
+        manager = self.user(self.manager)
+        manager_id = str(self.manager["account"])
+        task_path = self.path.replace("/materials", "/tasks")
+        assign = dict(key=str(uuid4()), assignee=str(self.author["account"]),
+                      title="Tóm tắt công việc nhạy cảm", scope="Zone A",
+                      acceptance="Report", due="2026-12-02")
+        status, assigned = self.http(manager, "POST", task_path, assign,
+                                     headers={"X-CRM-Account": manager_id})
+        self.assertEqual(200, status)
+        task_id = assigned["id"]
+        targets = [task_path, task_path + "/" + task_id, task_path + "/members"]
+        for target in targets:
+            with self.subTest(target=target):
+                self.db.execute("""INSERT INTO project_members VALUES (%s,%s,%s,'member')
+                    ON CONFLICT (workspace_id,project_id,account_id) DO UPDATE SET role='member'""",
+                                (self.author["workspace"], self.author["project"], self.outsider["account"]))
+                viewer = self.user(self.outsider)
+                viewer_id = str(self.outsider["account"])
+                if target.endswith("/members"):
+                    self.assertEqual(403, self.http(viewer, "GET", target,
+                                                    headers={"X-CRM-Account": viewer_id})[0])
+                else:
+                    code, body = self.http(viewer, "GET", target, headers={"X-CRM-Account": viewer_id})
+                    self.assertEqual(200, code)
+                self.db.execute("UPDATE sandbox_sessions SET expires_at=clock_timestamp()+make_interval(secs=>1)"
+                                " WHERE account_id=%s", (self.outsider["account"],))
+                promoter = self.fixture.migration()
+                promoter.execute("BEGIN")
+                try:
+                    promoter.execute("""SELECT role FROM project_members
+                        WHERE workspace_id=%s AND project_id=%s AND account_id=%s FOR UPDATE""",
+                                     (self.author["workspace"], self.author["project"], self.outsider["account"]))
+                    promoter_pid = promoter.info.backend_pid
+                    outcome = {}
+
+                    def run():
+                        try:
+                            outcome["status"], outcome["body"] = self.http(
+                                viewer, "GET", target, headers={"X-CRM-Account": viewer_id})
+                        except Exception as error:  # noqa: BLE001 - captured for assertion
+                            outcome["error"] = error
+
+                    thread = Thread(target=run, daemon=True)
+                    thread.start()
+                    deadline = monotonic() + 5
+                    while True:
+                        waiting = self.db.execute(
+                            "SELECT pid FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid))",
+                            (promoter_pid,)).fetchall()
+                        if waiting:
+                            break
+                        if monotonic() > deadline:
+                            self.fail("task read never blocked on promotion membership lock")
+                        sleep(0.01)
+                    time.sleep(1.3)
+                    promoter.execute("""UPDATE project_members SET role='manager'
+                        WHERE workspace_id=%s AND project_id=%s AND account_id=%s""",
+                                     (self.author["workspace"], self.author["project"], self.outsider["account"]))
+                    promoter.execute("COMMIT")
+                finally:
+                    try:
+                        promoter.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                thread.join(timeout=8)
+                self.assertNotIn("error", outcome, str(outcome.get("error")))
+                self.assertEqual(401, outcome["status"], outcome.get("body"))
+                payload = json.dumps(outcome.get("body"), ensure_ascii=False)
+                self.assertNotIn("Tóm tắt công việc nhạy cảm", payload)
+                self.assertNotIn(str(self.manager["account"]), payload)
+                self.assertEqual({"message": "Vui lòng đăng nhập bằng tài khoản thử nghiệm."}, outcome["body"])
+                fresh = self.user(self.outsider)
+                code, body = self.http(fresh, "GET", target, headers={"X-CRM-Account": viewer_id})
+                self.assertEqual(200, code, body)
+                self.db.execute("""UPDATE project_members SET role='member'
+                    WHERE workspace_id=%s AND project_id=%s AND account_id=%s""",
+                                (self.author["workspace"], self.author["project"], self.outsider["account"]))
+
     def test_populated_001_upgrade_preserves_request(self):
         from tempfile import TemporaryDirectory
         from shutil import copy

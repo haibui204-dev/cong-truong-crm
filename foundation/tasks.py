@@ -104,7 +104,7 @@ def change(db, scope, record, session_hash=None):
         return {"id":task,"version":version,"status":status}
 
 
-def read(db, scope, item, anchor):
+def read(db, scope, item, anchor, session_hash=None):
     project = (scope.workspace,scope.project)
     # Task reads hold the FOR SHARE membership lock but must observe a
     # concurrent revocation/demotion as 404. REPEATABLE READ would raise
@@ -117,7 +117,15 @@ def read(db, scope, item, anchor):
                 db.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
                 db.execute("SET LOCAL lock_timeout = '2s'")
                 db.execute("SET LOCAL statement_timeout = '5s'")
+                if session_hash is not None:
+                    _session(db, scope, session_hash)
                 role = _membership(db,scope)
+                if session_hash is not None:
+                    # FOR SHARE serializes logout/rotation but not wall-clock
+                    # expiry during the membership wait above. Recheck with a
+                    # fresh clock_timestamp() while retaining the session
+                    # share lock, before any row return.
+                    _session(db, scope, session_hash)
                 if item == "members":
                     if role != "manager":
                         raise MaterialError(403,"Manager required")

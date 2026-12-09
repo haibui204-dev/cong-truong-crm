@@ -17,7 +17,7 @@ try:
 except ImportError:  # pragma: no cover - pool package always present in slice
     PoolTimeout = TooManyRequests = psycopg.OperationalError
 
-from .material_requests import MaterialError, Scope, command, list_requests
+from .material_requests import MaterialError, Scope, _membership, _session, command, list_requests
 from . import dossiers, project_files, tasks
 from .runtime_roles import RuntimeRoleError, connect_runtime
 
@@ -310,7 +310,7 @@ class App:
                     raw = self.cursor(binding,token=query[6:],size=4 if history else 16)
                     anchor = int.from_bytes(raw,"big") if history else UUID(bytes=raw)
                 try:
-                    result, after = tasks.read(db,scope,item,anchor)
+                    result, after = tasks.read(db,scope,item,anchor, session_hash=self.token_hash(env))
                 except psycopg.errors.SerializationFailure as error:
                     # A task read raced a committed revocation/demotion: fail
                     # closed as 404 so the browser clears private task state
@@ -350,7 +350,7 @@ class App:
                 if view == "mine":
                     binding += "mine/"
                 anchor = UUID(bytes=self.cursor(binding,token=token)) if token is not None else None
-                result = list_requests(db,scope,limit=limit,after=anchor, actionable=view=="mine")
+                result = list_requests(db,scope,limit=limit,after=anchor, actionable=view=="mine", session_hash=self.token_hash(env))
                 after = result["after"]
                 result["after"] = self.cursor(binding,anchor=after.bytes if after else None)
             elif match := re.fullmatch(ROOT+r"/([^/]+)",path):
@@ -365,7 +365,7 @@ class App:
                     if not re.fullmatch(r"before=[A-Za-z0-9_-]+", query):
                         raise MaterialError(400, "Invalid history page")
                     before = int.from_bytes(self.cursor(binding, token=query[7:], size=8), "big")
-                result = detail(db, scope, request, before=before)
+                result = detail(db, scope, request, before=before, session_hash=self.token_hash(env))
                 result["history_after"] = None
                 if result["history_truncated"]:
                     version = result["history"][-1]["version"]
@@ -452,10 +452,22 @@ class App:
         return (201 if action=="submit" else 200),result,[]
 
 
-def detail(db, scope, request, before=None):
+def detail(db, scope, request, before=None, session_hash=None):
     # One snapshot, at most 20 immutable events plus continuation indication.
     with db.transaction():
-        db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        if session_hash is not None:
+            db.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            db.execute("SET LOCAL lock_timeout = '2s'")
+            db.execute("SET LOCAL statement_timeout = '5s'")
+            _session(db, scope, session_hash)
+            _membership(db, scope)
+            # FOR SHARE serializes logout/rotation but not wall-clock expiry
+            # during the membership wait above. Recheck with a fresh
+            # clock_timestamp() while retaining the session share lock,
+            # before any row return.
+            _session(db, scope, session_hash)
+        else:
+            db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         match = db.execute("""SELECT r.id,r.author_id,r.state,r.version,r.revision,v.title,v.justification,v.estimate_vnd,
             m.role
             FROM material_requests r JOIN project_members m

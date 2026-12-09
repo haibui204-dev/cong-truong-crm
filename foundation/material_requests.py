@@ -172,16 +172,25 @@ def command(connection, scope, *, key, action, request=None, version=None, title
                       session_hash)
 
 
-def list_requests(connection, scope, *, limit=50, after=None, actionable=False):
+def list_requests(connection, scope, *, limit=50, after=None, actionable=False, session_hash=None):
     """Stable ID-ordered keyset; the anchor is a position, not an authorization grant."""
     if type(limit) is not int or not 1 <= limit <= 100 or (after is not None and not isinstance(after, UUID)):
         raise MaterialError(400, "Invalid page")
     if not connection.autocommit or connection.info.transaction_status != TransactionStatus.IDLE:
         raise RuntimeError("Use an idle autocommit connection")
     with connection.transaction(), connection.cursor(row_factory=dict_row) as cur:
+        cur.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
         cur.execute("SET LOCAL lock_timeout = '2s'")
         cur.execute("SET LOCAL statement_timeout = '5s'")
+        if session_hash is not None:
+            _session(cur, scope, session_hash)
         role = _membership(cur, scope)
+        if session_hash is not None:
+            # FOR SHARE serializes logout/rotation but not wall-clock expiry
+            # during the membership wait above. Recheck with a fresh
+            # clock_timestamp() while retaining the session share lock,
+            # before any row return.
+            _session(cur, scope, session_hash)
         cursor_sql = "" if after is None else " AND r.id > %s"
         params = (scope.workspace, scope.project, role, scope.actor)
         if actionable:
