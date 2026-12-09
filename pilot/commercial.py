@@ -165,7 +165,7 @@ def list_cases(con,project,role,uid,page):
 # One authorized set query, rather than role/event reads for every candidate.
 INBOX_SQL="""
         SELECT c.kind,c.id,c.project,c.title,c.due FROM commercial_cases c
-        JOIN members m ON m.project=c.project AND m.user=:uid
+        JOIN members m ON m.project=c.project AND m.user=:uid AND m.active=1
         WHERE c.state IN ('review','approval','returned','approved')
         AND ((c.author=:uid AND c.state='returned') OR (c.author<>:uid AND (
           (c.kind='contract' AND c.state='review' AND m.role='manager') OR
@@ -206,7 +206,7 @@ def create(con,project,role,uid,data,key=None):
 
 def authorized(con,rid,uid):
     r=con.execute("""
-        SELECT c.*,m.role FROM commercial_cases c JOIN members m ON m.project=c.project AND m.user=?
+        SELECT c.*,m.role FROM commercial_cases c JOIN members m ON m.project=c.project AND m.user=? AND m.active=1
         WHERE c.id=?
     """,(uid,rid)).fetchone()
     if r is None:

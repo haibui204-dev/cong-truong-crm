@@ -42,6 +42,23 @@ def _membership(cur, scope):
     return row["role"]
 
 
+def _session(cur, scope, token_hash):
+    # Revalidate the already-authenticated token inside the write txn and
+    # hold its row lock before any project/record lock: a logout, rotation
+    # or expiry committing while the writer waits for those locks must deny
+    # with 401 instead of writing under an invalid token. FOR SHARE needs
+    # only the runtime SELECT grant and conflicts with the concurrent
+    # DELETE/UPDATE that invalidates the session.
+    if token_hash is None:
+        raise MaterialError(401, "Session required")
+    row = cur.execute("""SELECT s.account_id, c.enabled FROM sandbox_sessions s
+        JOIN sandbox_credentials c USING (account_id)
+        WHERE s.token_hash=%s AND s.expires_at > clock_timestamp() FOR SHARE""",
+                      (token_hash,)).fetchone()
+    if row is None or not row["enabled"] or row["account_id"] != scope.actor:
+        raise MaterialError(401, "Session required")
+
+
 def _apply(cur, scope, key, action, request, version, title, justification, estimate, reason):
     role = _membership(cur, scope)
     project = (scope.workspace, scope.project)
@@ -113,7 +130,7 @@ def _apply(cur, scope, key, action, request, version, title, justification, esti
 
 
 def command(connection, scope, *, key, action, request=None, version=None, title=None,
-            justification=None, estimate=None, reason=None):
+            justification=None, estimate=None, reason=None, session_hash=None):
     if not isinstance(key, UUID) or action not in ("submit", "resubmit", "approve", "return"):
         raise MaterialError(400, "Command key or action invalid")
     if action in {"submit", "resubmit"}:
@@ -130,6 +147,8 @@ def command(connection, scope, *, key, action, request=None, version=None, title
         cur.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
         cur.execute("SET LOCAL lock_timeout = '2s'")
         cur.execute("SET LOCAL statement_timeout = '5s'")
+        if session_hash is not None:
+            _session(cur, scope, session_hash)
         return _apply(cur, scope, key, action, request, version, title, justification, estimate, reason)
 
 

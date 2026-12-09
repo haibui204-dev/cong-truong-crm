@@ -249,5 +249,143 @@ class SessionInvalidationDuringBodyReadTests(unittest.TestCase):
                                  f"{mode} during body read must not write business or history rows")
 
 
+class SessionInvalidationInsideWriteTxnTests(unittest.TestCase):
+    """In-txn session row lock wins over a passed autocommit identity (synthetic only).
+
+    The pre-read identity() can pass, then a logout, rotation or expiry can
+    commit while the write waits for its project/record lock. Revalidating
+    the token inside the write txn with a SELECT FOR SHARE row lock held
+    before any membership/project/record lock must deny with 401 and leave
+    business, history and idempotency receipts unchanged. The owner
+    connection invalidates while the runtime connection writes: invalidation
+    via the second connection wins.
+    """
+
+    def setUp(self):
+        self.fixture = PostgresFixture(self, create_schema=False)
+        schema = self.fixture.schema
+        self.key = token_bytes(32)
+        self.owner = self.fixture.owner
+        self.author, self.manager, _ = seed(self.owner, schema)
+        self.fixture.configure()
+        self.runtime = self.fixture.runtime()
+        self.app = App(self.fixture.runtime_dsn, schema, "http://127.0.0.1:8765", self.key)
+
+    def create_session(self, account_id):
+        token_hash = token_bytes(32)
+        self.owner.execute(
+            "INSERT INTO sandbox_sessions VALUES (%s,%s,clock_timestamp()+make_interval(secs=>3600))",
+            (account_id, token_hash))
+        return token_hash
+
+    def invalidate(self, mode, account_id, token_hash):
+        if mode == "logout":
+            self.owner.execute("DELETE FROM sandbox_sessions WHERE account_id=%s", (account_id,))
+        elif mode == "rotate":
+            self.owner.execute("UPDATE sandbox_sessions SET token_hash=%s WHERE account_id=%s",
+                               (sha256(token_bytes(32)).digest(), account_id))
+        else:
+            self.owner.execute("UPDATE sandbox_sessions SET expires_at=clock_timestamp()-make_interval(secs=>1)"
+                               " WHERE account_id=%s", (account_id,))
+
+    def material_counts(self):
+        return {
+            name: self.owner.execute(f"SELECT count(*) AS n FROM {table}").fetchone()["n"]
+            for name, table in (("requests", "material_requests"),
+                                ("revisions", "material_revisions"),
+                                ("events", "material_events"),
+                                ("commands", "material_commands"))
+        }
+
+    def task_counts(self):
+        return {
+            name: self.owner.execute(f"SELECT count(*) AS n FROM {table}").fetchone()["n"]
+            for name, table in (("tasks", "project_tasks"), ("events", "task_events"))
+        }
+
+    def dossier_counts(self):
+        return {
+            name: self.owner.execute(f"SELECT count(*) AS n FROM {table}").fetchone()["n"]
+            for name, table in (("dossiers", "technical_dossiers"),
+                                ("revisions", "technical_revisions"),
+                                ("events", "technical_events"))
+        }
+
+    def test_material_invalidation_after_identity_denies_without_write(self):
+        from foundation.material_requests import MaterialError, Scope, command
+        scope = Scope(self.author["workspace"], self.author["project"], self.author["account"])
+        # A valid session still writes: the row lock must not break the happy path.
+        valid_hash = self.create_session(self.author["account"])
+        command(self.runtime, scope, key=uuid4(), action="submit",
+                title="Mẫu hợp lệ", justification="Lắp đặt", estimate=100,
+                session_hash=valid_hash)
+        for mode in ("logout", "rotate", "expiry"):
+            with self.subTest(mode=mode):
+                stale = self.create_session(self.author["account"])
+                before = self.material_counts()
+                # identity() in autocommit would have passed before this commit;
+                # the owner commit below lands before the write txn starts.
+                self.invalidate(mode, self.author["account"], stale)
+                with self.assertRaises(MaterialError) as denied:
+                    command(self.runtime, scope, key=uuid4(), action="submit",
+                            title=f"Mẫu {mode}", justification="Lắp đặt", estimate=100,
+                            session_hash=stale)
+                self.assertEqual(401, denied.exception.status)
+                self.assertEqual(before, self.material_counts(),
+                                 f"{mode} after identity must not write business/history/receipt rows")
+
+    def test_task_invalidation_after_identity_denies_without_write(self):
+        from foundation.material_requests import MaterialError, Scope
+        from foundation import tasks as task_service
+        scope = Scope(self.manager["workspace"], self.manager["project"], self.manager["account"])
+        valid_hash = self.create_session(self.manager["account"])
+        task_service.change(self.runtime, scope,
+                            {"key": str(uuid4()), "assignee": str(self.author["account"]),
+                             "title": "Kiểm tra hợp lệ", "scope": "Zone A",
+                             "acceptance": "Report", "due": "2026-12-02"},
+                            session_hash=valid_hash)
+        for mode in ("logout", "rotate", "expiry"):
+            with self.subTest(mode=mode):
+                stale = self.create_session(self.manager["account"])
+                before = self.task_counts()
+                self.invalidate(mode, self.manager["account"], stale)
+                with self.assertRaises(MaterialError) as denied:
+                    task_service.change(self.runtime, scope,
+                                        {"key": str(uuid4()), "assignee": str(self.author["account"]),
+                                         "title": f"Kiểm tra {mode}", "scope": "Zone A",
+                                         "acceptance": "Report", "due": "2026-12-02"},
+                                        session_hash=stale)
+                self.assertEqual(401, denied.exception.status)
+                self.assertEqual(before, self.task_counts(),
+                                 f"{mode} after identity must not write business/history rows")
+
+    def test_dossier_invalidation_after_identity_denies_without_write(self):
+        from foundation.material_requests import MaterialError, Scope
+        from foundation import dossiers as dossier_service
+        scope = Scope(self.author["workspace"], self.author["project"], self.author["account"])
+        valid_hash = self.create_session(self.author["account"])
+        dossier_service.change(self.runtime, scope,
+                               {"action": "submit", "key": str(uuid4()),
+                                "title": "Hồ sơ hợp lệ", "category": "drawing",
+                                "due": "2026-12-02", "reference": "MAU-VALID01",
+                                "scope": "Pham vi", "evidence": "Bang chung"},
+                               session_hash=valid_hash)
+        for mode in ("logout", "rotate", "expiry"):
+            with self.subTest(mode=mode):
+                stale = self.create_session(self.author["account"])
+                before = self.dossier_counts()
+                self.invalidate(mode, self.author["account"], stale)
+                with self.assertRaises(MaterialError) as denied:
+                    dossier_service.change(self.runtime, scope,
+                                           {"action": "submit", "key": str(uuid4()),
+                                            "title": f"Hồ sơ {mode}", "category": "drawing",
+                                            "due": "2026-12-02", "reference": "MAU-INVALID01",
+                                            "scope": "Pham vi", "evidence": "Bang chung"},
+                                           session_hash=stale)
+                self.assertEqual(401, denied.exception.status)
+                self.assertEqual(before, self.dossier_counts(),
+                                 f"{mode} after identity must not write business/history rows")
+
+
 if __name__ == "__main__":
     unittest.main()

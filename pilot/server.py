@@ -21,7 +21,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY, name TEXT NOT NULL, salt BLOB NOT NULL, secret BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY, name TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS members(project TEXT REFERENCES projects(id), user TEXT REFERENCES users(id),
- role TEXT NOT NULL CHECK(role IN ('manager','worker')), PRIMARY KEY(project,user));
+ role TEXT NOT NULL CHECK(role IN ('manager','worker')), active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1)), PRIMARY KEY(project,user));
 CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY, project TEXT NOT NULL REFERENCES projects(id),
  title TEXT NOT NULL, scope TEXT NOT NULL, acceptance TEXT NOT NULL, due TEXT NOT NULL, assignee TEXT NOT NULL,
  status TEXT NOT NULL CHECK(status IN ('todo','doing','blocked','done')), version INTEGER NOT NULL CHECK(version>0),
@@ -153,7 +153,20 @@ def db(path):
     con.row_factory=sqlite3.Row
     con.execute("PRAGMA foreign_keys=ON")
     con.create_function("search_fold",1,read_pages.folded,deterministic=True)
+    ensure_members_active(con)
     return con
+
+def ensure_members_active(con):
+    # Disposable rebuild: existing pilot files created before the active flag
+    # keep their rows; new files get the flag from SCHEMA. Revocation is a
+    # soft update (active=0) so history survives while reads/writes deny.
+    try:
+        cols={r["name"] for r in con.execute("PRAGMA table_info(members)")}
+    except sqlite3.OperationalError:
+        return
+    if cols and "active" not in cols:
+        con.execute("ALTER TABLE members ADD COLUMN active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1))")
+        con.execute("UPDATE members SET active=1 WHERE active IS NULL")
 
 def digest(password,salt):
     return hashlib.scrypt(password.encode(),salt=salt,n=16384,r=8,p=1)
@@ -161,6 +174,7 @@ def digest(password,salt):
 def init(path):
     with closing(db(path)) as con, con:
         con.executescript(SCHEMA + commercial.SCHEMA)
+        ensure_members_active(con)
         if con.execute("SELECT 1 FROM users LIMIT 1").fetchone():
             return {}
         creds = {u: secrets.token_urlsafe(21) for u in DEMO_USERS}
@@ -168,7 +182,7 @@ def init(path):
             salt=secrets.token_bytes(16)
             con.execute("INSERT INTO users VALUES (?,?,?,?)",(u,DEMO_USERS[u],salt,digest(p,salt)))
         con.executemany("INSERT INTO projects VALUES(?,?)",[("A","Công trường mẫu A"),("B","Công trường mẫu B")])
-        con.executemany("INSERT INTO members VALUES(?,?,?)",[("A","pm-a","manager"),("A","site-a","worker"),("B","site-b","worker"),
+        con.executemany("INSERT INTO members(project,user,role) VALUES(?,?,?)",[("A","pm-a","manager"),("A","site-a","worker"),("B","site-b","worker"),
                            ("A","finance-a","worker"),("A","director-a","worker"),("A","archive-a","worker")])
         con.executemany("INSERT INTO payment_roles VALUES(?,?,?)",[("A","pm-a","technical_reviewer"),
                            ("A","finance-a","finance_reviewer"),("A","director-a","final_approver"),
@@ -187,7 +201,7 @@ def not_found():
     raise Denied(404,"Không tìm thấy trong phạm vi được cấp.")
 
 def member(con, uid, project):
-    role=con.execute("SELECT role FROM members WHERE user=? AND project=?",(uid,project)).fetchone()
+    role=con.execute("SELECT role FROM members WHERE user=? AND project=? AND active=1",(uid,project)).fetchone()
     if role is None:
         not_found()
     return role["role"]
@@ -285,15 +299,15 @@ def proposal_change(con,row,role,uid,data,key=None):
 INBOX_SQL="""
         SELECT 'task' AS kind,id,project,title,due FROM tasks
         WHERE assignee=:uid AND status<>'done' AND
-            EXISTS(SELECT 1 FROM members WHERE project=tasks.project AND user=:uid)
+            EXISTS(SELECT 1 FROM members WHERE project=tasks.project AND user=:uid AND active=1)
         UNION ALL
         SELECT 'correspondence',id,project,title,due FROM correspondence
         WHERE assignee=:uid AND processed_at IS NULL AND
-            EXISTS(SELECT 1 FROM members WHERE project=correspondence.project AND user=:uid)
+            EXISTS(SELECT 1 FROM members WHERE project=correspondence.project AND user=:uid AND active=1)
         UNION ALL
         SELECT 'travel',id,project,title,due FROM travel_requests
         WHERE author<>:uid AND EXISTS(SELECT 1 FROM members WHERE project=travel_requests.project
-            AND user=:uid AND role='manager') AND
+            AND user=:uid AND role='manager' AND active=1) AND
             NOT EXISTS(SELECT 1 FROM travel_decisions WHERE request=travel_requests.id)
         UNION ALL
         SELECT 'payment_case',id,project,title,due FROM payment_cases p
@@ -301,18 +315,19 @@ INBOX_SQL="""
             EXISTS(SELECT 1 FROM payment_roles r WHERE r.project=p.project AND r.user=:uid AND r.role=
                 CASE p.state WHEN 'technical_review' THEN 'technical_reviewer' WHEN 'finance_review' THEN 'finance_reviewer'
                 WHEN 'approval' THEN 'final_approver' WHEN 'approved' THEN 'completion_recorder' END)
+            AND EXISTS(SELECT 1 FROM members WHERE project=p.project AND user=:uid AND active=1)
         UNION ALL
         SELECT 'technical',id,project,title,due FROM technical_cases t
         WHERE (t.author<>:uid AND t.state='submitted' AND EXISTS(SELECT 1 FROM members
-               WHERE project=t.project AND user=:uid AND role='manager'))
+               WHERE project=t.project AND user=:uid AND role='manager' AND active=1))
            OR (t.author=:uid AND t.state='returned' AND EXISTS(SELECT 1 FROM members
-               WHERE project=t.project AND user=:uid))
+               WHERE project=t.project AND user=:uid AND active=1))
         UNION ALL
         SELECT 'proposal',id,project,title,NULL FROM proposals
         WHERE (author<>:uid AND state='submitted' AND EXISTS(SELECT 1 FROM members
-               WHERE project=proposals.project AND user=:uid AND role='manager'))
+               WHERE project=proposals.project AND user=:uid AND role='manager' AND active=1))
            OR (author=:uid AND state='returned' AND EXISTS(SELECT 1 FROM members
-               WHERE project=proposals.project AND user=:uid))
+               WHERE project=proposals.project AND user=:uid AND active=1))
     """+" UNION ALL "+commercial.INBOX_SQL
 
 def inbox(con,uid,page,today):
@@ -356,7 +371,7 @@ def inbox(con,uid,page,today):
     return result
 
 def case_roles(con,project,uid):
-    return {r["role"] for r in con.execute("SELECT role FROM payment_roles WHERE project=? AND user=?",(project,uid))}
+    return {r["role"] for r in con.execute("SELECT r.role FROM payment_roles r JOIN members m ON m.project=r.project AND m.user=r.user AND m.active=1 WHERE r.project=? AND r.user=?",(project,uid))}
 
 def case_history(con,cid,page):
     return page.select(con,"""
@@ -422,7 +437,7 @@ def collection_view(con,uid,path,params,key,business_date):
     if path=="/api/projects":
         p=page()
         return searched(p,"""SELECT p.id,p.name,m.role FROM projects p
-            JOIN members m ON m.project=p.id WHERE m.user=?""",(uid,),
+            JOIN members m ON m.project=p.id AND m.active=1 WHERE m.user=?""",(uid,),
             ("name","id"),(("id",False),))
     if path=="/api/inbox":
         today=business_date()
@@ -433,7 +448,7 @@ def collection_view(con,uid,path,params,key,business_date):
     if m:
         if params:
             raise read_pages.Error()
-        row=con.execute("""SELECT p.id,p.name,m.role FROM projects p JOIN members m ON m.project=p.id
+        row=con.execute("""SELECT p.id,p.name,m.role FROM projects p JOIN members m ON m.project=p.id AND m.active=1
             WHERE p.id=? AND m.user=?""",(m[1],uid)).fetchone()
         if row is None:
             not_found()
@@ -477,7 +492,7 @@ def collection_view(con,uid,path,params,key,business_date):
                         ("title","assignee"),dated)
     if resource=="members":
         return searched(p,"""SELECT m.user,u.name FROM members m JOIN users u ON u.id=m.user
-            WHERE m.project=?""",(project,),("name","user"),(("user",False),))
+            WHERE m.project=? AND m.active=1""",(project,),("name","user"),(("user",False),))
     if resource=="audit":
         return searched(p,"SELECT * FROM audit WHERE project=?",(project,),
                         ("actor","action"),(("id",True),))
@@ -557,7 +572,7 @@ def history_view(con,uid,path,params,key):
                "(r.author=? OR m.role='manager')" if resource=="technical" else
                "(r.author=? OR EXISTS(SELECT 1 FROM payment_roles pr WHERE pr.project=r.project AND pr.user=?))")
     args=(uid,rid,uid,uid) if resource=="payment-cases" else (uid,rid,uid)
-    row=con.execute("SELECT r.id FROM "+table+" r JOIN members m ON m.project=r.project AND m.user=? WHERE r.id=? AND "+condition,args).fetchone()
+    row=con.execute("SELECT r.id FROM "+table+" r JOIN members m ON m.project=r.project AND m.user=? AND m.active=1 WHERE r.id=? AND "+condition,args).fetchone()
     if row is None:
         not_found()
     functions={"proposals":proposal_history,"technical":technical_history,"payment-cases":case_history}
@@ -746,7 +761,7 @@ class Handler(BaseHTTPRequestHandler):
             if data is not None:
                 require_session(con,session)
             row=con.execute("""
-                SELECT t.*,m.role FROM technical_cases t JOIN members m ON m.project=t.project AND m.user=?
+                SELECT t.*,m.role FROM technical_cases t JOIN members m ON m.project=t.project AND m.user=? AND m.active=1
                 WHERE t.id=? AND (t.author=? OR m.role='manager')
             """,(uid,rid,uid)).fetchone()
             if row is None:
@@ -815,7 +830,7 @@ class Handler(BaseHTTPRequestHandler):
             if method=="PATCH":
                 require_session(con,session)
             row=con.execute("""
-                SELECT p.* FROM payment_cases p JOIN members m ON m.project=p.project AND m.user=?
+                SELECT p.* FROM payment_cases p JOIN members m ON m.project=p.project AND m.user=? AND m.active=1
                 WHERE p.id=? AND (p.author=? OR EXISTS(
                     SELECT 1 FROM payment_roles r WHERE r.project=p.project AND r.user=?))
             """,(uid,cid,uid,uid)).fetchone()
@@ -870,7 +885,7 @@ class Handler(BaseHTTPRequestHandler):
                 return ok(201,{"id":rid,"state":"submitted"})
             if role!="manager":
                 raise Denied(403,"Chỉ quản lý được giao công văn.")
-            if not con.execute("SELECT 1 FROM members WHERE project=? AND user=?",(project,assignee)).fetchone():
+            if not con.execute("SELECT 1 FROM members WHERE project=? AND user=? AND active=1",(project,assignee)).fetchone():
                 bad("Người xử lý phải thuộc dự án.")
             con.execute("INSERT INTO correspondence VALUES(?,?,?,?,?,?,?,NULL)",(rid,project,title,due,assignee,uid,now))
             return ok(201,{"id":rid,"processed_at":None})
@@ -885,7 +900,7 @@ class Handler(BaseHTTPRequestHandler):
             if resource=="travel":
                 row=con.execute("""
                     SELECT t.*,m.role,COALESCE(d.outcome,'submitted') AS state,d.reviewer,d.reason,d.at AS decided_at
-                    FROM travel_requests t JOIN members m ON m.project=t.project AND m.user=?
+                    FROM travel_requests t JOIN members m ON m.project=t.project AND m.user=? AND m.active=1
                     LEFT JOIN travel_decisions d ON d.request=t.id
                     WHERE t.id=? AND (t.author=? OR m.role='manager')
                 """,(uid,rid,uid)).fetchone()
@@ -907,7 +922,7 @@ class Handler(BaseHTTPRequestHandler):
                 con.execute("INSERT INTO travel_decisions VALUES(?,?,?,?,?)",(rid,uid,outcome,reason,now))
                 return ok(200,{**result,"state":outcome,"reviewer":uid,"reason":reason,"decided_at":now})
             row=con.execute("""
-                SELECT c.* FROM correspondence c JOIN members m ON m.project=c.project AND m.user=?
+                SELECT c.* FROM correspondence c JOIN members m ON m.project=c.project AND m.user=? AND m.active=1
                 WHERE c.id=? AND (c.assignee=? OR m.role='manager')
             """,(uid,rid,uid)).fetchone()
             if not row:
@@ -1023,7 +1038,7 @@ class Handler(BaseHTTPRequestHandler):
             if method=="PATCH":
                 require_session(con,session)
             row=con.execute("""
-                SELECT p.*, m.role FROM proposals p JOIN members m ON m.project=p.project AND m.user=?
+                SELECT p.*, m.role FROM proposals p JOIN members m ON m.project=p.project AND m.user=? AND m.active=1
                 WHERE p.id=? AND (p.author=? OR (m.role='manager' AND p.state<>'draft'))
             """,(uid,m[1],uid)).fetchone()
             if row is None:
@@ -1062,7 +1077,7 @@ class Handler(BaseHTTPRequestHandler):
                 role=member(con,uid,pid)
                 if role!="manager":
                     raise Denied(403,"Chỉ quản lý dự án có quyền này.")
-                if not con.execute("SELECT 1 FROM members WHERE project=? AND user=?",(pid,assignee)).fetchone():
+                if not con.execute("SELECT 1 FROM members WHERE project=? AND user=? AND active=1",(pid,assignee)).fetchone():
                     bad("Người nhận việc phải thuộc dự án.")
                 task={"id":secrets.token_hex(12),"project":pid,"title":title,
                       "scope":scope,"acceptance":acceptance,
@@ -1080,7 +1095,7 @@ class Handler(BaseHTTPRequestHandler):
             if method=="PATCH":
                 con.execute("BEGIN IMMEDIATE")
                 require_session(con,session)
-            task=con.execute("SELECT tasks.*,members.role FROM tasks JOIN members ON tasks.project=members.project WHERE tasks.id=? AND members.user=?",(tid,uid)).fetchone()
+            task=con.execute("SELECT tasks.*,members.role FROM tasks JOIN members ON tasks.project=members.project AND members.active=1 WHERE tasks.id=? AND members.user=?",(tid,uid)).fetchone()
             if task is None:
                 not_found()
             result=dict(task)

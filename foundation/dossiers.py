@@ -10,7 +10,7 @@ from psycopg.pq import TransactionStatus
 from psycopg.rows import dict_row
 
 from . import project_files
-from .material_requests import MaterialError, _membership, _short
+from .material_requests import MaterialError, _membership, _session, _short
 from .tasks import identifier
 
 
@@ -80,7 +80,7 @@ def _current(cur, scope, role, dossier, action):
     return row
 
 
-def change(db, scope, record, *, object_store=None):
+def change(db, scope, record, *, object_store=None, session_hash=None):
     draft = _draft(record)
     action = draft["action"]
     key = identifier(draft.pop("key"))
@@ -97,6 +97,8 @@ def change(db, scope, record, *, object_store=None):
         cur.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
         cur.execute("SET LOCAL lock_timeout = '2s'")
         cur.execute("SET LOCAL statement_timeout = '5s'")
+        if session_hash is not None:
+            _session(cur, scope, session_hash)
         role = _membership(cur, scope)
         # Same scoped key has one writer even before its dossier ID is known.
         cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 4705))",

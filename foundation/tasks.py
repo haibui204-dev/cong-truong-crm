@@ -6,7 +6,7 @@ from uuid import UUID, uuid4
 
 import psycopg.errors
 
-from .material_requests import MaterialError, Scope, _membership, _short
+from .material_requests import MaterialError, Scope, _membership, _session, _short
 
 
 def identifier(value):
@@ -19,7 +19,7 @@ def identifier(value):
     return parsed
 
 
-def change(db, scope, record):
+def change(db, scope, record, session_hash=None):
     fields = set(record)
     create = fields == {"key","title","assignee","scope","due","acceptance"}
     if not create and fields != {"key","task","version","status"}:
@@ -43,6 +43,8 @@ def change(db, scope, record):
     fingerprint = sha256(json.dumps(record,sort_keys=True,separators=(",",":")).encode()).hexdigest()
     project = (scope.workspace,scope.project)
     with db.transaction():
+        if session_hash is not None:
+            _session(db, scope, session_hash)
         role = _membership(db,scope)
         if create:
             if role != "manager":

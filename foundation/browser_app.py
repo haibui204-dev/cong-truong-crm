@@ -284,7 +284,8 @@ class App:
                 self.require_account(env, identity)
                 if file_match:
                     return self.dossier_file_api(db, identity, method, file_match)
-                return self.dossier_api(db, identity, method, dossier_match, query, dossier_record)
+                return self.dossier_api(db, identity, method, dossier_match, query, dossier_record,
+                                        session_hash=self.token_hash(env))
             elif match := re.fullmatch(TASKS,path):
                 scope = Scope(uuid(match[1]),uuid(match[2]),identity["id"])
                 item = match[3]
@@ -294,7 +295,9 @@ class App:
                         raise MaterialError(400,"Invalid task payload")
                     # Pre-read body is used so a session invalidation during
                     # the network read is observed by identity() above as 401.
-                    return 200,tasks.change(db,scope,task_record),[]
+                    # The in-txn session row lock below covers an invalidation
+                    # committing while this write waits for project/record locks.
+                    return 200,tasks.change(db,scope,task_record, session_hash=self.token_hash(env)),[]
                 if method != "GET":
                     raise MaterialError(405,"Unsupported")
                 binding = f"tasks/{scope.workspace}/{scope.project}/{scope.actor}/{item}/"
@@ -323,7 +326,9 @@ class App:
                         raise MaterialError(400,"Invalid purchase payload")
                     # Pre-read body is used so a session invalidation during
                     # the network read is observed by identity() above as 401.
-                    return self.execute(db,scope,material_record)
+                    # The in-txn session row lock below covers an invalidation
+                    # committing while this write waits for project/record locks.
+                    return self.execute(db,scope,material_record, session_hash=self.token_hash(env))
                 if method != "GET":
                     raise MaterialError(405,"Unsupported")
                 try:
@@ -368,10 +373,10 @@ class App:
                 raise MaterialError(404,"Unknown page")
         return 200, result, []
 
-    def dossier_api(self, db, identity, method, match, query, record):
+    def dossier_api(self, db, identity, method, match, query, record, session_hash=None):
         scope = Scope(uuid(match[1]),uuid(match[2]),identity["id"])
         if record is not None:
-            receipt = dossiers.change(db, scope, record, object_store=self.object_store)
+            receipt = dossiers.change(db, scope, record, object_store=self.object_store, session_hash=session_hash)
             return (201 if record["action"] == "submit" else 200), receipt, []
         if method != "GET":
             raise MaterialError(405,"Unsupported")
@@ -425,7 +430,7 @@ class App:
                               ("Content-Disposition", project_files.attachment_header(metadata)),
                               ("Cross-Origin-Resource-Policy", "same-origin")]
 
-    def execute(self, db, scope, record):
+    def execute(self, db, scope, record, session_hash=None):
         action = record.get("action")
         submit = {"title","justification","estimate"}
         target = {"request","version"}
@@ -442,7 +447,7 @@ class App:
         record["key"] = uuid(record["key"])
         if "request" in record:
             record["request"] = uuid(record["request"])
-        result = command(db,scope,**record)
+        result = command(db,scope, session_hash=session_hash, **record)
         return (201 if action=="submit" else 200),result,[]
 
 
