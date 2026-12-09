@@ -683,6 +683,9 @@ class BrowserTests(BrowserFixture):
             expect(page.locator("#more-members")).to_be_hidden()
             self.assertTrue(page.evaluate("document.getElementById('more-members').hidden"),
                             "demotion must clear roster pagination, not only hide the form")
+            # browser_login rotated the manager session (002 unique account_id),
+            # so re-auth a fresh client; the pre-login T-A would 401.
+            manager = self.user(self.manager)
             # HTTP view matches the same-page state: tasks read as member, members forbidden.
             self.assertEqual(200, self.http(manager, "GET", task_path,
                                             headers={"X-CRM-Account": manager_id})[0])
