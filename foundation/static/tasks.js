@@ -67,6 +67,21 @@ async function members(append=false) {
   for (const row of page.items) select.add(new Option(row.name,row.id));
   nextMembers=page.after; $("more-members").hidden=!nextMembers;
 }
+async function roster(append=false) {
+  try {
+    await members(append);
+    return "manager";
+  } catch (error) {
+    if (error.status!==403) throw error;
+    // A demotion may land between discovery (list) and roster (members):
+    // recheck the bound task list. A surviving member keeps the list while
+    // list() clears assignment/roster/cursor; revocation or account mismatch
+    // fails the recheck and propagates for a full reset.
+    const current=await list();
+    if (current==="manager") throw error;
+    return current;
+  }
+}
 function history(row,append) {
   if (!append) $("events").replaceChildren();
   for (const e of row.history) {
@@ -119,7 +134,7 @@ $("update").onsubmit=e=>{e.preventDefault(); const status=$("update").elements.s
 });};
 $("retry").onclick=()=>run(send); $("refresh").onclick=()=>run(refreshSaved);
 $("reload").onclick=()=>run(async()=>{await list(); if (current) await detail(current.id);});
-$("more").onclick=()=>run(()=>list(true)); $("more-members").onclick=()=>run(()=>members(true));
+$("more").onclick=()=>run(()=>list(true)); $("more-members").onclick=()=>run(()=>roster(true));
 $("older").onclick=()=>run(async()=>history(await api(pageUrl(base+"/"+current.id,nextHistory)),true));
 void run(async()=>{
   if (!base) throw new Error("Hãy chọn dự án tại màn hình đề xuất mua vật tư.");
@@ -128,6 +143,9 @@ void run(async()=>{
     throw Object.assign(new Error("Tài khoản đã thay đổi. Hãy mở lại từ danh sách dự án."),{status:403});
   }
   const role=await list();
-  if (role==="manager") { await members(); $("assign").hidden=false; }
+  if (role==="manager") {
+    const current=await roster();
+    if (current==="manager") $("assign").hidden=false;
+  }
   $("workspace").hidden=false;
 });

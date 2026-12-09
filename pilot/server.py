@@ -798,23 +798,30 @@ class Handler(BaseHTTPRequestHandler):
         m=re.fullmatch(r"/api/projects/([A-Z])/(travel|correspondence)",path)
         if m and method in ("GET","POST"):
             project, resource=m.groups()
-            role=member(con,uid,project)
+            # Read and validate the body before acquiring the writer lock;
+            # never wait for network input while holding BEGIN IMMEDIATE.
             data=self.read_json()
             title=text_value(data,"title",150)
             due=data.get("due")
             if not due_date(due):
                 bad("Ngày không hợp lệ.")
-            rid=secrets.token_hex(12)
-            now=int(time.time())
             if resource=="travel":
                 if "amount_vnd" in data:
                     bad("Đơn này không dùng cho tạm ứng hoặc chi phí.")
                 purpose=text_value(data,"purpose",1500)
+            else:
+                assignee=text_value(data,"assignee",80)
+            rid=secrets.token_hex(12)
+            now=int(time.time())
+            con.execute("BEGIN IMMEDIATE")
+            # Recheck membership/role inside the write txn: a demotion
+            # during the body read must deny without inserting new rows.
+            role=member(con,uid,project)
+            if resource=="travel":
                 con.execute("INSERT INTO travel_requests VALUES(?,?,?,?,?,?,?)",(rid,project,uid,title,purpose,due,now))
                 return ok(201,{"id":rid,"state":"submitted"})
             if role!="manager":
                 raise Denied(403,"Chỉ quản lý được giao công văn.")
-            assignee=text_value(data,"assignee",80)
             if not con.execute("SELECT 1 FROM members WHERE project=? AND user=?",(project,assignee)).fetchone():
                 bad("Người xử lý phải thuộc dự án.")
             con.execute("INSERT INTO correspondence VALUES(?,?,?,?,?,?,?,NULL)",(rid,project,title,due,assignee,uid,now))

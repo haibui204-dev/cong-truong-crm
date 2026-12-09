@@ -137,6 +137,9 @@ class PilotTocTouTests(unittest.TestCase):
                  {"assignee": "site-a", "title": "Viec demotion",
                   "scope": "Pham vi", "acceptance": "Tieu chi", "due": "2026-12-02"},
                  "SELECT COUNT(*) FROM tasks", ()),
+                ("correspondence", "/api/projects/A/correspondence",
+                 {"title": "Cong van demotion", "due": "2026-12-02", "assignee": "site-a"},
+                 "SELECT COUNT(*) FROM correspondence", ()),
             ]
             for label, path, body, count_sql, args in cases:
                 with self.subTest(endpoint=label):
