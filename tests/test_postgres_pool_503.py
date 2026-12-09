@@ -274,7 +274,9 @@ class SessionInvalidationInsideWriteTxnTests(unittest.TestCase):
     def create_session(self, account_id):
         token_hash = token_bytes(32)
         self.owner.execute(
-            "INSERT INTO sandbox_sessions VALUES (%s,%s,clock_timestamp()+make_interval(secs=>3600))",
+            "INSERT INTO sandbox_sessions VALUES (%s,%s,clock_timestamp()+make_interval(secs=>3600))"
+            " ON CONFLICT (account_id) DO UPDATE SET token_hash=EXCLUDED.token_hash,"
+            " expires_at=EXCLUDED.expires_at",
             (account_id, token_hash))
         return token_hash
 
