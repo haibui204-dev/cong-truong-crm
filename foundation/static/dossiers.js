@@ -26,7 +26,8 @@ function notice(message = "") {
 
 async function api(url, payload) {
   const headers = {};
-  if (accountId) headers["X-CRM-Account"] = accountId;
+  const bound = accountId || expectedAccount;
+  if (bound) headers["X-CRM-Account"] = bound;
   const options = {headers, cache:"no-store", signal:AbortSignal.timeout(9000)};
   if (payload) {
     headers["Content-Type"] = "application/json";

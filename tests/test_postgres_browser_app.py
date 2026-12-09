@@ -714,7 +714,18 @@ class BrowserTests(BrowserFixture):
                         self.browser_login(newer, self.manager)
                         expect(newer.locator("#account")).to_have_text("Quản lý A")
                         # Stale tab follows its old bound link after the shared cookie switched.
-                        older.goto(self.primary + href)
+                        # The first data request must carry the stale expected account so the
+                        # server rejects it before any rows are read (not just hidden locally).
+                        if link == "#open-dossiers":
+                            with older.expect_response(
+                                lambda response: response.url.startswith(self.primary + dossier_path)
+                                and response.request.method == "GET") as denied:
+                                older.goto(self.primary + href)
+                            self.assertEqual(403, denied.value.status)
+                            sent = {k.lower(): v for k, v in denied.value.request.headers.items()}.get("x-crm-account")
+                            self.assertEqual(author_id, sent)
+                        else:
+                            older.goto(self.primary + href)
                         expect(older.locator("#workspace")).to_be_hidden()
                         self.assertEqual("", (older.locator("#context").text_content() or "").strip())
 
