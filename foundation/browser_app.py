@@ -167,7 +167,7 @@ class App:
             password.encode("utf-8")
         except UnicodeEncodeError as error:
             raise MaterialError(401,"Login failed") from error
-        row = db.execute("SELECT account_id,salt,verifier FROM sandbox_credentials WHERE login=%s AND enabled",
+        row = db.execute("SELECT account_id,display_name,salt,verifier FROM sandbox_credentials WHERE login=%s AND enabled",
                          (login,)).fetchone()
         check = password_verifier(password, row["salt"] if row else b"\0"*16)
         if not compare_digest(check, bytes(row["verifier"]) if row else b"\0"*32) or not row:
@@ -176,7 +176,7 @@ class App:
         db.execute("""INSERT INTO sandbox_sessions VALUES (%s,%s,clock_timestamp()+make_interval(secs=>%s))
             ON CONFLICT (account_id) DO UPDATE SET token_hash=EXCLUDED.token_hash, expires_at=EXCLUDED.expires_at""",
                    (row["account_id"],sha256(token.encode()).digest(),TTL))
-        return 200, {"ok":True}, self.set_cookie(token,TTL)
+        return 200, {"id":row["account_id"],"display_name":row["display_name"]}, self.set_cookie(token,TTL)
 
     def identity(self, db, env):
         row = db.execute("""SELECT c.account_id AS id,c.display_name FROM sandbox_sessions s

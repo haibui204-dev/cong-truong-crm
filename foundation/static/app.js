@@ -397,7 +397,28 @@ function send(data) {
 $("login").addEventListener("submit",event => {
   event.preventDefault();
   const data = Object.fromEntries(new FormData(event.currentTarget));
-  void work(async () => { await api("/api/session","POST",data); await openSession(await api("/api/session")); $("login").reset(); });
+  void work(async () => {
+    const authenticated = await api("/api/session","POST",data);
+    accountId = authenticated.id || null;
+    let identity;
+    try {
+      identity = await api("/api/session");
+    } catch (error) {
+      if (error.status === 403) signout();
+      throw error;
+    }
+    if (identity.id !== accountId) {
+      signout();
+      throw Object.assign(new Error("Tài khoản đã thay đổi. Hãy đăng nhập lại."),{status:403});
+    }
+    try {
+      await openSession(identity);
+    } catch (error) {
+      if (error.status === 403) signout();
+      throw error;
+    }
+    $("login").reset();
+  });
 });
 $("record-view").addEventListener("change",() => void work(async () => {
   $("records").replaceChildren();

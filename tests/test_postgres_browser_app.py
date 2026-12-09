@@ -905,6 +905,76 @@ class BrowserTests(BrowserFixture):
             newer.locator("#records").get_by_role("button", name="Mẫu giữ phiên", exact=False).click()
             expect(newer.locator("#detail")).to_contain_text("Mẫu giữ phiên")
 
+    def test_login_binds_to_post_response_and_rejects_replacement(self):
+        author_id = str(self.author["account"])
+        manager_id = str(self.manager["account"])
+        # POST /api/session returns the authenticated identity for binding.
+        shared = build_opener(HTTPCookieProcessor(CookieJar()))
+        status, authenticated = self.http(shared, "POST", "/api/session",
+                                          {"login": self.author["login"],
+                                           "password": self.author["password"]})
+        self.assertEqual(200, status)
+        self.assertEqual(author_id, authenticated["id"])
+        self.assertTrue(authenticated["display_name"])
+        self.assertNotIn("ok", authenticated)
+        bound = authenticated["id"]
+        # A second tab replaces the shared cookie after the first response.
+        status, replacement = self.http(shared, "POST", "/api/session",
+                                        {"login": self.manager["login"],
+                                         "password": self.manager["password"]})
+        self.assertEqual(200, status)
+        self.assertEqual(manager_id, replacement["id"])
+        # The first tab keeps its bound account for discovery: 403, not adoption.
+        self.assertEqual(403, self.http(shared, "GET", "/api/projects",
+                                       headers={"X-CRM-Account": bound})[0])
+        # The session read now reflects the replacement cookie, so the first
+        # tab must treat the mismatch as 403 + clear instead of adopting it.
+        status, session = self.http(shared, "GET", "/api/session",
+                                    headers={"X-CRM-Account": bound})
+        self.assertEqual(200, status)
+        self.assertEqual(manager_id, session["id"])
+        self.assertNotEqual(bound, session["id"])
+        # The replacement binding still works.
+        self.assertEqual(200, self.http(shared, "GET", "/api/projects",
+                                       headers={"X-CRM-Account": manager_id})[0])
+        # Browser: two tabs share one cookie jar. Hold the first tab's
+        # login-time GET /api/session, replace the cookie from the second tab,
+        # then release: the first tab must not open the replacement workspace.
+        with self.chromium() as browser, browser.new_context(viewport=VIEWPORTS[1]) as context:
+            older = context.new_page()
+            newer = context.new_page()
+            older.goto(self.primary)
+            expect(older.locator("#login-panel")).to_be_visible()
+            held = []
+            def hold(route):
+                request = route.request
+                if request.method == "GET" and request.url == self.primary + "/api/session":
+                    held.append(route)
+                    return
+                route.continue_()
+            older.route(self.primary + "/api/session", hold)
+            older.locator("#login-name").fill(self.author["login"])
+            older.locator("#login-password").fill(self.author["password"])
+            older.get_by_role("button", name="Đăng nhập", exact=True).click()
+            for _ in range(100):
+                if held:
+                    break
+                older.wait_for_timeout(100)
+            self.assertTrue(held, "login-time GET /api/session was not issued")
+            self.browser_login(newer, self.manager)
+            expect(newer.locator("#account")).to_have_text("Quản lý A")
+            for route in held:
+                route.continue_()
+            older.unroute(self.primary + "/api/session")
+            # 403 + cleared: no replacement workspace, back to login.
+            expect(older.locator("#login-panel")).to_be_visible()
+            expect(older.locator("#workspace")).to_be_hidden()
+            expect(older.locator("#account")).to_be_empty()
+            expect(older.locator("#notice")).to_contain_text("thay đổi")
+            self.assertNotEqual("Quản lý A", (older.locator("#account").text_content() or "").strip())
+            expect(older.locator("#project")).to_have_value("")
+            expect(newer.locator("#account")).to_have_text("Quản lý A")
+
     def test_inflight_bound_logout_preserves_replacement_cookie(self):
         author = self.user(self.author)
         status, receipt = self.http(author, "POST", self.path, self.purchase("Mẫu bay"))
