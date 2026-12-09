@@ -395,6 +395,239 @@ class PilotTocTouTests(unittest.TestCase):
                     self.assertEqual(before, after,
                                      f"{path} revoked session must not insert new rows")
 
+    def test_session_revocation_and_expiry_during_body_read_denies_all_mutations_without_new_rows(self):
+        # Every authenticated mutation auths once before the body read, then
+        # BEGIN IMMEDIATE + require_session before any authority/write. A
+        # logout (DELETE) or expiry (short-lived token mid-read) during the
+        # slow body read must deny with 401 before any authority check or
+        # write, without new business/history rows, for all creates + PATCH.
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "pilot-session-all.sqlite3"
+            pilot_server.init(str(database))
+            now = int(time.time())
+            supplier = secrets.token_hex(12)
+            proposal_fin = secrets.token_hex(12)
+            proposal_pay = secrets.token_hex(12)
+            obligation = secrets.token_hex(12)
+            proposal_draft = secrets.token_hex(12)
+            technical_patch = secrets.token_hex(12)
+            payment_patch = secrets.token_hex(12)
+            task_patch = secrets.token_hex(12)
+            travel_patch = secrets.token_hex(12)
+            corr_patch = secrets.token_hex(12)
+            commercial_patch = secrets.token_hex(12)
+            with closing(pilot_server.db(str(database))) as con, con:
+                con.execute("INSERT INTO suppliers VALUES(?,?,?)", ("A", supplier, "NCC Goc"))
+                for pid in (proposal_fin, proposal_pay):
+                    con.execute(
+                        """INSERT INTO proposals(id,project,author,title,justification,amount_vnd,state,version,revision)
+                           VALUES(?,?, 'site-a', ?, ?, 5000, 'approved', 2, 1)""",
+                        (pid, "A", f"Tieu de {pid[:6]}", f"Ly do {pid[:6]}"))
+                    con.execute("INSERT INTO proposal_revisions VALUES(?,?,?,?,?,?)",
+                                (pid, 1, f"Tieu de {pid[:6]}", f"Ly do {pid[:6]}", 5000, now))
+                    con.execute("INSERT INTO proposal_decisions VALUES(?,?,?,?,?,?)",
+                                (pid, 1, "pm-a", "approved", "Dong y", now))
+                con.execute("INSERT INTO obligations VALUES(?,?,?,?,?,?,?,?)",
+                            ("A", obligation, proposal_pay, 1, supplier, 5000, "pm-a", now))
+                con.execute(
+                    """INSERT INTO proposals(id,project,author,title,justification,amount_vnd,state,version,revision)
+                       VALUES(?,?,?,?,?,?, 'draft', 1, 0)""",
+                    (proposal_draft, "A", "site-a", "De xuat goc", "Ly do goc", 5000))
+                con.execute("INSERT INTO technical_cases VALUES(?,?,?,?,?,?,?,?,?)",
+                            (technical_patch, "A", "site-a", "Ho so goc", "drawing",
+                             "2026-12-02", 1, 1, "returned"))
+                con.execute("INSERT INTO technical_revisions VALUES(?,?,?,?,?,?)",
+                            (technical_patch, 1, "MAU-TECH00", "Pham vi goc", "Bang chung goc", now))
+                con.execute("INSERT INTO payment_cases VALUES(?,?,?,?,?,?,?,?,?,?)",
+                            (payment_patch, "A", "site-a", "Ho so thanh toan goc",
+                             "MAU-INV00", "MAU-PER00", "2026-12-02", now, "technical_review", 1))
+                con.execute("INSERT INTO payment_case_events VALUES(?,?,?,?,?,?,?)",
+                            (payment_patch, 1, "site-a", None, "technical_review", "Gui ho so thu", now))
+                con.execute("INSERT INTO tasks VALUES(?,?,?,?,?,?,?,?,?)",
+                            (task_patch, "A", "Viec goc", "Pham vi goc", "Tieu chi goc",
+                             "2026-12-02", "site-a", "todo", 1))
+                con.execute("INSERT INTO travel_requests VALUES(?,?,?,?,?,?,?)",
+                            (travel_patch, "A", "site-a", "Cong tac goc", "Muc dich goc",
+                             "2026-12-02", now))
+                con.execute("INSERT INTO correspondence VALUES(?,?,?,?,?,?,?,NULL)",
+                            (corr_patch, "A", "Cong van goc", "2026-12-02", "site-a", "pm-a", now))
+                con.execute("INSERT INTO commercial_cases VALUES(?,?,?,?,?,?,?,?,?,?)",
+                            (commercial_patch, "A", "site-a", "contract", "Hop dong goc",
+                             "2026-12-02", "MAU-BASIS00", "review", 1, 1))
+                con.execute("INSERT INTO commercial_revisions VALUES(?,?,?,?)",
+                            (commercial_patch, 1, json.dumps(
+                                {"reference": "MAU-REF00", "content": "Noi dung goc"},
+                                ensure_ascii=False), now))
+                con.execute("INSERT INTO commercial_events VALUES(?,?,?,?,?,?,?,?)",
+                            (commercial_patch, 1, 1, "site-a", "submit", "Trinh ban mau", "review", now))
+
+            def fetch(sql, args=()):
+                with closing(pilot_server.db(str(database))) as con:
+                    row = con.execute(sql, args).fetchone()
+                    return None if row is None else dict(row)
+
+            cases = [
+                {"label": "proposals-create", "user": "site-a", "method": "POST",
+                 "path": "/api/projects/A/proposals",
+                 "body": {"title": "De xuat thu", "justification": "Ly do hop le", "amount_vnd": 5000},
+                 "counts": [("SELECT COUNT(*) FROM proposals", ()),
+                            ("SELECT COUNT(*) FROM proposal_revisions", ()),
+                            ("SELECT COUNT(*) FROM proposal_decisions", ())]},
+                {"label": "proposals-patch", "user": "site-a", "method": "PATCH",
+                 "path": f"/api/proposals/{proposal_draft}",
+                 "body": {"action": "submit", "version": 1, "title": "De xuat sua",
+                          "justification": "Ly do sua hop le", "amount_vnd": 6000},
+                 "counts": [("SELECT COUNT(*) FROM proposals", ()),
+                            ("SELECT COUNT(*) FROM proposal_revisions", ()),
+                            ("SELECT COUNT(*) FROM proposal_decisions", ())],
+                 "row": ("SELECT state, version, revision, title FROM proposals WHERE id=?",
+                         (proposal_draft,))},
+                {"label": "technical-create", "user": "site-a", "method": "POST",
+                 "path": "/api/projects/A/technical",
+                 "body": {"title": "Ho so thu", "category": "drawing", "due": "2026-12-02",
+                          "reference": "MAU-TECH01", "scope": "Pham vi hop le",
+                          "evidence": "Bang chung hop le"},
+                 "counts": [("SELECT COUNT(*) FROM technical_cases", ()),
+                            ("SELECT COUNT(*) FROM technical_revisions", ()),
+                            ("SELECT COUNT(*) FROM technical_decisions", ())]},
+                {"label": "technical-patch", "user": "site-a", "method": "PATCH",
+                 "path": f"/api/technical/{technical_patch}",
+                 "body": {"action": "resubmit", "version": 1, "reference": "MAU-TECH02",
+                          "scope": "Pham vi moi", "evidence": "Bang chung moi"},
+                 "counts": [("SELECT COUNT(*) FROM technical_cases", ()),
+                            ("SELECT COUNT(*) FROM technical_revisions", ()),
+                            ("SELECT COUNT(*) FROM technical_decisions", ())],
+                 "row": ("SELECT state, version, revision FROM technical_cases WHERE id=?",
+                         (technical_patch,))},
+                {"label": "payment-create", "user": "site-a", "method": "POST",
+                 "path": "/api/projects/A/payment-cases",
+                 "body": {"title": "Ho so thanh toan thu", "invoice_ref": "MAU-INV01",
+                          "period_ref": "MAU-PER01", "due": "2026-12-02"},
+                 "counts": [("SELECT COUNT(*) FROM payment_cases", ()),
+                            ("SELECT COUNT(*) FROM payment_case_events", ())]},
+                {"label": "payment-patch", "user": "site-a", "method": "PATCH",
+                 "path": f"/api/payment-cases/{payment_patch}",
+                 "body": {"action": "cancel", "version": 1, "reason": "Huy ho so thu"},
+                 "counts": [("SELECT COUNT(*) FROM payment_cases", ()),
+                            ("SELECT COUNT(*) FROM payment_case_events", ())],
+                 "row": ("SELECT state, version FROM payment_cases WHERE id=?",
+                         (payment_patch,))},
+                {"label": "suppliers-create", "user": "pm-a", "method": "POST",
+                 "path": "/api/projects/A/suppliers",
+                 "body": {"name": "NCC Tam"},
+                 "counts": [("SELECT COUNT(*) FROM suppliers", ())]},
+                {"label": "finance-create", "user": "pm-a", "method": "POST",
+                 "path": "/api/projects/A/finance",
+                 "body": {"proposal": proposal_fin, "supplier": supplier, "revision": 1},
+                 "counts": [("SELECT COUNT(*) FROM obligations", ()),
+                            ("SELECT COUNT(*) FROM payment_records", ())]},
+                {"label": "finance-payments", "user": "pm-a", "method": "POST",
+                 "path": f"/api/projects/A/finance/{obligation}/payments",
+                 "body": {"voucher": "SESS01", "amount_vnd": 100},
+                 "counts": [("SELECT COUNT(*) FROM payment_records", ()),
+                            ("SELECT COUNT(*) FROM obligations", ())]},
+                {"label": "tasks-create", "user": "pm-a", "method": "POST",
+                 "path": "/api/projects/A/tasks",
+                 "body": {"assignee": "site-a", "title": "Viec thu", "scope": "Pham vi",
+                          "acceptance": "Tieu chi", "due": "2026-12-02"},
+                 "counts": [("SELECT COUNT(*) FROM tasks", ()),
+                            ("SELECT COUNT(*) FROM audit", ())]},
+                {"label": "tasks-patch", "user": "pm-a", "method": "PATCH",
+                 "path": f"/api/tasks/{task_patch}",
+                 "body": {"status": "doing", "version": 1},
+                 "counts": [("SELECT COUNT(*) FROM tasks", ()),
+                            ("SELECT COUNT(*) FROM audit", ())],
+                 "row": ("SELECT status, version FROM tasks WHERE id=?", (task_patch,))},
+                {"label": "travel-create", "user": "site-a", "method": "POST",
+                 "path": "/api/projects/A/travel",
+                 "body": {"title": "Cong tac thu", "purpose": "Muc dich thu", "due": "2026-12-02"},
+                 "counts": [("SELECT COUNT(*) FROM travel_requests", ()),
+                            ("SELECT COUNT(*) FROM travel_decisions", ())]},
+                {"label": "travel-patch", "user": "pm-a", "method": "PATCH",
+                 "path": f"/api/travel/{travel_patch}",
+                 "body": {"outcome": "approved", "reason": "Dong y cong tac"},
+                 "counts": [("SELECT COUNT(*) FROM travel_requests", ()),
+                            ("SELECT COUNT(*) FROM travel_decisions", ())],
+                 "row": ("SELECT COUNT(*) AS n FROM travel_decisions WHERE request=?",
+                         (travel_patch,))},
+                {"label": "correspondence-create", "user": "pm-a", "method": "POST",
+                 "path": "/api/projects/A/correspondence",
+                 "body": {"title": "Cong van thu", "due": "2026-12-02", "assignee": "site-a"},
+                 "counts": [("SELECT COUNT(*) FROM correspondence", ())]},
+                {"label": "correspondence-patch", "user": "site-a", "method": "PATCH",
+                 "path": f"/api/correspondence/{corr_patch}",
+                 "body": {"action": "process"},
+                 "counts": [("SELECT COUNT(*) FROM correspondence", ())],
+                 "row": ("SELECT processed_at FROM correspondence WHERE id=?", (corr_patch,))},
+                {"label": "commercial-create", "user": "site-a", "method": "POST",
+                 "path": "/api/projects/A/commercial",
+                 "body": {"kind": "contract", "title": "Hop dong thu", "due": "2026-12-02",
+                          "basis": "MAU-BASIS01", "reference": "MAU-REF01",
+                          "content": "Noi dung hop dong thu"},
+                 "counts": [("SELECT COUNT(*) FROM commercial_cases", ()),
+                            ("SELECT COUNT(*) FROM commercial_revisions", ()),
+                            ("SELECT COUNT(*) FROM commercial_events", ())]},
+                {"label": "commercial-patch", "user": "pm-a", "method": "PATCH",
+                 "path": f"/api/commercial/{commercial_patch}",
+                 "body": {"action": "approve", "version": 1, "reason": "Dong y ban mau"},
+                 "counts": [("SELECT COUNT(*) FROM commercial_cases", ()),
+                            ("SELECT COUNT(*) FROM commercial_revisions", ()),
+                            ("SELECT COUNT(*) FROM commercial_events", ())],
+                 "row": ("SELECT state, version, revision FROM commercial_cases WHERE id=?",
+                         (commercial_patch,))},
+            ]
+            for mode in ("delete", "expire"):
+                for idx, case in enumerate(cases):
+                    with self.subTest(endpoint=f"{case['label']}:{mode}"):
+                        token = secrets.token_urlsafe(32)
+                        with closing(pilot_server.db(str(database))) as con, con:
+                            con.execute("INSERT INTO sessions VALUES(?,?,?)",
+                                        (hashlib.sha256(token.encode()).digest(),
+                                         case["user"], now + 3600))
+                        body = dict(case["body"])
+                        if case["label"] == "suppliers-create":
+                            body["name"] = f"NCC Sess {mode} {idx} {secrets.token_hex(2)}"
+                        if case["label"] == "finance-payments":
+                            body["voucher"] = f"S{mode[0].upper()}{idx:02d}{secrets.token_hex(2).upper()}"
+                        before = [self._count(database, sql, args)
+                                  for sql, args in case["counts"]]
+                        before_row = fetch(*case["row"]) if "row" in case else None
+                        handler = pilot_server.Handler.__new__(pilot_server.Handler)
+                        handler.headers = {"Cookie": f"crm_session={token}"}
+                        handler.server = type("Server", (), {
+                            "cursor_key": secrets.token_bytes(32),
+                            "business_date": pilot_server.vietnam_today,
+                        })()
+                        db_path = str(database)
+
+                        def revoking_body(body=dict(body), db_path=db_path, token=token, mode=mode):
+                            # Simulate logout (DELETE) or expiry (short-lived
+                            # token mid-read) during the slow body read.
+                            # Membership is left intact, so only a post-BEGIN
+                            # session revalidation can deny with 401.
+                            hashed = hashlib.sha256(token.encode()).digest()
+                            with closing(pilot_server.db(db_path)) as other, other:
+                                if mode == "delete":
+                                    other.execute("DELETE FROM sessions WHERE token=?", (hashed,))
+                                else:
+                                    other.execute("UPDATE sessions SET expires=? WHERE token=?",
+                                                  (int(time.time()) - 1, hashed))
+                            return dict(body)
+
+                        handler.read_json = revoking_body
+                        with closing(pilot_server.db(str(database))) as con, con:
+                            with self.assertRaises(pilot_server.Denied) as denied:
+                                handler.route(con, case["method"], case["path"])
+                        self.assertEqual(401, denied.exception.status,
+                                         f"{case['label']} {mode} during body read must deny as 401")
+                        after = [self._count(database, sql, args)
+                                 for sql, args in case["counts"]]
+                        self.assertEqual(before, after,
+                                         f"{case['label']} {mode} must not insert new rows")
+                        if "row" in case:
+                            self.assertEqual(before_row, fetch(*case["row"]),
+                                             f"{case['label']} {mode} must leave target row unchanged")
+
     def test_collection_reads_begin_before_authority_lookup(self):
         # Policy and data must share one snapshot: BEGIN must precede the
         # membership/manager lookup, otherwise a revocation/demotion just

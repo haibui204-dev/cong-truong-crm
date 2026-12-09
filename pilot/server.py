@@ -694,6 +694,11 @@ class Handler(BaseHTTPRequestHandler):
                 member(con,uid,project)
                 data=self.read_json()  # Never wait for network input while holding the writer lock.
             con.execute("BEGIN IMMEDIATE" if method=="POST" else "BEGIN")
+            if method=="POST":
+                # Revalidate the session first: a logout/expiry during the
+                # body read deletes/expires the token and must deny with
+                # 401 before any authority check or write.
+                require_session(con,session)
             # Recheck access inside the transaction after a potentially slow body read.
             role=member(con,uid,project)
             if resource=="commercial":
@@ -702,6 +707,8 @@ class Handler(BaseHTTPRequestHandler):
         if m and method in ("GET","PATCH"):
             data=self.read_json() if method=="PATCH" else None
             con.execute("BEGIN IMMEDIATE" if data is not None else "BEGIN")
+            if data is not None:
+                require_session(con,session)
             return ok(200,commercial.dossier(con,m[1],uid,data,self.server.cursor_key))
 
         m=re.fullmatch(r"/api/projects/([A-Z])/technical",path)
@@ -736,6 +743,8 @@ class Handler(BaseHTTPRequestHandler):
             rid=m[1]
             data=self.read_json() if method=="PATCH" else None
             con.execute("BEGIN IMMEDIATE" if data is not None else "BEGIN")
+            if data is not None:
+                require_session(con,session)
             row=con.execute("""
                 SELECT t.*,m.role FROM technical_cases t JOIN members m ON m.project=t.project AND m.user=?
                 WHERE t.id=? AND (t.author=? OR m.role='manager')
@@ -803,6 +812,8 @@ class Handler(BaseHTTPRequestHandler):
             cid=m[1]
             data=self.read_json() if method=="PATCH" else None
             con.execute("BEGIN IMMEDIATE" if method=="PATCH" else "BEGIN")
+            if method=="PATCH":
+                require_session(con,session)
             row=con.execute("""
                 SELECT p.* FROM payment_cases p JOIN members m ON m.project=p.project AND m.user=?
                 WHERE p.id=? AND (p.author=? OR EXISTS(
@@ -848,6 +859,9 @@ class Handler(BaseHTTPRequestHandler):
             rid=secrets.token_hex(12)
             now=int(time.time())
             con.execute("BEGIN IMMEDIATE")
+            # Revalidate the session first: a logout/expiry during the body
+            # read must deny with 401 before any authority check or insert.
+            require_session(con,session)
             # Recheck membership/role inside the write txn: a demotion
             # during the body read must deny without inserting new rows.
             role=member(con,uid,project)
@@ -866,6 +880,8 @@ class Handler(BaseHTTPRequestHandler):
             resource,rid=m.groups()
             data=self.read_json() if method=="PATCH" else None
             con.execute("BEGIN IMMEDIATE" if method=="PATCH" else "BEGIN")
+            if method=="PATCH":
+                require_session(con,session)
             if resource=="travel":
                 row=con.execute("""
                     SELECT t.*,m.role,COALESCE(d.outcome,'submitted') AS state,d.reviewer,d.reason,d.at AS decided_at
@@ -923,6 +939,9 @@ class Handler(BaseHTTPRequestHandler):
                 if type(revision) is not int or revision<1:
                     bad("Chọn đúng bản đã duyệt.")
             con.execute("BEGIN IMMEDIATE")
+            # Revalidate the session first: a logout/expiry during the body
+            # read must deny with 401 before any authority check or insert.
+            require_session(con,session)
             # Recheck membership/role inside the write txn: a demotion
             # during the body read must deny without inserting new rows.
             require_manager(con,uid,project)
@@ -960,6 +979,9 @@ class Handler(BaseHTTPRequestHandler):
             voucher=voucher.upper()
             amount=positive_vnd(data)
             con.execute("BEGIN IMMEDIATE")
+            # Revalidate the session first: a logout/expiry during the body
+            # read must deny with 401 before any authority check or insert.
+            require_session(con,session)
             # Recheck inside the write txn so a demotion during the body
             # read denies without inserting a payment row.
             require_manager(con,uid,project)
@@ -981,6 +1003,10 @@ class Handler(BaseHTTPRequestHandler):
             # never wait for network input while holding BEGIN IMMEDIATE.
             title,why,amount=proposal_fields(self.read_json())
             con.execute("BEGIN IMMEDIATE")
+            # Revalidate the session first: a logout/expiry during the body
+            # read deletes/expires the token and must deny with 401 before
+            # any authority check or insert.
+            require_session(con,session)
             # Recheck membership inside the write txn: a revocation
             # during the body read must deny without inserting new rows.
             role=member(con,uid,project)
@@ -994,6 +1020,8 @@ class Handler(BaseHTTPRequestHandler):
         if m and method in ("GET","PATCH"):
             data=self.read_json() if method=="PATCH" else None
             con.execute("BEGIN IMMEDIATE" if method=="PATCH" else "BEGIN")
+            if method=="PATCH":
+                require_session(con,session)
             row=con.execute("""
                 SELECT p.*, m.role FROM proposals p JOIN members m ON m.project=p.project AND m.user=?
                 WHERE p.id=? AND (p.author=? OR (m.role='manager' AND p.state<>'draft'))
@@ -1026,6 +1054,9 @@ class Handler(BaseHTTPRequestHandler):
                 scope=text_value(data,"scope",2000)
                 acceptance=text_value(data,"acceptance",1500)
                 con.execute("BEGIN IMMEDIATE")
+                # Revalidate the session first: a logout/expiry during the
+                # body read must deny with 401 before any authority check.
+                require_session(con,session)
                 # Recheck membership/role inside the write txn: a demotion
                 # during the body read must deny without inserting a task.
                 role=member(con,uid,pid)
@@ -1048,6 +1079,7 @@ class Handler(BaseHTTPRequestHandler):
             data=self.read_json() if method=="PATCH" else None
             if method=="PATCH":
                 con.execute("BEGIN IMMEDIATE")
+                require_session(con,session)
             task=con.execute("SELECT tasks.*,members.role FROM tasks JOIN members ON tasks.project=members.project WHERE tasks.id=? AND members.user=?",(tid,uid)).fetchone()
             if task is None:
                 not_found()
