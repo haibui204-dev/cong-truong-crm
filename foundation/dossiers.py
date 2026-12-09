@@ -104,6 +104,12 @@ def change(db, scope, record, *, object_store=None, session_hash=None):
         cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 4705))",
                     (f"{scope.workspace}/{scope.project}/{scope.actor}/{key}",))
         current = _current(cur, scope, role, dossier, action) if action != "submit" else None
+        if session_hash is not None:
+            # FOR SHARE serializes logout/rotation but not wall-clock expiry
+            # during the membership/advisory/record waits above. Recheck with a
+            # fresh clock_timestamp() while retaining the session share lock,
+            # before any receipt return or business/history write.
+            _session(cur, scope, session_hash)
         receipt = cur.execute("""SELECT dossier_id AS id, state, version, revision, fingerprint
             FROM technical_events WHERE workspace_id=%s AND project_id=%s AND actor_id=%s AND command_key=%s""",
                               (*project, scope.actor, key)).fetchone()
@@ -128,6 +134,10 @@ def change(db, scope, record, *, object_store=None, session_hash=None):
                 raise MaterialError(503, "Private attachment store is full")
         if attachment and object_store is None:
             raise MaterialError(503, "Private attachment store is unavailable")
+        if attachment is not None and session_hash is not None:
+            # The quota lock above can also wait; expiry during that wait must
+            # deny before any business/history write or durable object store.
+            _session(cur, scope, session_hash)
         file_id = uuid4() if attachment else None
 
         if current is None:

@@ -3,6 +3,7 @@ import io
 import json
 import re
 import threading
+import time
 import unittest
 from hashlib import sha256
 from secrets import token_bytes
@@ -387,6 +388,176 @@ class SessionInvalidationInsideWriteTxnTests(unittest.TestCase):
                 self.assertEqual(401, denied.exception.status)
                 self.assertEqual(before, self.dossier_counts(),
                                  f"{mode} after identity must not write business/history rows")
+
+    def create_expiring_session(self, account_id):
+        # Short wall-clock TTL so expiry lands while the writer waits on a
+        # record lock. No concurrent UPDATE is needed (and it would deadlock
+        # against the writer's FOR SHARE session lock): the clock alone
+        # invalidates the token, which FOR SHARE cannot serialize.
+        token_hash = token_bytes(32)
+        self.owner.execute(
+            "INSERT INTO sandbox_sessions VALUES (%s,%s,clock_timestamp()+make_interval(secs=>1))"
+            " ON CONFLICT (account_id) DO UPDATE SET token_hash=EXCLUDED.token_hash,"
+            " expires_at=EXCLUDED.expires_at",
+            (account_id, token_hash))
+        return token_hash
+
+    def wait_blocked(self, observer, writer_pid):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            row = observer.execute(
+                "SELECT pg_blocking_pids(%s::int) AS b", (writer_pid,)).fetchone()
+            if row and row["b"]:
+                return True
+            time.sleep(0.01)
+        return False
+
+    def test_material_expiry_during_record_wait_denies_without_write(self):
+        """Wall-clock expiry while blocked on the record lock must 401 (synthetic only).
+
+        Two connections: the owner holds the material row lock, the runtime
+        writer blocks on FOR UPDATE, the token expires via the clock while
+        blocked, then the owner commits (releasing the lock and proving no
+        concurrent invalidation write was needed). The recheck after the
+        blocking lock must deny before any business/history/receipt write.
+        """
+        from foundation.material_requests import MaterialError, Scope, command
+        author_scope = Scope(self.author["workspace"], self.author["project"],
+                             self.author["account"])
+        manager_scope = Scope(self.author["workspace"], self.author["project"],
+                              self.manager["account"])
+        valid_hash = self.create_session(self.author["account"])
+        submitted = command(self.runtime, author_scope, key=uuid4(), action="submit",
+                            title="Mẫu giữ khóa", justification="Lắp đặt", estimate=100,
+                            session_hash=valid_hash)
+        before = self.material_counts()
+        short_hash = self.create_expiring_session(self.manager["account"])
+        writer = self.runtime
+        writer_pid = writer.execute("SELECT pg_backend_pid() AS pid").fetchone()["pid"]
+        outcome = {}
+
+        def run():
+            try:
+                command(writer, manager_scope, key=uuid4(), action="approve",
+                        request=submitted["id"], version=submitted["version"],
+                        reason="Duyệt khi hết hạn", session_hash=short_hash)
+                outcome["ok"] = True
+            except Exception as error:  # noqa: BLE001 - captured for assertion
+                outcome["error"] = error
+
+        with self.owner.transaction():
+            self.owner.execute(
+                """SELECT id FROM material_requests WHERE workspace_id=%s
+                   AND project_id=%s AND id=%s FOR UPDATE""",
+                (author_scope.workspace, author_scope.project, submitted["id"]))
+            thread = threading.Thread(target=run, daemon=True)
+            thread.start()
+            self.assertTrue(self.wait_blocked(self.owner, writer_pid),
+                            "writer never blocked on material row; cannot prove expiry-during-wait")
+            # Let the 1s TTL lapse while the writer is still blocked on the row.
+            time.sleep(1.3)
+        thread.join(timeout=8)
+        self.assertIn("error", outcome, "expired writer must not approve")
+        self.assertIsInstance(outcome["error"], MaterialError)
+        self.assertEqual(401, outcome["error"].status)
+        self.assertEqual(before, self.material_counts(),
+                         "expiry during record wait must not write business/history/receipt rows")
+
+    def test_task_expiry_during_record_wait_denies_without_write(self):
+        """Wall-clock expiry while blocked on the task row must 401 (synthetic only)."""
+        from foundation.material_requests import MaterialError, Scope
+        from foundation import tasks as task_service
+        scope = Scope(self.manager["workspace"], self.manager["project"],
+                      self.manager["account"])
+        valid_hash = self.create_session(self.manager["account"])
+        created = task_service.change(self.runtime, scope,
+                                      {"key": str(uuid4()),
+                                       "assignee": str(self.author["account"]),
+                                       "title": "Kiểm tra giữ khóa", "scope": "Zone A",
+                                       "acceptance": "Report", "due": "2026-12-02"},
+                                      session_hash=valid_hash)
+        before = self.task_counts()
+        short_hash = self.create_expiring_session(self.manager["account"])
+        writer = self.runtime
+        writer_pid = writer.execute("SELECT pg_backend_pid() AS pid").fetchone()["pid"]
+        outcome = {}
+
+        def run():
+            try:
+                task_service.change(writer, scope,
+                                    {"key": str(uuid4()), "task": str(created["id"]),
+                                     "version": created["version"], "status": "doing"},
+                                    session_hash=short_hash)
+                outcome["ok"] = True
+            except Exception as error:  # noqa: BLE001 - captured for assertion
+                outcome["error"] = error
+
+        with self.owner.transaction():
+            self.owner.execute(
+                """SELECT id FROM project_tasks WHERE workspace_id=%s
+                   AND project_id=%s AND id=%s FOR UPDATE""",
+                (scope.workspace, scope.project, created["id"]))
+            thread = threading.Thread(target=run, daemon=True)
+            thread.start()
+            self.assertTrue(self.wait_blocked(self.owner, writer_pid),
+                            "writer never blocked on task row; cannot prove expiry-during-wait")
+            time.sleep(1.3)
+        thread.join(timeout=8)
+        self.assertIn("error", outcome, "expired writer must not update")
+        self.assertIsInstance(outcome["error"], MaterialError)
+        self.assertEqual(401, outcome["error"].status)
+        self.assertEqual(before, self.task_counts(),
+                         "expiry during record wait must not write business/history rows")
+
+    def test_dossier_expiry_during_record_wait_denies_without_write(self):
+        """Wall-clock expiry while blocked on the dossier row must 401 (synthetic only)."""
+        from foundation.material_requests import MaterialError, Scope
+        from foundation import dossiers as dossier_service
+        author_scope = Scope(self.author["workspace"], self.author["project"],
+                             self.author["account"])
+        manager_scope = Scope(self.author["workspace"], self.author["project"],
+                              self.manager["account"])
+        valid_hash = self.create_session(self.author["account"])
+        submitted = dossier_service.change(self.runtime, author_scope,
+                                           {"action": "submit", "key": str(uuid4()),
+                                            "title": "Hồ sơ giữ khóa", "category": "drawing",
+                                            "due": "2026-12-02", "reference": "MAU-LOCK01",
+                                            "scope": "Pham vi", "evidence": "Bang chung"},
+                                           session_hash=valid_hash)
+        before = self.dossier_counts()
+        short_hash = self.create_expiring_session(self.manager["account"])
+        writer = self.runtime
+        writer_pid = writer.execute("SELECT pg_backend_pid() AS pid").fetchone()["pid"]
+        outcome = {}
+
+        def run():
+            try:
+                dossier_service.change(writer, manager_scope,
+                                       {"action": "approve", "key": str(uuid4()),
+                                        "dossier": str(submitted["id"]),
+                                        "version": submitted["version"],
+                                        "reason": "Duyệt khi hết hạn"},
+                                       session_hash=short_hash)
+                outcome["ok"] = True
+            except Exception as error:  # noqa: BLE001 - captured for assertion
+                outcome["error"] = error
+
+        with self.owner.transaction():
+            self.owner.execute(
+                """SELECT id FROM technical_dossiers WHERE workspace_id=%s
+                   AND project_id=%s AND id=%s FOR UPDATE""",
+                (author_scope.workspace, author_scope.project, submitted["id"]))
+            thread = threading.Thread(target=run, daemon=True)
+            thread.start()
+            self.assertTrue(self.wait_blocked(self.owner, writer_pid),
+                            "writer never blocked on dossier row; cannot prove expiry-during-wait")
+            time.sleep(1.3)
+        thread.join(timeout=8)
+        self.assertIn("error", outcome, "expired writer must not approve")
+        self.assertIsInstance(outcome["error"], MaterialError)
+        self.assertEqual(401, outcome["error"].status)
+        self.assertEqual(before, self.dossier_counts(),
+                         "expiry during record wait must not write business/history rows")
 
 
 if __name__ == "__main__":

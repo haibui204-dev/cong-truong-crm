@@ -44,12 +44,14 @@ def _membership(cur, scope):
 
 def _session(cur, scope, token_hash):
     # Revalidate the already-authenticated token inside the write txn and
-    # hold its row lock before any project/record lock: a logout, rotation
-    # or expiry committing while the writer waits for those locks must deny
-    # with 401 instead of writing under an invalid token. FOR SHARE OF s locks only the
+    # hold its row lock before any project/record lock: a logout or rotation
+    # committing while the writer waits for those locks must deny with 401
+    # instead of writing under an invalid token. FOR SHARE OF s locks only the
     # session row and needs no UPDATE grant on credentials (runtime is
     # SELECT-only there); it still conflicts with the concurrent
-    # DELETE/UPDATE that invalidates the session.
+    # DELETE/UPDATE that invalidates the session. Wall-clock expiry needs no
+    # concurrent write, so callers recheck with a fresh clock_timestamp()
+    # after blocking locks while still holding this share lock.
     if token_hash is None:
         raise MaterialError(401, "Session required")
     row = cur.execute("""SELECT s.account_id, c.enabled FROM sandbox_sessions s
@@ -60,7 +62,8 @@ def _session(cur, scope, token_hash):
         raise MaterialError(401, "Session required")
 
 
-def _apply(cur, scope, key, action, request, version, title, justification, estimate, reason):
+def _apply(cur, scope, key, action, request, version, title, justification, estimate, reason,
+           session_hash=None):
     role = _membership(cur, scope)
     project = (scope.workspace, scope.project)
     if action == "submit":
@@ -83,6 +86,13 @@ def _apply(cur, scope, key, action, request, version, title, justification, esti
                 action in {"approve", "return"} and (role != "manager" or is_author)):
             raise MaterialError(403, "Action not permitted")
         next_version = version + 1
+
+    if session_hash is not None:
+        # FOR SHARE serializes logout/rotation but not wall-clock expiry during
+        # the membership/record waits above. Recheck with a fresh
+        # clock_timestamp() while retaining the session share lock, before any
+        # receipt reservation or business/history write.
+        _session(cur, scope, session_hash)
 
     fingerprint = sha256(json.dumps([action, str(request) if request else None, version,
                                      title, justification, estimate, reason],
@@ -150,7 +160,8 @@ def command(connection, scope, *, key, action, request=None, version=None, title
         cur.execute("SET LOCAL statement_timeout = '5s'")
         if session_hash is not None:
             _session(cur, scope, session_hash)
-        return _apply(cur, scope, key, action, request, version, title, justification, estimate, reason)
+        return _apply(cur, scope, key, action, request, version, title, justification, estimate, reason,
+                      session_hash)
 
 
 def list_requests(connection, scope, *, limit=50, after=None, actionable=False):

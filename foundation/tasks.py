@@ -65,6 +65,12 @@ def change(db, scope, record, session_hash=None):
                 FOR UPDATE""",(*project,task,role,scope.actor)).fetchone()
             if current is None:
                 raise MaterialError(404,"Unknown task")
+        if session_hash is not None:
+            # FOR SHARE serializes logout/rotation but not wall-clock expiry
+            # during the membership/advisory/record waits above. Recheck with a
+            # fresh clock_timestamp() while retaining the session share lock,
+            # before any receipt return or business/history write.
+            _session(db, scope, session_hash)
         receipt = db.execute("""SELECT task_id AS id,version,status,fingerprint FROM task_events
             WHERE workspace_id=%s AND project_id=%s AND actor=%s AND command_key=%s""",
                              (*project,scope.actor,key)).fetchone()
