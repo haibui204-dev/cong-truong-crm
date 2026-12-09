@@ -961,6 +961,10 @@ class BrowserTests(BrowserFixture):
                     break
                 older.wait_for_timeout(100)
             self.assertTrue(held, "login-time GET /api/session was not issued")
+            newer.goto(self.primary)
+            expect(newer.locator("#logout")).to_be_visible()
+            newer.locator("#logout").click()
+            expect(newer.locator("#login-name")).to_be_visible()
             self.browser_login(newer, self.manager)
             expect(newer.locator("#account")).to_have_text("Quản lý A")
             for route in held:
