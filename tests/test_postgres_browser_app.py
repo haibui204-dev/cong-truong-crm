@@ -569,8 +569,7 @@ class BrowserTests(BrowserFixture):
         self.assertEqual(404,self.http(author,"POST",path,changes[winner])[0])
 
     def test_task_reload_during_revocation_returns_404_and_clears(self):
-        import time
-        from threading import Thread
+        from time import monotonic, sleep
         manager = self.user(self.manager)
         manager_id, author_id = str(self.manager["account"]), str(self.author["account"])
         task_path = self.path.replace("/materials","/tasks")
@@ -579,60 +578,58 @@ class BrowserTests(BrowserFixture):
         status, _ = self.http(manager,"POST",task_path,assign,
                               headers={"X-CRM-Account": manager_id})
         self.assertEqual(200,status)
-        # Log in while the membership exists so #project populates; capture
-        # the tasks link before revocation, then revoke via blocker.
+        # Open the task detail first so the same page holds rendered private
+        # state, then reload from that page while the membership row is locked.
         with self.chromium() as browser, browser.new_context(viewport=VIEWPORTS[0]) as context:
             page = context.new_page()
             self.browser_login(page,self.author)
             href = page.locator("#open-tasks").get_attribute("href")
             self.assertIn("account=" + author_id,href)
-            # Browser login rotates the single sandbox session token, so reuse
-            # the browser's current cookie for the worker. A pre-login HTTP
-            # client would send a stale token and be rejected before the
-            # FOR SHARE membership lock.
-            token = next(c["value"] for c in context.cookies() if c["name"] == "crm_sandbox")
-            author = build_opener(HTTPCookieProcessor(CookieJar()))
-            cookie = {"Cookie": f"crm_sandbox={token}"}
-            # Hold the membership row lock so the reload blocks inside the
-            # FOR SHARE membership helper, then commit the revocation before release.
+            page.goto(self.primary + href)
+            expect(page.locator("#workspace")).to_be_visible()
+            page.get_by_role("button",name="Tải lại khi thu hồi",exact=False).click()
+            expect(page.locator("#detail")).to_be_visible()
+            expect(page.locator("#title")).to_contain_text("Tải lại khi thu hồi")
+            # Hold the membership row lock so the same-page reload blocks inside
+            # the FOR SHARE membership helper, then commit revocation on release.
             blocker = self.fixture.migration()
             blocker.execute("BEGIN")
             try:
                 blocker.execute("""SELECT role FROM project_members
                     WHERE workspace_id=%s AND project_id=%s AND account_id=%s FOR UPDATE""",
                                 (self.author["workspace"],self.author["project"],self.author["account"]))
-                outcome = {}
-                def reload():
-                    try:
-                        outcome["status"], outcome["body"] = self.http(author,"GET",task_path,
-                                                                       headers=cookie)
-                    except Exception as exc:
-                        outcome["error"] = exc
-                worker = Thread(target=reload,daemon=True)
-                worker.start()
-                time.sleep(0.5)
-                self.assertTrue(worker.is_alive(),"task reload finished before revocation commit")
-                blocker.execute("""DELETE FROM project_members
-                    WHERE workspace_id=%s AND project_id=%s AND account_id=%s""",
-                                (self.author["workspace"],self.author["project"],self.author["account"]))
-                blocker.execute("COMMIT")
-                worker.join(10)
-                self.assertFalse(worker.is_alive(),"task reload hung after revocation commit")
-                self.assertNotIn("error",outcome,f"reload transport failed: {outcome.get('error')!r}")
-                self.assertEqual(404,outcome.get("status"),
+                blocker_pid = blocker.info.backend_pid
+                # Reload from the same detail page; observe the PostgreSQL
+                # row-lock ordering (not a timing guess) before revoking.
+                with page.expect_response(lambda response: response.url.startswith(self.primary + task_path)
+                                           and response.request.method == "GET") as denied:
+                    page.locator("#reload").click()
+                    deadline = monotonic() + 5
+                    while True:
+                        waiting = self.db.execute(
+                            "SELECT pid FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid))",
+                            (blocker_pid,)).fetchall()
+                        if waiting:
+                            break
+                        if monotonic() > deadline:
+                            self.fail("task reload did not block on the held membership lock")
+                        sleep(0.01)
+                    blocker.execute("""DELETE FROM project_members
+                        WHERE workspace_id=%s AND project_id=%s AND account_id=%s""",
+                                    (self.author["workspace"],self.author["project"],self.author["account"]))
+                    blocker.execute("COMMIT")
+                self.assertEqual(404,denied.value.status,
                                  "concurrent revocation during task reload must read as 404, not 503/serialization")
+                # Same page clears private state and drops the rendered detail.
+                expect(page.locator("#workspace")).to_be_hidden()
+                self.assertEqual("",(page.locator("#context").text_content() or "").strip())
+                self.assertEqual("",(page.locator("#title").text_content() or "").strip())
+                expect(page.locator("#detail")).to_be_hidden()
             finally:
                 try:
                     blocker.execute("ROLLBACK")
                 except Exception:
                     pass
-            # A revoked author opening the task workspace must clear private state.
-            with page.expect_response(lambda response: response.url.startswith(self.primary + task_path)
-                                       and response.request.method == "GET") as denied:
-                page.goto(self.primary + href)
-            self.assertEqual(404,denied.value.status)
-            expect(page.locator("#workspace")).to_be_hidden()
-            self.assertEqual("",(page.locator("#context").text_content() or "").strip())
 
     def test_lost_response_retry_rejected_after_account_switch(self):
         author,manager=map(self.user,(self.author,self.manager))

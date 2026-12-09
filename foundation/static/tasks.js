@@ -53,6 +53,11 @@ async function list(append=false) {
     li.append(button); $("list").append(li);
   }
   nextList=page.after; $("more").hidden=!nextList;
+  if (page.role!=="manager") {
+    $("assign").hidden=true; $("assign").reset();
+    $("assign").elements.assignee.replaceChildren();
+    nextMembers=null; $("more-members").hidden=true;
+  }
   return page.role;
 }
 async function members(append=false) {
