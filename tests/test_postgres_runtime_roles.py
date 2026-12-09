@@ -367,6 +367,9 @@ class RuntimeRoleTests(unittest.TestCase):
         # 006 lacks the 007 attachment columns, so the guard must fail closed before upgrade.
         with self.assertRaises(RuntimeRoleError):
             fixture.configure()
+        # Snapshot the explicit 006 history before 007; the helper compares the
+        # common 006 columns so the 006 snapshot stays equal after the upgrade.
+        before=historical_snapshot(fixture.owner,include_dossiers=True)
         # Only 007 remains; attachment columns and refreshed grants arrive here.
         fixture.migrate()
         self.assertEqual(["001_material_requests.sql","002_browser_sessions.sql",
@@ -378,6 +381,8 @@ class RuntimeRoleTests(unittest.TestCase):
         fixture.configure()
         upgraded=fixture.runtime()
         validate_runtime(upgraded,fixture.schema)
+        # History is preserved by the 007 upgrade itself, before any replay.
+        self.assertEqual(before,historical_snapshot(fixture.owner,include_dossiers=True))
         author_scope,manager_scope=(Scope(workspace,project,actor)
                                     for actor in (author_id,manager_id))
         self.assertEqual(approved["id"],dossiers.detail(upgraded,manager_scope,approved["id"])["id"])
@@ -387,6 +392,7 @@ class RuntimeRoleTests(unittest.TestCase):
             "SELECT version FROM technical_events WHERE dossier_id=%s ORDER BY version",
             (first["id"],)).fetchall()])
         # Same explicit dossier set is preserved across the 007 upgrade and replay.
+        self.assertEqual(before,historical_snapshot(fixture.owner,include_dossiers=True))
         after_upgrade=historical_snapshot(fixture.owner,include_dossiers=True)
         self.assertEqual(first,dossiers.change(upgraded,author_scope,submit))
         self.assertEqual(approved,dossiers.change(upgraded,manager_scope,approve))
