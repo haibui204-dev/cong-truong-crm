@@ -156,6 +156,66 @@ class PilotTocTouTests(unittest.TestCase):
                     self.assertEqual(before, self._count(database, count_sql, args),
                                      f"{label} demotion must not insert new rows")
 
+    def test_revocation_during_body_read_denies_proposal_without_new_row(self):
+        # Proposals validate the body before BEGIN IMMEDIATE, then recheck
+        # membership inside the write txn. A revocation during the body
+        # read must surface as JSON 404 (Denied 404 via dispatch), never
+        # as an unhandled IntegrityError 500, and must not insert a row.
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "pilot-proposal-toctou.sqlite3"
+            pilot_server.init(str(database))
+            now = int(time.time())
+            token = secrets.token_urlsafe(32)
+            with closing(pilot_server.db(str(database))) as con, con:
+                con.execute("INSERT INTO sessions VALUES(?,?,?)",
+                            (hashlib.sha256(token.encode()).digest(), "site-a", now + 3600))
+            body = {"title": "De xuat thu hoi", "justification": "Ly do hop le", "amount_vnd": 5000}
+            before = self._count(database, "SELECT COUNT(*) FROM proposals")
+            handler = pilot_server.Handler.__new__(pilot_server.Handler)
+            handler.headers = {"Cookie": f"crm_session={token}"}
+            handler.server = type("Server", (), {
+                "cursor_key": secrets.token_bytes(32),
+                "business_date": pilot_server.vietnam_today,
+            })()
+            path = str(database)
+
+            def revoking_body():
+                with closing(pilot_server.db(path)) as revoke, revoke:
+                    revoke.execute("DELETE FROM members WHERE project='A' AND user='site-a'")
+                return dict(body)
+
+            handler.read_json = revoking_body
+            with closing(pilot_server.db(str(database))) as con, con:
+                with self.assertRaises(pilot_server.Denied) as denied:
+                    handler.route(con, "POST", "/api/projects/A/proposals")
+            self.assertEqual(404, denied.exception.status,
+                             "revocation during body read must deny proposal as 404")
+            self.assertEqual(before, self._count(database, "SELECT COUNT(*) FROM proposals"),
+                             "revocation must not insert new proposal rows")
+            # Dispatch maps the same Denied to JSON 404 (no IntegrityError 500):
+            # the revoked author now reads as JSON 404 over HTTP with no new row.
+            service = pilot_server.Sandbox(str(database), 0)
+            worker = threading.Thread(target=service.serve_forever, daemon=True)
+            worker.start()
+            self.addCleanup(service.server_close)
+            self.addCleanup(service.shutdown)
+            base = f"http://127.0.0.1:{service.server_port}"
+            payload = json.dumps(body).encode()
+            request = Request(base + "/api/projects/A/proposals", data=payload,
+                              headers={"Content-Type": "application/json",
+                                       "Cookie": f"crm_session={token}"})
+            try:
+                with urlopen(request, timeout=5) as response:
+                    self.fail("revoked proposal POST must not succeed")
+            except HTTPError as error:
+                with error:
+                    self.assertEqual(404, error.code)
+                    self.assertEqual("application/json", error.headers.get_content_type())
+                    content = json.loads(error.read().decode("utf-8"))
+                    self.assertIn("error", content)
+            self.assertEqual(before, self._count(database, "SELECT COUNT(*) FROM proposals"),
+                             "revoked HTTP POST must not insert new proposal rows")
+
 
 if __name__ == "__main__":
     unittest.main()

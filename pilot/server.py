@@ -944,8 +944,13 @@ class Handler(BaseHTTPRequestHandler):
         m=re.fullmatch(r"/api/projects/([A-Z])/proposals",path)
         if m and method in ("GET","POST"):
             project=m[1]
-            role=member(con,uid,project)
+            # Read and validate the body before acquiring the writer lock;
+            # never wait for network input while holding BEGIN IMMEDIATE.
             title,why,amount=proposal_fields(self.read_json())
+            con.execute("BEGIN IMMEDIATE")
+            # Recheck membership inside the write txn: a revocation
+            # during the body read must deny without inserting new rows.
+            role=member(con,uid,project)
             row={"id":secrets.token_hex(12),"project":project,"author":uid,"title":title,
                  "justification":why,"amount_vnd":amount,"state":"draft","version":1,"revision":0}
             con.execute("""INSERT INTO proposals(id,project,author,title,justification,amount_vnd,state,version,revision)

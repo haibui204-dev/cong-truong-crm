@@ -12,6 +12,11 @@ from uuid import UUID
 
 import psycopg
 
+try:
+    from psycopg_pool.errors import PoolTimeout, TooManyRequests
+except ImportError:  # pragma: no cover - pool package always present in slice
+    PoolTimeout = TooManyRequests = psycopg.OperationalError
+
 from .material_requests import MaterialError, Scope, command, list_requests
 from . import dossiers, project_files, tasks
 from .runtime_roles import RuntimeRoleError, connect_runtime
@@ -137,7 +142,11 @@ class App:
         except MaterialError as error:
             status = error.status
             payload = json.dumps({"message":MESSAGES[status]}, ensure_ascii=False).encode()
-        except (RuntimeRoleError, psycopg.OperationalError, psycopg.errors.QueryCanceled, psycopg.errors.LockNotAvailable):
+        except (RuntimeRoleError, psycopg.OperationalError, psycopg.errors.QueryCanceled,
+                psycopg.errors.LockNotAvailable, PoolTimeout, TooManyRequests):
+            # Pool acquisition failures (timeout while waiting for a
+            # connection, queue full) are admission control, not crashes:
+            # report the existing JSON 503 so callers can retry.
             status = 503
             payload = json.dumps({"message":MESSAGES[status]}, ensure_ascii=False).encode()
         if mime is not None:
