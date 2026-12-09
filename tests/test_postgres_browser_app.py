@@ -804,7 +804,11 @@ class BrowserTests(BrowserFixture):
                 route.continue_()
 
             page.route(self.primary + task_path + "**", fail_recheck_once)
-            page.locator("#more-members").click()
+            with page.expect_response(lambda response: response.url == self.primary + task_path
+                                       and response.request.method == "GET"
+                                       and response.status == 503) as recheck:
+                page.locator("#more-members").click()
+            self.assertEqual(503, recheck.value.status)
             self.assertTrue(fault["recheck_503"], "roster 403 must trigger a bound list recheck")
             # Roster cleared immediately on 403, even though the recheck 503s.
             expect(page.locator("#assign")).to_be_hidden()
