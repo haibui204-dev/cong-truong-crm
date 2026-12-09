@@ -46,14 +46,15 @@ def _session(cur, scope, token_hash):
     # Revalidate the already-authenticated token inside the write txn and
     # hold its row lock before any project/record lock: a logout, rotation
     # or expiry committing while the writer waits for those locks must deny
-    # with 401 instead of writing under an invalid token. FOR SHARE needs
-    # only the runtime SELECT grant and conflicts with the concurrent
+    # with 401 instead of writing under an invalid token. FOR SHARE OF s locks only the
+    # session row and needs no UPDATE grant on credentials (runtime is
+    # SELECT-only there); it still conflicts with the concurrent
     # DELETE/UPDATE that invalidates the session.
     if token_hash is None:
         raise MaterialError(401, "Session required")
     row = cur.execute("""SELECT s.account_id, c.enabled FROM sandbox_sessions s
         JOIN sandbox_credentials c USING (account_id)
-        WHERE s.token_hash=%s AND s.expires_at > clock_timestamp() FOR SHARE""",
+        WHERE s.token_hash=%s AND s.expires_at > clock_timestamp() FOR SHARE OF s""",
                       (token_hash,)).fetchone()
     if row is None or not row["enabled"] or row["account_id"] != scope.actor:
         raise MaterialError(401, "Session required")
