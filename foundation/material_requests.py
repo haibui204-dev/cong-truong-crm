@@ -101,6 +101,14 @@ def _apply(cur, scope, key, action, request, version, title, justification, esti
         (workspace_id, project_id, actor_id, key, fingerprint, request_id, version)
         VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING key""",
                            (*project, scope.actor, key, fingerprint, request_id, next_version)).fetchone()
+    if session_hash is not None:
+        # The receipt reservation above can block on an uncommitted same-key
+        # row: a competing commit landing after this session expired must not
+        # return the saved receipt, and a competing rollback must not let this
+        # transaction reserve and write under an expired session. Recheck with
+        # a fresh clock_timestamp() before any replay or business/history
+        # write; a 401 rolls the reservation back with the transaction.
+        _session(cur, scope, session_hash)
     if not reserved:
         # Separate statement ensures the committed winning row is visible in READ COMMITTED.
         replay = cur.execute("""SELECT c.fingerprint, e.request_id AS id, e.version, e.revision, e.state

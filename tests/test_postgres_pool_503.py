@@ -431,6 +431,10 @@ class SessionInvalidationInsideWriteTxnTests(unittest.TestCase):
                             title="Mẫu giữ khóa", justification="Lắp đặt", estimate=100,
                             session_hash=valid_hash)
         before = self.material_counts()
+        before_row = self.owner.execute(
+            """SELECT state,version,revision FROM material_requests WHERE workspace_id=%s
+               AND project_id=%s AND id=%s""",
+            (author_scope.workspace, author_scope.project, submitted["id"])).fetchone()
         short_hash = self.create_expiring_session(self.manager["account"])
         writer = self.runtime
         writer_pid = writer.execute("SELECT pg_backend_pid() AS pid").fetchone()["pid"]
@@ -462,6 +466,11 @@ class SessionInvalidationInsideWriteTxnTests(unittest.TestCase):
         self.assertEqual(401, outcome["error"].status)
         self.assertEqual(before, self.material_counts(),
                          "expiry during record wait must not write business/history/receipt rows")
+        self.assertEqual(before_row, self.owner.execute(
+            """SELECT state,version,revision FROM material_requests WHERE workspace_id=%s
+               AND project_id=%s AND id=%s""",
+            (author_scope.workspace, author_scope.project, submitted["id"])).fetchone(),
+                         "targeted material row must keep state/version/revision")
 
     def test_task_expiry_during_record_wait_denies_without_write(self):
         """Wall-clock expiry while blocked on the task row must 401 (synthetic only)."""
@@ -477,6 +486,10 @@ class SessionInvalidationInsideWriteTxnTests(unittest.TestCase):
                                        "acceptance": "Report", "due": "2026-12-02"},
                                       session_hash=valid_hash)
         before = self.task_counts()
+        before_row = self.owner.execute(
+            """SELECT status,version FROM project_tasks WHERE workspace_id=%s
+               AND project_id=%s AND id=%s""",
+            (scope.workspace, scope.project, created["id"])).fetchone()
         short_hash = self.create_expiring_session(self.manager["account"])
         writer = self.runtime
         writer_pid = writer.execute("SELECT pg_backend_pid() AS pid").fetchone()["pid"]
@@ -508,6 +521,11 @@ class SessionInvalidationInsideWriteTxnTests(unittest.TestCase):
         self.assertEqual(401, outcome["error"].status)
         self.assertEqual(before, self.task_counts(),
                          "expiry during record wait must not write business/history rows")
+        self.assertEqual(before_row, self.owner.execute(
+            """SELECT status,version FROM project_tasks WHERE workspace_id=%s
+               AND project_id=%s AND id=%s""",
+            (scope.workspace, scope.project, created["id"])).fetchone(),
+                         "targeted task row must keep status/version")
 
     def test_dossier_expiry_during_record_wait_denies_without_write(self):
         """Wall-clock expiry while blocked on the dossier row must 401 (synthetic only)."""
@@ -525,6 +543,10 @@ class SessionInvalidationInsideWriteTxnTests(unittest.TestCase):
                                             "scope": "Pham vi", "evidence": "Bang chung"},
                                            session_hash=valid_hash)
         before = self.dossier_counts()
+        before_row = self.owner.execute(
+            """SELECT state,version,revision FROM technical_dossiers WHERE workspace_id=%s
+               AND project_id=%s AND id=%s""",
+            (author_scope.workspace, author_scope.project, submitted["id"])).fetchone()
         short_hash = self.create_expiring_session(self.manager["account"])
         writer = self.runtime
         writer_pid = writer.execute("SELECT pg_backend_pid() AS pid").fetchone()["pid"]
@@ -558,7 +580,139 @@ class SessionInvalidationInsideWriteTxnTests(unittest.TestCase):
         self.assertEqual(401, outcome["error"].status)
         self.assertEqual(before, self.dossier_counts(),
                          "expiry during record wait must not write business/history rows")
+        self.assertEqual(before_row, self.owner.execute(
+            """SELECT state,version,revision FROM technical_dossiers WHERE workspace_id=%s
+               AND project_id=%s AND id=%s""",
+            (author_scope.workspace, author_scope.project, submitted["id"])).fetchone(),
+                         "targeted dossier row must keep state/version/revision")
 
+    def test_material_same_key_submit_receipt_race_denies_without_replay_or_write(self):
+        """Same-key submit blocked on an uncommitted receipt must 401 after expiry (synthetic only).
+
+        The receipt reservation (INSERT ... ON CONFLICT DO NOTHING) can block
+        on an uncommitted same-key row. A competing commit landing after this
+        session expired must not return the saved receipt, and a competing
+        rollback must not let this transaction reserve and write under an
+        expired session. The recheck immediately after the reservation must
+        deny with 401 before any replay or business/history write, rolling
+        the reservation back with the transaction.
+        """
+        import json
+        from hashlib import sha256
+        from psycopg.rows import dict_row
+        from foundation.material_requests import MaterialError, Scope, _membership, _session, command
+        scope = Scope(self.author["workspace"], self.author["project"], self.author["account"])
+        title, justification, estimate = "M\u1eabu tr\u00f9ng kh\u00f3a", "L\u1eafp \u0111\u1eb7t", 100
+        for mode in ("commit", "rollback"):
+            with self.subTest(mode=mode):
+                key = uuid4()
+                request_winner = uuid4()
+                before = self.material_counts()
+                winner = self.fixture.runtime()
+                loser = self.fixture.runtime()
+                loser_pid = loser.execute("SELECT pg_backend_pid() AS pid").fetchone()["pid"]
+                reserved = threading.Event()
+                proceed = threading.Event()
+                winner_outcome = {}
+                loser_outcome = {}
+                fingerprint = sha256(json.dumps(
+                    ["submit", None, None, title, justification, estimate, None],
+                    ensure_ascii=False, separators=(",", ":")).encode()).digest()
+                # One short-lived session for both same-actor writers: the
+                # sessions table holds one row per account, so a second
+                # create would overwrite (and block on) the winner's share
+                # lock. Both pass the pre-reservation recheck while fresh;
+                # expiry then lands while the loser blocks on the receipt.
+                short_hash = self.create_expiring_session(self.author["account"])
+
+                class SyntheticRollback(Exception):
+                    pass
+
+                def winner_run():
+                    try:
+                        with winner.transaction(), winner.cursor(row_factory=dict_row) as cur:
+                            cur.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                            cur.execute("SET LOCAL lock_timeout = '2s'")
+                            cur.execute("SET LOCAL statement_timeout = '5s'")
+                            _session(cur, scope, short_hash)
+                            _membership(cur, scope)
+                            cur.execute(
+                                """INSERT INTO material_commands
+                                   (workspace_id, project_id, actor_id, key, fingerprint, request_id, version)
+                                   VALUES (%s,%s,%s,%s,%s,%s,%s)""",
+                                (scope.workspace, scope.project, scope.actor, key,
+                                 fingerprint, request_winner, 1))
+                            reserved.set()
+                            if not proceed.wait(timeout=8):
+                                raise RuntimeError("proceed never signalled")
+                            if mode == "commit":
+                                cur.execute(
+                                    """INSERT INTO material_requests
+                                       (workspace_id, project_id, id, author_id, state, version, revision)
+                                       VALUES (%s,%s,%s,%s,'submitted',1,1)""",
+                                    (scope.workspace, scope.project, request_winner, scope.actor))
+                                cur.execute(
+                                    """INSERT INTO material_revisions
+                                       (workspace_id,project_id,request_id,revision,title,justification,estimate_vnd)
+                                       VALUES (%s,%s,%s,1,%s,%s,%s)""",
+                                    (scope.workspace, scope.project, request_winner,
+                                     title, justification, estimate))
+                                cur.execute(
+                                    """INSERT INTO material_events
+                                       (workspace_id,project_id,request_id,version,revision,actor_id,
+                                        previous_state,state,policy_version,reason)
+                                       VALUES (%s,%s,%s,1,1,%s,NULL,'submitted',1,NULL)""",
+                                    (scope.workspace, scope.project, request_winner, scope.actor))
+                            else:
+                                raise SyntheticRollback("synthetic rollback")
+                    except SyntheticRollback:
+                        winner_outcome["rolled_back"] = True
+                    except Exception as error:  # noqa: BLE001 - captured for assertion
+                        winner_outcome["error"] = error
+
+                thread_winner = threading.Thread(target=winner_run, daemon=True)
+                thread_winner.start()
+                self.assertTrue(reserved.wait(timeout=5),
+                                "winner never reserved same-key receipt; cannot prove receipt race")
+
+                def loser_run():
+                    try:
+                        command(loser, scope, key=key, action="submit",
+                                title=title, justification=justification, estimate=estimate,
+                                session_hash=short_hash)
+                        loser_outcome["ok"] = True
+                    except Exception as error:  # noqa: BLE001 - captured for assertion
+                        loser_outcome["error"] = error
+
+                thread_loser = threading.Thread(target=loser_run, daemon=True)
+                thread_loser.start()
+                self.assertTrue(self.wait_blocked(self.owner, loser_pid),
+                                "loser never blocked on same-key receipt; cannot prove expiry-during-receipt-wait")
+                time.sleep(1.3)
+                proceed.set()
+                thread_winner.join(timeout=8)
+                thread_loser.join(timeout=8)
+                if mode == "commit":
+                    self.assertNotIn("error", winner_outcome, str(winner_outcome.get("error")))
+                else:
+                    self.assertTrue(winner_outcome.get("rolled_back"),
+                                    f"winner must roll back, got {winner_outcome}")
+                self.assertIn("error", loser_outcome, "expired loser must not reuse same-key receipt")
+                self.assertIsInstance(loser_outcome["error"], MaterialError)
+                self.assertEqual(401, loser_outcome["error"].status)
+                if mode == "commit":
+                    expected = {name: count + 1 for name, count in before.items()}
+                    self.assertEqual(expected, self.material_counts(),
+                                     "commit winner writes once; expired loser must not replay or duplicate")
+                    saved = self.owner.execute(
+                        """SELECT state,version,revision FROM material_requests WHERE workspace_id=%s
+                           AND project_id=%s AND id=%s""",
+                        (scope.workspace, scope.project, request_winner)).fetchone()
+                    self.assertEqual({"state": "submitted", "version": 1, "revision": 1}, saved,
+                                     "committed winner keeps its single submitted row")
+                else:
+                    self.assertEqual(before, self.material_counts(),
+                                     "rollback winner plus expired loser must not write business/history/receipt rows")
 
 if __name__ == "__main__":
     unittest.main()
