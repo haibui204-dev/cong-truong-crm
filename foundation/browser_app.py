@@ -279,7 +279,13 @@ class App:
                         raise MaterialError(400,"Invalid page")
                     raw = self.cursor(binding,token=query[6:],size=4 if history else 16)
                     anchor = int.from_bytes(raw,"big") if history else UUID(bytes=raw)
-                result, after = tasks.read(db,scope,item,anchor)
+                try:
+                    result, after = tasks.read(db,scope,item,anchor)
+                except psycopg.errors.SerializationFailure as error:
+                    # A task read raced a committed revocation/demotion: fail
+                    # closed as 404 so the browser clears private task state
+                    # instead of keeping it on a retryable 503.
+                    raise MaterialError(404,"Project not found") from error
                 result["after"] = self.cursor(binding,anchor=(after.to_bytes(4,"big") if history else after.bytes)) if after else None
             elif match := re.fullmatch(ROOT,path):
                 scope = Scope(uuid(match[1]),uuid(match[2]),identity["id"])

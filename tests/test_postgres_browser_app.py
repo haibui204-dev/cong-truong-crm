@@ -568,6 +568,62 @@ class BrowserTests(BrowserFixture):
         self.db.execute("DELETE FROM project_members WHERE account_id=%s",(self.author["account"],))
         self.assertEqual(404,self.http(author,"POST",path,changes[winner])[0])
 
+    def test_task_reload_during_revocation_returns_404_and_clears(self):
+        import time
+        from threading import Thread
+        manager, author = map(self.user,(self.manager,self.author))
+        manager_id, author_id = str(self.manager["account"]), str(self.author["account"])
+        task_path = self.path.replace("/materials","/tasks")
+        assign = dict(key=str(uuid4()),assignee=author_id,title="Tải lại khi thu hồi",
+                      scope="Zone A",acceptance="Report",due="2026-12-02")
+        status, _ = self.http(manager,"POST",task_path,assign,
+                              headers={"X-CRM-Account": manager_id})
+        self.assertEqual(200,status)
+        # Hold the membership row lock so the reload blocks inside the
+        # FOR SHARE membership helper, then commit the revocation before release.
+        blocker = self.fixture.migration()
+        blocker.execute("BEGIN")
+        try:
+            blocker.execute("""SELECT role FROM project_members
+                WHERE workspace_id=%s AND project_id=%s AND account_id=%s FOR UPDATE""",
+                            (self.author["workspace"],self.author["project"],self.author["account"]))
+            outcome = {}
+            def reload():
+                try:
+                    outcome["status"], outcome["body"] = self.http(author,"GET",task_path)
+                except Exception as exc:
+                    outcome["error"] = exc
+            worker = Thread(target=reload,daemon=True)
+            worker.start()
+            time.sleep(0.5)
+            self.assertTrue(worker.is_alive(),"task reload finished before revocation commit")
+            blocker.execute("""DELETE FROM project_members
+                WHERE workspace_id=%s AND project_id=%s AND account_id=%s""",
+                            (self.author["workspace"],self.author["project"],self.author["account"]))
+            blocker.execute("COMMIT")
+            worker.join(10)
+            self.assertFalse(worker.is_alive(),"task reload hung after revocation commit")
+            self.assertNotIn("error",outcome,f"reload transport failed: {outcome.get('error')!r}")
+            self.assertEqual(404,outcome.get("status"),
+                             "concurrent revocation during task reload must read as 404, not 503/serialization")
+        finally:
+            try:
+                blocker.execute("ROLLBACK")
+            except Exception:
+                pass
+        # A revoked author opening the task workspace must clear private state.
+        with self.chromium() as browser, browser.new_context(viewport=VIEWPORTS[0]) as context:
+            page = context.new_page()
+            self.browser_login(page,self.author)
+            href = page.locator("#open-tasks").get_attribute("href")
+            self.assertIn("account=" + author_id,href)
+            with page.expect_response(lambda response: response.url.startswith(self.primary + task_path)
+                                       and response.request.method == "GET") as denied:
+                page.goto(self.primary + href)
+            self.assertEqual(404,denied.value.status)
+            expect(page.locator("#workspace")).to_be_hidden()
+            self.assertEqual("",(page.locator("#context").text_content() or "").strip())
+
     def test_lost_response_retry_rejected_after_account_switch(self):
         author,manager=map(self.user,(self.author,self.manager))
         author_id, manager_id = str(self.author["account"]), str(self.manager["account"])

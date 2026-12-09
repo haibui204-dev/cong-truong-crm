@@ -5,6 +5,8 @@ on:
     paths:
       - 'foundation/**'
       - 'tests/test_postgres_*.py'
+      - 'tests/test_pilot_assets.py'
+      - 'pilot/**'
       - 'tests/postgres_fixture.py'
       - '.github/workflows/postgres-foundation.yml'
 permissions:
@@ -52,3 +54,4 @@ jobs:
           "$RUNNER_TEMP/crm-postgres/bin/python" -B -m unittest discover -s tests -p test_postgres_dossiers.py -v
           "$RUNNER_TEMP/crm-postgres/bin/python" -B -m unittest discover -s tests -p test_postgres_project_files.py -v
           "$RUNNER_TEMP/crm-postgres/bin/python" -B -m unittest discover -s tests -p test_postgres_tasks.py -v
+          "$RUNNER_TEMP/crm-postgres/bin/python" -B -m unittest discover -s tests -p test_pilot_assets.py -v

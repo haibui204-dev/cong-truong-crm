@@ -4,6 +4,8 @@ from hashlib import sha256
 import json
 from uuid import UUID, uuid4
 
+import psycopg.errors
+
 from .material_requests import MaterialError, Scope, _membership, _short
 
 
@@ -96,32 +98,48 @@ def change(db, scope, record):
 
 def read(db, scope, item, anchor):
     project = (scope.workspace,scope.project)
-    with db.transaction():
-        db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-        role = _membership(db,scope)
-        if item == "members":
-            if role != "manager":
-                raise MaterialError(403,"Manager required")
-            rows = db.execute("""SELECT m.account_id AS id,c.display_name AS name FROM project_members m
-                JOIN sandbox_credentials c USING (account_id) WHERE m.workspace_id=%s AND m.project_id=%s
-                AND c.enabled AND (%s::uuid IS NULL OR m.account_id>%s) ORDER BY m.account_id LIMIT 51""",
-                              (*project,anchor,anchor)).fetchall()
-        elif item is None:
-            rows = db.execute("""SELECT id,title,status,due,version FROM project_tasks WHERE workspace_id=%s
-                AND project_id=%s AND (%s::uuid IS NULL OR id>%s)
-                ORDER BY id LIMIT 51""",(*project,anchor,anchor)).fetchall()
-        else:
-            task = identifier(item)
-            row = db.execute("""SELECT t.id,t.title,t.scope,t.acceptance,t.due,t.status,t.version,(t.assignee=%s OR %s='manager') AS can_update,c.display_name AS assignee
-                FROM project_tasks t JOIN sandbox_credentials c ON c.account_id=t.assignee
-                WHERE t.workspace_id=%s AND t.project_id=%s AND t.id=%s""",
-                             (scope.actor,role,*project,task)).fetchone()
-            if row is None:
-                raise MaterialError(404,"Unknown task")
-            events = db.execute("""SELECT e.version,e.previous_status,e.status,e.occurred_at,c.display_name AS actor
-                FROM task_events e JOIN sandbox_credentials c ON c.account_id=e.actor
-                WHERE workspace_id=%s AND project_id=%s AND task_id=%s AND version<%s
-                ORDER BY version DESC LIMIT 21""",(*project,task,anchor or 2**31)).fetchall()
-            return {**row,"role":role,"history":events[:20]}, events[19]["version"] if len(events)>20 else None
-        project_name = db.execute("SELECT name FROM projects WHERE workspace_id=%s AND id=%s",project).fetchone()["name"]
-        return {"role":role,"project_name":project_name,"items":rows[:50]}, rows[49]["id"] if len(rows)>50 else None
+    # Task reads hold the FOR SHARE membership lock but must observe a
+    # concurrent revocation/demotion as 404. REPEATABLE READ would raise
+    # SerializationFailure when the locked membership row changes
+    # concurrently, and the browser would keep stale private state on 503.
+    # READ COMMITTED sees the committed revocation while retaining the lock.
+    for attempt in range(2):
+        try:
+            with db.transaction():
+                db.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                db.execute("SET LOCAL lock_timeout = '2s'")
+                db.execute("SET LOCAL statement_timeout = '5s'")
+                role = _membership(db,scope)
+                if item == "members":
+                    if role != "manager":
+                        raise MaterialError(403,"Manager required")
+                    rows = db.execute("""SELECT m.account_id AS id,c.display_name AS name FROM project_members m
+                        JOIN sandbox_credentials c USING (account_id) WHERE m.workspace_id=%s AND m.project_id=%s
+                        AND c.enabled AND (%s::uuid IS NULL OR m.account_id>%s) ORDER BY m.account_id LIMIT 51""",
+                                      (*project,anchor,anchor)).fetchall()
+                elif item is None:
+                    rows = db.execute("""SELECT id,title,status,due,version FROM project_tasks WHERE workspace_id=%s
+                        AND project_id=%s AND (%s::uuid IS NULL OR id>%s)
+                        ORDER BY id LIMIT 51""",(*project,anchor,anchor)).fetchall()
+                else:
+                    task = identifier(item)
+                    row = db.execute("""SELECT t.id,t.title,t.scope,t.acceptance,t.due,t.status,t.version,(t.assignee=%s OR %s='manager') AS can_update,c.display_name AS assignee
+                        FROM project_tasks t JOIN sandbox_credentials c ON c.account_id=t.assignee
+                        WHERE t.workspace_id=%s AND t.project_id=%s AND t.id=%s""",
+                                     (scope.actor,role,*project,task)).fetchone()
+                    if row is None:
+                        raise MaterialError(404,"Unknown task")
+                    events = db.execute("""SELECT e.version,e.previous_status,e.status,e.occurred_at,c.display_name AS actor
+                        FROM task_events e JOIN sandbox_credentials c ON c.account_id=e.actor
+                        WHERE workspace_id=%s AND project_id=%s AND task_id=%s AND version<%s
+                        ORDER BY version DESC LIMIT 21""",(*project,task,anchor or 2**31)).fetchall()
+                    return {**row,"role":role,"history":events[:20]}, events[19]["version"] if len(events)>20 else None
+                project_name = db.execute("SELECT name FROM projects WHERE workspace_id=%s AND id=%s",project).fetchone()["name"]
+                return {"role":role,"project_name":project_name,"items":rows[:50]}, rows[49]["id"] if len(rows)>50 else None
+        except psycopg.errors.SerializationFailure:
+            # A residual serialization means the membership row changed under
+            # the read; retry once in a fresh transaction so a committed
+            # revocation/demotion is observed as 404 and the browser clears.
+            if attempt:
+                raise MaterialError(404,"Project not found")
+            continue
