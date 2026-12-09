@@ -216,6 +216,177 @@ class PilotTocTouTests(unittest.TestCase):
             self.assertEqual(before, self._count(database, "SELECT COUNT(*) FROM proposals"),
                              "revoked HTTP POST must not insert new proposal rows")
 
+    def test_revocation_during_body_read_denies_technical_without_new_row(self):
+        # Dossier create validates the body before BEGIN IMMEDIATE, then
+        # rechecks membership inside the write txn. A revocation during
+        # the body read must surface as JSON 404 (Denied 404), never as
+        # an unhandled IntegrityError 500, and must not insert rows.
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "pilot-technical-toctou.sqlite3"
+            pilot_server.init(str(database))
+            now = int(time.time())
+            token = secrets.token_urlsafe(32)
+            with closing(pilot_server.db(str(database))) as con, con:
+                con.execute("INSERT INTO sessions VALUES(?,?,?)",
+                            (hashlib.sha256(token.encode()).digest(), "site-a", now + 3600))
+            body = {"title": "Ho so thu hoi", "category": "drawing", "due": "2026-12-02",
+                    "reference": "MAU-TECH01", "scope": "Pham vi hop le", "evidence": "Bang chung hop le"}
+            before_cases = self._count(database, "SELECT COUNT(*) FROM technical_cases")
+            before_revisions = self._count(database, "SELECT COUNT(*) FROM technical_revisions")
+            handler = pilot_server.Handler.__new__(pilot_server.Handler)
+            handler.headers = {"Cookie": f"crm_session={token}"}
+            handler.server = type("Server", (), {
+                "cursor_key": secrets.token_bytes(32),
+                "business_date": pilot_server.vietnam_today,
+            })()
+            path = str(database)
+
+            def revoking_body():
+                with closing(pilot_server.db(path)) as revoke, revoke:
+                    revoke.execute("DELETE FROM members WHERE project='A' AND user='site-a'")
+                return dict(body)
+
+            handler.read_json = revoking_body
+            with closing(pilot_server.db(str(database))) as con, con:
+                with self.assertRaises(pilot_server.Denied) as denied:
+                    handler.route(con, "POST", "/api/projects/A/technical")
+            self.assertEqual(404, denied.exception.status,
+                             "revocation during body read must deny dossier as 404")
+            self.assertEqual(before_cases, self._count(database, "SELECT COUNT(*) FROM technical_cases"),
+                             "revocation must not insert new dossier rows")
+            self.assertEqual(before_revisions, self._count(database, "SELECT COUNT(*) FROM technical_revisions"),
+                             "revocation must not insert new dossier revision rows")
+            service = pilot_server.Sandbox(str(database), 0)
+            worker = threading.Thread(target=service.serve_forever, daemon=True)
+            worker.start()
+            self.addCleanup(service.server_close)
+            self.addCleanup(service.shutdown)
+            base = f"http://127.0.0.1:{service.server_port}"
+            payload = json.dumps(body).encode()
+            request = Request(base + "/api/projects/A/technical", data=payload,
+                              headers={"Content-Type": "application/json",
+                                       "Cookie": f"crm_session={token}"})
+            try:
+                with urlopen(request, timeout=5) as response:
+                    self.fail("revoked dossier POST must not succeed")
+            except HTTPError as error:
+                with error:
+                    self.assertEqual(404, error.code)
+                    self.assertEqual("application/json", error.headers.get_content_type())
+                    content = json.loads(error.read().decode("utf-8"))
+                    self.assertIn("error", content)
+            self.assertEqual(before_cases, self._count(database, "SELECT COUNT(*) FROM technical_cases"),
+                             "revoked HTTP POST must not insert new dossier rows")
+
+    def test_revocation_during_body_read_denies_payment_case_without_new_row(self):
+        # Payment-case create validates the body before BEGIN IMMEDIATE,
+        # then rechecks membership inside the write txn. A revocation
+        # during the body read must surface as JSON 404 (Denied 404),
+        # never as an unhandled IntegrityError 500, and must not insert rows.
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "pilot-payment-toctou.sqlite3"
+            pilot_server.init(str(database))
+            now = int(time.time())
+            token = secrets.token_urlsafe(32)
+            with closing(pilot_server.db(str(database))) as con, con:
+                con.execute("INSERT INTO sessions VALUES(?,?,?)",
+                            (hashlib.sha256(token.encode()).digest(), "site-a", now + 3600))
+            body = {"title": "Ho so thanh toan thu hoi", "invoice_ref": "MAU-INV01",
+                    "period_ref": "MAU-PER01", "due": "2026-12-02"}
+            before_cases = self._count(database, "SELECT COUNT(*) FROM payment_cases")
+            before_events = self._count(database, "SELECT COUNT(*) FROM payment_case_events")
+            handler = pilot_server.Handler.__new__(pilot_server.Handler)
+            handler.headers = {"Cookie": f"crm_session={token}"}
+            handler.server = type("Server", (), {
+                "cursor_key": secrets.token_bytes(32),
+                "business_date": pilot_server.vietnam_today,
+            })()
+            path = str(database)
+
+            def revoking_body():
+                with closing(pilot_server.db(path)) as revoke, revoke:
+                    revoke.execute("DELETE FROM members WHERE project='A' AND user='site-a'")
+                return dict(body)
+
+            handler.read_json = revoking_body
+            with closing(pilot_server.db(str(database))) as con, con:
+                with self.assertRaises(pilot_server.Denied) as denied:
+                    handler.route(con, "POST", "/api/projects/A/payment-cases")
+            self.assertEqual(404, denied.exception.status,
+                             "revocation during body read must deny payment case as 404")
+            self.assertEqual(before_cases, self._count(database, "SELECT COUNT(*) FROM payment_cases"),
+                             "revocation must not insert new payment-case rows")
+            self.assertEqual(before_events, self._count(database, "SELECT COUNT(*) FROM payment_case_events"),
+                             "revocation must not insert new payment-case event rows")
+            service = pilot_server.Sandbox(str(database), 0)
+            worker = threading.Thread(target=service.serve_forever, daemon=True)
+            worker.start()
+            self.addCleanup(service.server_close)
+            self.addCleanup(service.shutdown)
+            base = f"http://127.0.0.1:{service.server_port}"
+            payload = json.dumps(body).encode()
+            request = Request(base + "/api/projects/A/payment-cases", data=payload,
+                              headers={"Content-Type": "application/json",
+                                       "Cookie": f"crm_session={token}"})
+            try:
+                with urlopen(request, timeout=5) as response:
+                    self.fail("revoked payment-case POST must not succeed")
+            except HTTPError as error:
+                with error:
+                    self.assertEqual(404, error.code)
+                    self.assertEqual("application/json", error.headers.get_content_type())
+                    content = json.loads(error.read().decode("utf-8"))
+                    self.assertIn("error", content)
+            self.assertEqual(before_cases, self._count(database, "SELECT COUNT(*) FROM payment_cases"),
+                             "revoked HTTP POST must not insert new payment-case rows")
+
+    def test_collection_reads_begin_before_authority_lookup(self):
+        # Policy and data must share one snapshot: BEGIN must precede the
+        # membership/manager lookup, otherwise a revocation/demotion just
+        # before BEGIN reads with stale authority (incl. manager
+        # finance/roster). Fail if any authority SELECT precedes BEGIN.
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "pilot-snapshot.sqlite3"
+            pilot_server.init(str(database))
+            key = secrets.token_bytes(32)
+
+            class Recording:
+                def __init__(self, con):
+                    self._con = con
+                    self.statements = []
+                def execute(self, sql, *args, **kwargs):
+                    self.statements.append(sql)
+                    return self._con.execute(sql, *args, **kwargs)
+
+            def statements_for(uid, path, params=None):
+                with closing(pilot_server.db(str(database))) as raw:
+                    rec = Recording(raw)
+                    try:
+                        pilot_server.collection_view(rec, uid, path, params or {},
+                                                     key, pilot_server.vietnam_today)
+                    except (pilot_server.Denied, Exception):
+                        pass
+                    finally:
+                        try:
+                            raw.rollback()
+                        except Exception:
+                            pass
+                    return list(rec.statements)
+
+            for uid, path in (("pm-a", "/api/projects/A/members"),
+                              ("pm-a", "/api/projects/A/finance"),
+                              ("site-a", "/api/projects/A/tasks"),
+                              ("pm-a", "/api/projects/A/finance/" + "a" * 24)):
+                stmts = statements_for(uid, path)
+                self.assertGreater(len(stmts), 0, f"{path} must touch the database")
+                self.assertEqual("BEGIN", stmts[0], f"{path} must BEGIN before authority lookup")
+                begins = [i for i, s in enumerate(stmts) if s == "BEGIN"]
+                member_selects = [i for i, s in enumerate(stmts)
+                                  if "FROM members" in s or "FROM obligations" in s]
+                if member_selects:
+                    self.assertLess(begins[0], member_selects[0],
+                                    f"{path} authority lookup must be inside the snapshot")
+
 
 if __name__ == "__main__":
     unittest.main()

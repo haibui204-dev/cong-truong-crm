@@ -54,4 +54,5 @@ jobs:
           "$RUNNER_TEMP/crm-postgres/bin/python" -B -m unittest discover -s tests -p test_postgres_dossiers.py -v
           "$RUNNER_TEMP/crm-postgres/bin/python" -B -m unittest discover -s tests -p test_postgres_project_files.py -v
           "$RUNNER_TEMP/crm-postgres/bin/python" -B -m unittest discover -s tests -p test_postgres_tasks.py -v
+          "$RUNNER_TEMP/crm-postgres/bin/python" -B -m unittest discover -s tests -p test_postgres_pool_503.py -v
           "$RUNNER_TEMP/crm-postgres/bin/python" -B -m unittest discover -s tests -p test_pilot_assets.py -v

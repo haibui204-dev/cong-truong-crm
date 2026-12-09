@@ -441,8 +441,11 @@ def collection_view(con,uid,path,params,key,business_date):
     m=re.fullmatch(r"/api/projects/([A-Z])/finance/([a-f0-9]{24})(/payments)?",path)
     if m:
         project,oid,payments=m.groups()
-        require_manager(con,uid,project)
+        # Begin the read txn before the authority lookup so policy and
+        # data share one snapshot; a revocation/demotion just before
+        # BEGIN must not read with stale authority.
         con.execute("BEGIN")
+        require_manager(con,uid,project)
         if not payments:
             if params:
                 raise read_pages.Error()
@@ -460,12 +463,14 @@ def collection_view(con,uid,path,params,key,business_date):
     if m is None:
         return None
     project,resource=m.groups()
+    # Begin the read txn before the authority lookup so policy and data
+    # share one snapshot (incl. manager finance/roster reads).
+    con.execute("BEGIN")
     role=member(con,uid,project)
     if resource in ("members","audit","suppliers","finance","finance/eligible","intake-samples") and role!="manager":
         raise Denied(403,"Chỉ quản lý dự án có quyền này.")
     p=page()
     # Multi-query summary/role reads share one snapshot within this response.
-    con.execute("BEGIN")
     dated=(("due",False),("id",False))
     if resource=="tasks":
         return searched(p,"SELECT * FROM tasks WHERE project=?",(project,),
@@ -693,12 +698,20 @@ class Handler(BaseHTTPRequestHandler):
         m=re.fullmatch(r"/api/projects/([A-Z])/technical",path)
         if m and method in ("GET","POST"):
             project=m[1]
-            role=member(con,uid,project)
+            # Read and validate the body before acquiring the writer lock;
+            # never wait for network input while holding BEGIN IMMEDIATE.
             data=self.read_json()
             title=text_value(data,"title",150)
             category=data.get("category")
             if category not in ("drawing","inspection","acceptance","handover") or not due_date(data.get("due")):
                 bad("Chọn loại hồ sơ và hạn hợp lệ.")
+            reference=sample_ref(data,"reference")
+            scope=text_value(data,"scope",1500)
+            evidence=text_value(data,"evidence",1500)
+            con.execute("BEGIN IMMEDIATE")
+            # Recheck membership inside the write txn: a revocation
+            # during the body read must deny without inserting new rows.
+            role=member(con,uid,project)
             rid=secrets.token_hex(12)
             now=int(time.time())
             con.execute("INSERT INTO technical_cases VALUES(?,?,?,?,?,?,1,1,'submitted')",
@@ -750,13 +763,18 @@ class Handler(BaseHTTPRequestHandler):
         m=re.fullmatch(r"/api/projects/([A-Z])/payment-cases",path)
         if m and method in ("GET","POST"):
             project=m[1]
-            member(con,uid,project)
+            # Read and validate the body before acquiring the writer lock;
+            # never wait for network input while holding BEGIN IMMEDIATE.
             data=self.read_json()
             title=text_value(data,"title",150)
             invoice,period=sample_ref(data,"invoice_ref"),sample_ref(data,"period_ref")
             due=data.get("due")
             if not due_date(due):
                 bad("Hạn không hợp lệ.")
+            con.execute("BEGIN IMMEDIATE")
+            # Recheck membership inside the write txn: a revocation
+            # during the body read must deny without inserting new rows.
+            member(con,uid,project)
             cid=secrets.token_hex(12)
             now=int(time.time())
             con.execute("INSERT INTO payment_cases VALUES(?,?,?,?,?,?,?,?,?,1)",

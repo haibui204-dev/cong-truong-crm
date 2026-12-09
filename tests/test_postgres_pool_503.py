@@ -87,7 +87,7 @@ class PoolAdmissionTests(unittest.TestCase):
                     if waiting >= 1:
                         break
                     if time.monotonic() > deadline:
-                        break
+                        self.fail("queue-full waiter never queued; cannot verify TooManyRequests path")
                     time.sleep(0.01)
                 try:
                     status, payload, headers = call(app)
