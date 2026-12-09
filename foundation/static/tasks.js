@@ -43,6 +43,11 @@ async function run(fn) {
   } finally { busy=false; controls(); }
 }
 const pageUrl=(url,after)=>after ? url+"?after="+encodeURIComponent(after) : url;
+function clearRoster() {
+  $("assign").hidden=true; $("assign").reset();
+  $("assign").elements.assignee.replaceChildren();
+  nextMembers=null; $("more-members").hidden=true;
+}
 async function list(append=false) {
   const page=await api(pageUrl(base,append && nextList));
   $("context").textContent=page.project_name;
@@ -54,9 +59,7 @@ async function list(append=false) {
   }
   nextList=page.after; $("more").hidden=!nextList;
   if (page.role!=="manager") {
-    $("assign").hidden=true; $("assign").reset();
-    $("assign").elements.assignee.replaceChildren();
-    nextMembers=null; $("more-members").hidden=true;
+    clearRoster();
   }
   return page.role;
 }
@@ -73,10 +76,13 @@ async function roster(append=false) {
     return "manager";
   } catch (error) {
     if (error.status!==403) throw error;
-    // A demotion may land between discovery (list) and roster (members):
-    // recheck the bound task list. A surviving member keeps the list while
-    // list() clears assignment/roster/cursor; revocation or account mismatch
-    // fails the recheck and propagates for a full reset.
+    // Clear roster-only state immediately: a 403 on roster pagination must
+    // not leave stale draft/options/cursor while the recheck is in flight.
+    // run() only full-clears on 401/403/404, so a 503/timeout recheck would
+    // otherwise re-enable stale assignment state.
+    clearRoster();
+    // Bound recheck: retain the discovery list only after it confirms
+    // surviving membership; mismatch or revocation propagates for full clear.
     const current=await list();
     if (current==="manager") throw error;
     return current;

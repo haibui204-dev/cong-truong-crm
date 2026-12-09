@@ -1,5 +1,6 @@
-"""Clean-checkout smoke for the legacy pilot static assets (loopback, synthetic only)."""
+"""Clean-checkout smoke for the pilot API-only contract (loopback, synthetic only)."""
 import hashlib
+import json
 import secrets
 import sys
 import tempfile
@@ -9,7 +10,7 @@ import unittest
 from contextlib import closing
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 PILOT = Path(__file__).resolve().parent.parent / "pilot"
 if str(PILOT) not in sys.path:
@@ -19,10 +20,13 @@ import server as pilot_server
 
 
 class PilotAssetTests(unittest.TestCase):
-    def test_clean_checkout_serves_or_404s_without_crashing(self):
+    def test_clean_checkout_is_api_only_without_static(self):
+        # Slice contract: pilot is API-only; no M0 site/ copy is shipped.
+        # The legacy static paths must 404 as JSON for an authenticated
+        # session, never serve HTML/JS/CSS (even unauthenticated must not 200).
         with tempfile.TemporaryDirectory() as directory:
             database = Path(directory) / "pilot-smoke.sqlite3"
-            pilot_server.init(str(database))
+            creds = pilot_server.init(str(database))
             service = pilot_server.Sandbox(str(database), 0)
             worker = threading.Thread(target=service.serve_forever, daemon=True)
             worker.start()
@@ -30,38 +34,36 @@ class PilotAssetTests(unittest.TestCase):
             self.addCleanup(service.shutdown)
             base = f"http://127.0.0.1:{service.server_port}"
 
-            def fetch(path):
+            def fetch(path, cookie=None):
+                request = Request(base + path, headers={"Cookie": cookie} if cookie else {})
                 try:
-                    with urlopen(base + path, timeout=5) as response:
+                    with urlopen(request, timeout=5) as response:
                         return response.status, response.headers.get_content_type(), response.read()
                 except HTTPError as error:
                     with error:
                         return error.code, error.headers.get_content_type(), error.read()
 
-            seen = {}
-            for path, (_, media) in pilot_server.ASSETS.items():
-                status, content_type, _ = fetch(path)
-                seen[path] = status
-                # Missing checkout files must fall back to 404, never crash or hang.
-                self.assertIn(status, (200, 404), path)
-                if status == 200:
-                    self.assertEqual(media.split(";")[0], content_type, path)
-                else:
-                    self.assertEqual("application/json", content_type, path)
-            # The root and every referenced same-origin asset must be covered.
-            status, content_type, body = fetch("/")
-            self.assertIn(status, (200, 404))
-            if status == 200 and content_type == "text/html":
-                text = body.decode("utf-8", errors="strict")
-                referenced = {token for token in self._referenced(text) if token in pilot_server.ASSETS}
-                for token in referenced:
-                    self.assertEqual(200, seen[token], token)
+            def login(user):
+                payload = json.dumps({"user": user, "password": creds[user]}).encode()
+                request = Request(base + "/api/login", data=payload,
+                                  headers={"Content-Type": "application/json"})
+                with urlopen(request, timeout=5) as response:
+                    self.assertEqual(200, response.status)
+                    return response.headers["Set-Cookie"].split(";", 1)[0]
 
-    @staticmethod
-    def _referenced(html):
-        import re
-        for match in re.finditer(r'''(?:src|href)=["'](/[^"']*)["']''', html):
-            yield match.group(1).split("?")[0]
+            self.assertEqual({}, pilot_server.ASSETS, "pilot must ship no static assets in this slice")
+            cookie = login("pm-a")
+            for path in ("/", "/ui.js", "/ui.css", "/planning.js"):
+                status, content_type, body = fetch(path, cookie)
+                self.assertEqual(404, status, path)
+                self.assertEqual("application/json", content_type, path)
+                self.assertIn("error", body.decode("utf-8", errors="strict"), path)
+            # Without a session there is no static bypass: the same paths
+            # must not serve 200 (they require auth before the API 404).
+            for path in ("/", "/ui.js"):
+                status, _, _ = fetch(path)
+                self.assertIn(status, (401, 404), path)
+                self.assertNotEqual(200, status, path)
 
 
 class PilotTocTouTests(unittest.TestCase):

@@ -141,8 +141,9 @@ DEMO_USERS = {"pm-a":"Quản lý A","site-a":"Hiện trường A","site-b":"Hi�
               "director-a":"Người duyệt cuối A","archive-a":"Người ghi hoàn thành A"}
 STATES = {"todo","doing","blocked","done"}
 LIFETIME = 3600
-ASSETS = {"/":("index.html","text/html; charset=utf-8"),"/ui.js":("ui.js","text/javascript; charset=utf-8"),
-          "/ui.css":("ui.css","text/css; charset=utf-8"),"/planning.js":("planning.js","text/javascript; charset=utf-8")}
+# Slice contract: pilot is API-only; no M0 site/ copy is shipped.
+# There are no static assets to serve, so every non-API GET must 404 as JSON.
+ASSETS = {}
 
 def vietnam_today():
     return datetime.now(timezone(timedelta(hours=7))).date().isoformat()

@@ -751,6 +751,89 @@ class BrowserTests(BrowserFixture):
             self.assertEqual(403, self.http(manager, "GET", task_path + "/members",
                                             headers={"X-CRM-Account": manager_id})[0])
 
+    def test_task_roster_pagination_403_recheck_503_clears_roster(self):
+        from secrets import token_bytes as _token_bytes
+        manager = self.user(self.manager)
+        manager_id = str(self.manager["account"])
+        task_path = self.path.replace("/materials", "/tasks")
+        assign = dict(key=str(uuid4()), assignee=str(self.author["account"]), title="Hạ quyền 403+503",
+                      scope="Zone A", acceptance="Report", due="2026-12-02")
+        status, _ = self.http(manager, "POST", task_path, assign,
+                              headers={"X-CRM-Account": manager_id})
+        self.assertEqual(200, status)
+        for i in range(55):
+            extra = uuid4()
+            self.db.execute("INSERT INTO accounts VALUES (%s)", (extra,))
+            self.db.execute("INSERT INTO project_members VALUES (%s,%s,%s,'member')",
+                            (self.author["workspace"], self.author["project"], extra))
+            self.db.execute("""INSERT INTO sandbox_credentials
+                (account_id,login,display_name,salt,verifier) VALUES (%s,%s,%s,%s,%s)""",
+                            (extra, f"extra-p-{i:04d}-{uuid4().hex[:6]}",
+                             f"Extra P {i}", _token_bytes(16), _token_bytes(32)))
+        with self.chromium() as browser, browser.new_context(viewport=VIEWPORTS[0]) as context:
+            page = context.new_page()
+            self.browser_login(page, self.manager)
+            href = page.locator("#open-tasks").get_attribute("href")
+            self.assertIn("account=" + manager_id, href)
+            page.goto(self.primary + href)
+            expect(page.locator("#workspace")).to_be_visible()
+            expect(page.locator("#list").get_by_role("button", name="Hạ quyền 403+503")).to_have_count(1)
+            expect(page.locator("#assign")).to_be_visible()
+            expect(page.locator("#more-members")).to_be_visible()
+            self.assertGreater(
+                page.locator("#assign select[name=assignee] option").count(), 1,
+                "populated roster must offer assignees before pagination fault")
+            page.locator("#assign input[name=title]").fill("Bản nháp 403+503")
+            # Demote so roster pagination naturally 403s; fail the bound list
+            # recheck once with 503 to prove roster-only state clears even
+            # when the recheck cannot confirm membership (run() only clears
+            # on 401/403/404 and would otherwise re-enable stale state).
+            self.db.execute("""UPDATE project_members SET role='member'
+                WHERE workspace_id=%s AND project_id=%s AND account_id=%s""",
+                            (self.manager["workspace"], self.manager["project"], self.manager["account"]))
+            fault = {"recheck_503": False}
+
+            def fail_recheck_once(route):
+                url = route.request.url
+                if (route.request.method == "GET" and url.startswith(self.primary + task_path)
+                        and "/members" not in url and not fault["recheck_503"]):
+                    fault["recheck_503"] = True
+                    route.fulfill(status=503, content_type="application/json",
+                                  body=json.dumps({"message": "Lỗi tải giả lập"}))
+                    return
+                route.continue_()
+
+            page.route(self.primary + task_path + "**", fail_recheck_once)
+            page.locator("#more-members").click()
+            self.assertTrue(fault["recheck_503"], "roster 403 must trigger a bound list recheck")
+            # Roster cleared immediately on 403, even though the recheck 503s.
+            expect(page.locator("#assign")).to_be_hidden()
+            self.assertEqual("", page.locator("#assign input[name=title]").input_value())
+            self.assertEqual(0, page.locator("#assign select[name=assignee] option").count(),
+                             "403 pagination with failed recheck must not keep stale assignees")
+            expect(page.locator("#more-members")).to_be_hidden()
+            self.assertTrue(page.evaluate("document.getElementById('more-members').hidden"),
+                            "403 pagination must clear roster pagination, not only hide the form")
+            # List retained: the 503 recheck proves nothing, so the surviving
+            # member keeps the discovery list.
+            expect(page.locator("#workspace")).to_be_visible()
+            expect(page.locator("#list").get_by_role("button", name="Hạ quyền 403+503")).to_have_count(1)
+            manager = self.user(self.manager)
+            self.assertEqual(200, self.http(manager, "GET", task_path,
+                                            headers={"X-CRM-Account": manager_id})[0])
+            self.assertEqual("member", self.http(manager, "GET", task_path,
+                                                 headers={"X-CRM-Account": manager_id})[1]["role"])
+            self.assertEqual(403, self.http(manager, "GET", task_path + "/members",
+                                            headers={"X-CRM-Account": manager_id})[0])
+            # Revocation clears the retained list on the next bound read.
+            self.db.execute("""DELETE FROM project_members
+                WHERE workspace_id=%s AND project_id=%s AND account_id=%s""",
+                            (self.manager["workspace"], self.manager["project"], self.manager["account"]))
+            page.locator("#reload").click()
+            expect(page.locator("#workspace")).to_be_hidden()
+            self.assertEqual("", (page.locator("#context").text_content() or "").strip())
+            self.assertEqual(0, page.locator("#list").get_by_role("button").count())
+
     def test_lost_response_retry_rejected_after_account_switch(self):
         author,manager=map(self.user,(self.author,self.manager))
         author_id, manager_id = str(self.author["account"]), str(self.manager["account"])
