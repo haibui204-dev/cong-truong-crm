@@ -268,13 +268,24 @@ def detail(db, scope, dossier, *, before=None):
         return row
 
 
-def revision_files(db, scope, dossier, revision, file_id=None, *, object_store=None):
+def revision_files(db, scope, dossier, revision, file_id=None, *, object_store=None, session_hash=None):
     if (not isinstance(dossier, UUID) or type(revision) is not int or not 1 <= revision < 2**31
             or (file_id is not None and not isinstance(file_id, UUID))):
         raise MaterialError(400, "Invalid dossier revision or file")
     _idle(db)
     with db.transaction(), db.cursor(row_factory=dict_row) as cur:
+        cur.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        cur.execute("SET LOCAL lock_timeout = '2s'")
+        cur.execute("SET LOCAL statement_timeout = '5s'")
+        if session_hash is not None:
+            _session(cur, scope, session_hash)
         role = _membership(cur, scope)
+        if session_hash is not None:
+            # FOR SHARE serializes logout/rotation but not wall-clock expiry
+            # during the membership wait above. Recheck with a fresh
+            # clock_timestamp() while retaining the session share lock,
+            # before any metadata or byte return.
+            _session(cur, scope, session_hash)
         row = cur.execute("""SELECT r.file_id,r.file_name,r.file_media_type,r.file_size,r.file_sha256
             FROM technical_revisions r JOIN technical_dossiers d
             ON (r.workspace_id,r.project_id,r.dossier_id)=(d.workspace_id,d.project_id,d.id)

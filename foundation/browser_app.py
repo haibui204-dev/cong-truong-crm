@@ -283,7 +283,8 @@ class App:
             elif dossier_match or file_match:
                 self.require_account(env, identity)
                 if file_match:
-                    return self.dossier_file_api(db, identity, method, file_match)
+                    return self.dossier_file_api(db, identity, method, file_match,
+                                                 session_hash=self.token_hash(env))
                 return self.dossier_api(db, identity, method, dossier_match, query, dossier_record,
                                         session_hash=self.token_hash(env))
             elif match := re.fullmatch(TASKS,path):
@@ -414,7 +415,7 @@ class App:
             result["account_name"] = identity["display_name"]
         return 200,result,[]
 
-    def dossier_file_api(self, db, identity, method, match):
+    def dossier_file_api(self, db, identity, method, match, session_hash=None):
         if method != "GET":
             raise MaterialError(405, "Unsupported")
         if not re.fullmatch(r"[1-9][0-9]{0,9}", match[4]):
@@ -422,7 +423,7 @@ class App:
         scope = Scope(uuid(match[1]), uuid(match[2]), identity["id"])
         file_id = uuid(match[5]) if match[5] is not None else None
         result = dossiers.revision_files(db, scope, uuid(match[3]), int(match[4]), file_id,
-                                         object_store=self.object_store)
+                                         object_store=self.object_store, session_hash=session_hash)
         if file_id is None:
             return 200, result, []
         metadata, content = result

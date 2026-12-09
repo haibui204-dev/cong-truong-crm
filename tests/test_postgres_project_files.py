@@ -235,6 +235,107 @@ class ProjectFileTests(BrowserFixture):
         [item] = self.read(manager, self.file_list(record))["items"]
         self.assert_download(manager, self.file_list(record) + "/" + item["id"], self.replica, NOTE, "text/plain")
 
+    def test_download_promotion_plus_expiry_denies_without_bytes(self):
+        """Promotion pending + expiry during membership wait must 401 (synthetic only).
+
+        The download txn locks the session before the membership SHARE lock and
+        rechecks expiry after the membership wait. A member promoted to manager
+        while blocked must not receive another author's bytes under an expired
+        token that was never simultaneously valid with the new role.
+        Separate connections: promotion holds the membership row on an owner
+        connection while the runtime download waits; expiry lands via the clock.
+        """
+        import threading
+        import time
+        from secrets import token_bytes
+        from uuid import UUID
+        from foundation import dossiers as dossier_service
+        from foundation.material_requests import MaterialError, Scope
+        from foundation.project_files import ObjectStore
+        author, manager = self.user(self.author), self.user(self.manager)
+        record = self.write(author, self.submission(file=self.attachment()))
+        [item] = self.read(manager, self.file_list(record))["items"]
+        dossier_id, file_id = UUID(record["id"]), UUID(item["id"])
+        # Viewer is a project-A member but not the author: a fresh valid token
+        # still cannot read another author's attachment before promotion.
+        self.db.execute("INSERT INTO project_members VALUES (%s,%s,%s,'member')",
+                        (self.author["workspace"], self.author["project"], self.outsider["account"]))
+        viewer_scope = Scope(self.author["workspace"], self.author["project"], self.outsider["account"])
+        valid_hash = token_bytes(32)
+        self.db.execute(
+            "INSERT INTO sandbox_sessions VALUES (%s,%s,clock_timestamp()+make_interval(secs=>3600))"
+            " ON CONFLICT (account_id) DO UPDATE SET token_hash=EXCLUDED.token_hash,"
+            " expires_at=EXCLUDED.expires_at",
+            (self.outsider["account"], valid_hash))
+        store = ObjectStore(self.object_root)
+        with self.assertRaises(MaterialError) as denied:
+            dossier_service.revision_files(self.fixture.runtime(), viewer_scope, dossier_id,
+                                           record["revision"], file_id,
+                                           object_store=store, session_hash=valid_hash)
+        self.assertEqual(404, denied.exception.status)
+        # Short-lived token for the race: expiry lands while blocked, so no
+        # concurrent DELETE is needed (and it would deadlock against the
+        # download's FOR SHARE session lock).
+        short_hash = token_bytes(32)
+        self.db.execute(
+            "UPDATE sandbox_sessions SET token_hash=%s,"
+            " expires_at=clock_timestamp()+make_interval(secs=>1)"
+            " WHERE account_id=%s",
+            (short_hash, self.outsider["account"]))
+        with closing(self.fixture.migration()) as promoter, \
+                closing(self.fixture.runtime()) as downloader:
+            downloader_pid = downloader.execute("SELECT pg_backend_pid() AS pid").fetchone()["pid"]
+            promoter_pid = promoter.info.backend_pid
+            outcome = {}
+
+            def run():
+                try:
+                    result = dossier_service.revision_files(
+                        downloader, viewer_scope, dossier_id, record["revision"], file_id,
+                        object_store=store, session_hash=short_hash)
+                    outcome["ok"] = result
+                except Exception as error:  # noqa: BLE001 - captured for assertion
+                    outcome["error"] = error
+
+            with promoter.transaction():
+                promoter.execute(
+                    "SELECT role FROM project_members WHERE workspace_id=%s AND project_id=%s"
+                    " AND account_id=%s FOR UPDATE",
+                    (viewer_scope.workspace, viewer_scope.project, viewer_scope.actor))
+                thread = threading.Thread(target=run, daemon=True)
+                thread.start()
+                deadline = monotonic() + 5
+                while monotonic() < deadline:
+                    blocking = self.db.execute(
+                        "SELECT pg_blocking_pids(%s::int) AS pids", (downloader_pid,)).fetchone()["pids"]
+                    if blocking and promoter_pid in blocking:
+                        break
+                    sleep(0.01)
+                else:
+                    self.fail("download never blocked on promotion membership lock")
+                time.sleep(1.3)
+                promoter.execute(
+                    "UPDATE project_members SET role='manager' WHERE workspace_id=%s AND project_id=%s"
+                    " AND account_id=%s",
+                    (viewer_scope.workspace, viewer_scope.project, viewer_scope.actor))
+            thread.join(timeout=8)
+            self.assertIn("error", outcome, "expired download must not return bytes")
+            self.assertIsInstance(outcome["error"], MaterialError)
+            self.assertEqual(401, outcome["error"].status)
+            self.assertNotIn("ok", outcome)
+        # A fresh manager session after promotion can read; the expired attempt leaked nothing.
+        fresh_hash = token_bytes(32)
+        self.db.execute(
+            "UPDATE sandbox_sessions SET token_hash=%s,"
+            " expires_at=clock_timestamp()+make_interval(secs=>3600)"
+            " WHERE account_id=%s",
+            (fresh_hash, self.outsider["account"]))
+        metadata, content = dossier_service.revision_files(
+            self.fixture.runtime(), viewer_scope, dossier_id, record["revision"], file_id,
+            object_store=store, session_hash=fresh_hash)
+        self.assertEqual(NOTE, content)
+        self.assertEqual(item["id"], str(metadata["id"]))
+
     def test_rejects_invalid_files_and_reads_at_most_the_declared_limit(self):
         author = self.user(self.author)
         bad_files = (

@@ -324,21 +324,26 @@ class RuntimeRoleTests(unittest.TestCase):
                 (workspace,project,author_id,workspace,project,manager_id))
         # 006 has no 007 attachment columns and no 007 grants, so populate 006 via
         # explicit 006-compatible owner SQL (not the current 007 writer or runtime).
-        # Fingerprints are the real canonical receipts so post-007 replay is idempotent.
+        # Fingerprints are frozen 006 canonicals so post-007 replay is idempotent.
+        # They must not be derived via the current dossiers._draft: a _draft
+        # change must break stored 006 instead of staying green.
         dossier_id,submit_key,approve_key=(uuid4() for _ in range(3))
         submit=dict(action="submit",key=str(submit_key),category="drawing",due="2026-12-02",
                     title="Nâng cấp",reference="MAU-NC01",scope="Tầng 1",evidence="Trước nâng cấp")
         approve=dict(action="approve",dossier=str(dossier_id),version=1,
                      key=str(approve_key),reason="Duyệt trước nâng cấp")
-
-        def receipt_fingerprint(record):
-            draft=dossiers._draft(dict(record))
-            draft.pop("key")
-            canonical=json.dumps(draft,ensure_ascii=False,sort_keys=True,separators=(",",":"))
-            return sha256(canonical.encode()).digest()
-
-        submit_fp=receipt_fingerprint(submit)
-        approve_fp=receipt_fingerprint(approve)
+        submit_canonical=json.dumps({"action":"submit","category":"drawing","due":"2026-12-02",
+            "evidence":"Trước nâng cấp","reference":"MAU-NC01","scope":"Tầng 1","title":"Nâng cấp"},
+            ensure_ascii=False,sort_keys=True,separators=(",",":"))
+        approve_canonical=json.dumps({"action":"approve","dossier":str(dossier_id),
+            "reason":"Duyệt trước nâng cấp","version":1},
+            ensure_ascii=False,sort_keys=True,separators=(",",":"))
+        self.assertEqual('{"action":"submit","category":"drawing","due":"2026-12-02","evidence":"Trước nâng cấp","reference":"MAU-NC01","scope":"Tầng 1","title":"Nâng cấp"}',
+                         submit_canonical)
+        self.assertEqual(f'{{"action":"approve","dossier":"{dossier_id}","reason":"Duyệt trước nâng cấp","version":1}}',
+                         approve_canonical)
+        submit_fp=sha256(submit_canonical.encode()).digest()
+        approve_fp=sha256(approve_canonical.encode()).digest()
         with fixture.owner.transaction():
             fixture.owner.execute(
                 """INSERT INTO technical_dossiers (workspace_id,project_id,id,author_id,title,category,due,
