@@ -870,20 +870,26 @@ class Handler(BaseHTTPRequestHandler):
         m=re.fullmatch(r"/api/projects/([A-Z])/(suppliers|finance)",path)
         if m and method in ("GET","POST"):
             project, resource=m.groups()
+            # Read and validate the body before acquiring the writer lock;
+            # never wait for network input while holding BEGIN IMMEDIATE.
+            data=self.read_json()
+            if resource=="suppliers":
+                name=text_value(data,"name",150)
+            else:
+                pid=text_value(data,"proposal",24)
+                supplier=text_value(data,"supplier",24)
+                revision=data.get("revision")
+                if type(revision) is not int or revision<1:
+                    bad("Chọn đúng bản đã duyệt.")
+            con.execute("BEGIN IMMEDIATE")
+            # Recheck membership/role inside the write txn: a demotion
+            # during the body read must deny without inserting new rows.
             require_manager(con,uid,project)
             if resource=="suppliers":
-                name=text_value(self.read_json(),"name",150)
                 sid=secrets.token_hex(12)
                 if con.execute("INSERT OR IGNORE INTO suppliers VALUES(?,?,?)",(project,sid,name)).rowcount!=1:
                     raise Denied(409,"Nhà cung cấp đã tồn tại.")
                 return ok(201,{"id":sid,"name":name})
-            data=self.read_json()
-            pid=text_value(data,"proposal",24)
-            supplier=text_value(data,"supplier",24)
-            revision=data.get("revision")
-            if type(revision) is not int or revision<1:
-                bad("Chọn đúng bản đã duyệt.")
-            con.execute("BEGIN IMMEDIATE")
             proposal=con.execute("""
                 SELECT p.state,p.revision,r.amount_vnd FROM proposals p
                 LEFT JOIN proposal_revisions r ON r.proposal=p.id AND r.revision=p.revision
@@ -905,7 +911,7 @@ class Handler(BaseHTTPRequestHandler):
         m=re.fullmatch(r"/api/projects/([A-Z])/finance/([a-f0-9]{24})/payments",path)
         if m and method=="POST":
             project, oid=m.groups()
-            require_manager(con,uid,project)
+            # Validate the body before acquiring the writer lock.
             data=self.read_json()
             voucher=text_value(data,"voucher",64)
             if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}",voucher):
@@ -913,6 +919,9 @@ class Handler(BaseHTTPRequestHandler):
             voucher=voucher.upper()
             amount=positive_vnd(data)
             con.execute("BEGIN IMMEDIATE")
+            # Recheck inside the write txn so a demotion during the body
+            # read denies without inserting a payment row.
+            require_manager(con,uid,project)
             current=finance_view(con,project,oid)
             if not current:
                 not_found()
@@ -959,23 +968,34 @@ class Handler(BaseHTTPRequestHandler):
         m=re.fullmatch(r"/api/projects/([A-Z])/(tasks|members|audit)",path)
         if m:
             pid, resource=m.groups()
-            role=member(con,uid,pid)
-            if role!="manager":
-                raise Denied(403,"Chỉ quản lý dự án có quyền này.")
             if method=="POST" and resource=="tasks":
+                # Read and validate the body before acquiring the writer
+                # lock; never wait for network input while holding it.
                 data=self.read_json()
                 assignee=text_value(data,"assignee",80)
-                if not con.execute("SELECT 1 FROM members WHERE project=? AND user=?",(pid,assignee)).fetchone():
-                    bad("Người nhận việc phải thuộc dự án.")
                 due=data.get("due")
                 if not due_date(due):
                     bad("Hạn không hợp lệ.")
-                task={"id":secrets.token_hex(12),"project":pid,"title":text_value(data,"title",150),
-                      "scope":text_value(data,"scope",2000),"acceptance":text_value(data,"acceptance",1500),
+                title=text_value(data,"title",150)
+                scope=text_value(data,"scope",2000)
+                acceptance=text_value(data,"acceptance",1500)
+                con.execute("BEGIN IMMEDIATE")
+                # Recheck membership/role inside the write txn: a demotion
+                # during the body read must deny without inserting a task.
+                role=member(con,uid,pid)
+                if role!="manager":
+                    raise Denied(403,"Chỉ quản lý dự án có quyền này.")
+                if not con.execute("SELECT 1 FROM members WHERE project=? AND user=?",(pid,assignee)).fetchone():
+                    bad("Người nhận việc phải thuộc dự án.")
+                task={"id":secrets.token_hex(12),"project":pid,"title":title,
+                      "scope":scope,"acceptance":acceptance,
                       "due":due,"assignee":assignee,"status":"todo","version":1}
                 con.execute("INSERT INTO tasks VALUES(:id,:project,:title,:scope,:acceptance,:due,:assignee,:status,:version)",task)
                 record(con,task,uid,"assigned")
                 return ok(201,task)
+            role=member(con,uid,pid)
+            if role!="manager":
+                raise Denied(403,"Chỉ quản lý dự án có quyền này.")
         m=re.fullmatch(r"/api/tasks/([a-f0-9]{24})",path)
         if m and method in ("GET","PATCH"):
             tid=m[1]

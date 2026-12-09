@@ -1,8 +1,12 @@
 """Clean-checkout smoke for the legacy pilot static assets (loopback, synthetic only)."""
+import hashlib
+import secrets
 import sys
 import tempfile
 import threading
+import time
 import unittest
+from contextlib import closing
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import urlopen
@@ -58,6 +62,94 @@ class PilotAssetTests(unittest.TestCase):
         import re
         for match in re.finditer(r'''(?:src|href)=["'](/[^"']*)["']''', html):
             yield match.group(1).split("?")[0]
+
+
+class PilotTocTouTests(unittest.TestCase):
+    """Demotion between the manager check and the write must deny without new rows."""
+
+    def _handler(self, database, token, body):
+        handler = pilot_server.Handler.__new__(pilot_server.Handler)
+        handler.headers = {"Cookie": f"crm_session={token}"}
+        handler.server = type("Server", (), {
+            "cursor_key": secrets.token_bytes(32),
+            "business_date": pilot_server.vietnam_today,
+        })()
+        path = str(database)
+
+        def demoting_body():
+            with closing(pilot_server.db(path)) as demote, demote:
+                demote.execute(
+                    "UPDATE members SET role='worker' WHERE project='A' AND user='pm-a'")
+            return dict(body)
+
+        handler.read_json = demoting_body
+        return handler
+
+    def _count(self, database, sql, args=()):
+        with closing(pilot_server.db(str(database))) as con:
+            return con.execute(sql, args).fetchone()[0]
+
+    def _promote_manager(self, database):
+        with closing(pilot_server.db(str(database))) as con, con:
+            con.execute(
+                "UPDATE members SET role='manager' WHERE project='A' AND user='pm-a'")
+
+    def test_demotion_during_body_read_denies_finance_and_tasks_without_new_rows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "pilot-toctou.sqlite3"
+            pilot_server.init(str(database))
+            now = int(time.time())
+            supplier = secrets.token_hex(12)
+            proposal_obligation = secrets.token_hex(12)
+            proposal_payment = secrets.token_hex(12)
+            obligation = secrets.token_hex(12)
+            with closing(pilot_server.db(str(database))) as con, con:
+                con.execute(
+                    "INSERT INTO suppliers VALUES(?,?,?)", ("A", supplier, "NCC Goc"))
+                for pid in (proposal_obligation, proposal_payment):
+                    con.execute(
+                        """INSERT INTO proposals(id,project,author,title,justification,amount_vnd,state,version,revision)
+                           VALUES(?,?, 'site-a', ?, ?, 5000, 'approved', 2, 1)""",
+                        (pid, "A", f"Tieu de {pid[:6]}", f"Ly do {pid[:6]}"))
+                    con.execute(
+                        "INSERT INTO proposal_revisions VALUES(?,?,?,?,?,?)",
+                        (pid, 1, f"Tieu de {pid[:6]}", f"Ly do {pid[:6]}", 5000, now))
+                    con.execute(
+                        "INSERT INTO proposal_decisions VALUES(?,?,?,?,?,?)",
+                        (pid, 1, "pm-a", "approved", "Dong y", now))
+                con.execute(
+                    "INSERT INTO obligations VALUES(?,?,?,?,?,?,?,?)",
+                    ("A", obligation, proposal_payment, 1, supplier, 5000, "pm-a", now))
+            token = secrets.token_urlsafe(32)
+            with closing(pilot_server.db(str(database))) as con, con:
+                con.execute("INSERT INTO sessions VALUES(?,?,?)",
+                            (hashlib.sha256(token.encode()).digest(), "pm-a", now + 3600))
+            cases = [
+                ("suppliers", "/api/projects/A/suppliers",
+                 {"name": "NCC Demotion"}, "SELECT COUNT(*) FROM suppliers", ()),
+                ("finance", "/api/projects/A/finance",
+                 {"proposal": proposal_obligation, "supplier": supplier, "revision": 1},
+                 "SELECT COUNT(*) FROM obligations", ()),
+                ("payments", f"/api/projects/A/finance/{obligation}/payments",
+                 {"voucher": "DEMOTE01", "amount_vnd": 100},
+                 "SELECT COUNT(*) FROM payment_records", ()),
+                ("tasks", "/api/projects/A/tasks",
+                 {"assignee": "site-a", "title": "Viec demotion",
+                  "scope": "Pham vi", "acceptance": "Tieu chi", "due": "2026-12-02"},
+                 "SELECT COUNT(*) FROM tasks", ()),
+            ]
+            for label, path, body, count_sql, args in cases:
+                with self.subTest(endpoint=label):
+                    self._promote_manager(database)
+                    before = self._count(database, count_sql, args)
+                    handler = self._handler(database, token, body)
+                    with closing(pilot_server.db(str(database))) as con, con:
+                        with self.assertRaises(pilot_server.Denied) as denied:
+                            handler.route(con, "POST", path)
+                    self.assertEqual(403, denied.exception.status,
+                                     f"{label} demotion to worker must deny as 403")
+                    self.assertEqual(before, self._count(database, count_sql, args),
+                                     f"{label} demotion must not insert new rows")
 
 
 if __name__ == "__main__":

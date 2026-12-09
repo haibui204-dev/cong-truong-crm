@@ -631,6 +631,66 @@ class BrowserTests(BrowserFixture):
                 except Exception:
                     pass
 
+    def test_task_reload_during_demotion_keeps_list_but_clears_assignment(self):
+        from secrets import token_bytes as _token_bytes
+        manager = self.user(self.manager)
+        manager_id = str(self.manager["account"])
+        task_path = self.path.replace("/materials", "/tasks")
+        assign = dict(key=str(uuid4()), assignee=str(self.author["account"]), title="Giữ danh sách khi hạ quyền",
+                      scope="Zone A", acceptance="Report", due="2026-12-02")
+        status, _ = self.http(manager, "POST", task_path, assign,
+                              headers={"X-CRM-Account": manager_id})
+        self.assertEqual(200, status)
+        # Populate the roster so assignment pagination is visible before demotion.
+        for i in range(55):
+            extra = uuid4()
+            self.db.execute("INSERT INTO accounts VALUES (%s)", (extra,))
+            self.db.execute("INSERT INTO project_members VALUES (%s,%s,%s,'member')",
+                            (self.author["workspace"], self.author["project"], extra))
+            self.db.execute("""INSERT INTO sandbox_credentials
+                (account_id,login,display_name,salt,verifier) VALUES (%s,%s,%s,%s,%s)""",
+                            (extra, f"extra-{i:04d}-{uuid4().hex[:6]}",
+                             f"Extra {i}", _token_bytes(16), _token_bytes(32)))
+        with self.chromium() as browser, browser.new_context(viewport=VIEWPORTS[0]) as context:
+            page = context.new_page()
+            self.browser_login(page, self.manager)
+            href = page.locator("#open-tasks").get_attribute("href")
+            self.assertIn("account=" + manager_id, href)
+            page.goto(self.primary + href)
+            expect(page.locator("#workspace")).to_be_visible()
+            expect(page.locator("#list").get_by_role("button", name="Giữ danh sách khi hạ quyền")).to_have_count(1)
+            expect(page.locator("#assign")).to_be_visible()
+            expect(page.locator("#more-members")).to_be_visible()
+            self.assertGreater(
+                page.locator("#assign select[name=assignee] option").count(), 1,
+                "populated roster must offer assignees before demotion")
+            page.locator("#assign input[name=title]").fill("Bản nháp hạ quyền")
+            # Demote the same manager to member, then reload the same page.
+            self.db.execute("""UPDATE project_members SET role='member'
+                WHERE workspace_id=%s AND project_id=%s AND account_id=%s""",
+                            (self.manager["workspace"], self.manager["project"], self.manager["account"]))
+            with page.expect_response(lambda response: response.url.startswith(self.primary + task_path)
+                                       and response.request.method == "GET") as listed:
+                page.locator("#reload").click()
+            self.assertEqual(200, listed.value.status)
+            # List stays visible for a remaining member while assignment controls clear.
+            expect(page.locator("#workspace")).to_be_visible()
+            expect(page.locator("#list").get_by_role("button", name="Giữ danh sách khi hạ quyền")).to_have_count(1)
+            expect(page.locator("#assign")).to_be_hidden()
+            self.assertEqual("", page.locator("#assign input[name=title]").input_value())
+            self.assertEqual(0, page.locator("#assign select[name=assignee] option").count(),
+                             "demotion must clear the roster, not keep stale assignees")
+            expect(page.locator("#more-members")).to_be_hidden()
+            self.assertTrue(page.evaluate("document.getElementById('more-members').hidden"),
+                            "demotion must clear roster pagination, not only hide the form")
+            # HTTP view matches the same-page state: tasks read as member, members forbidden.
+            self.assertEqual(200, self.http(manager, "GET", task_path,
+                                            headers={"X-CRM-Account": manager_id})[0])
+            self.assertEqual("member", self.http(manager, "GET", task_path,
+                                                 headers={"X-CRM-Account": manager_id})[1]["role"])
+            self.assertEqual(403, self.http(manager, "GET", task_path + "/members",
+                                            headers={"X-CRM-Account": manager_id})[0])
+
     def test_lost_response_retry_rejected_after_account_switch(self):
         author,manager=map(self.user,(self.author,self.manager))
         author_id, manager_id = str(self.author["account"]), str(self.manager["account"])
