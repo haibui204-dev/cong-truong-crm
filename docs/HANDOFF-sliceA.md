@@ -48,6 +48,8 @@ valid gate run yet.
   migration/runtime roles, seed/upgrade/run commands, object-root limits and test commands.
 - `tests/README.md` now documents the Postgres suites and the runtime-role fixture, with
   the anchor used by the pilot guides; the former content is kept under “M0 cũ”.
+- `README.md` now points to the PostgreSQL setup guide and pilot walkthroughs, so the
+  developer preview is discoverable separately from the M0 browser demo.
 - Ported the 2026-11-30 30-workflow register into `docs/` and marked it as the historical
   baseline, so the 4/30 and 5/30 claims in the pilot guides resolve.
 - Fixed broken links and anchors in `architecture-and-delivery.md`, `pilot-0.4.md` and
