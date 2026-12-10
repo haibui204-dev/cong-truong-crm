@@ -26,8 +26,16 @@ Diff through `a632d04`: 45 files, +11012, 0 deletions, no `site/` changes.
 
 ## Not done (remaining ~40%)
 
-- BoQ / scheduling / diary (originally `007–009`; PRs #23–#25), supply/labor, commercial close.
-- Docs directive PR #32.
+- BoQ / scheduling / diary (PRs #23–#25), supply/labor, commercial close.
+  **Integration warning:** #23–#25 were cut from `main` before Slice A. They use a
+  different migration layout (`005` dossiers, `006` project files, `007` BoQ, `008`
+  schedule, `009` diary) and contain none of the session-recheck fixes added here.
+  Do not merge the current heads. Rebuild each on top of the merged Slice A, renumber
+  the new migrations after `007`, and reapply the session/membership hardening and
+  `EXPECTED_COLUMNS` contract.
+- Docs directive PR #32 targets the old Pilot 0.8 / #25 baseline and the
+  `integration/production-foundation-20261129` branch; it also links several documents
+  that are not on `main`. Rewrite or close it after the Slice A direction is confirmed.
 - Draft PRs #20–#22 remain open. Their functional scope (tasks, dossiers, project files)
   is reimplemented in #33 with the later session-recheck fixes; close them after #33 lands
   or keep them as history.
@@ -65,8 +73,10 @@ valid gate run yet.
 2. On valid `GATE: … → PASS`, merge PR #33 (user authorization still required).
 3. Review and merge PR #34 (site accessibility) separately; it is independent of the
    PostgreSQL foundation and has no migration or CI-workflow changes.
-4. Follow-up slices: PRs #23–#25 (BoQ, scheduling, diary), #32 docs. Decide the #20–#22
-   closure after #33 lands.
+4. Follow-up slices: PRs #23–#25 (BoQ, scheduling, diary) need a rebuild on the merged
+   Slice A base before any merge; their current heads use the old migration numbering
+   and predate the session-recheck fixes. Then decide #32 (rewrite or close), and the
+   #20–#22 closure.
 
 ## Local state notes
 
