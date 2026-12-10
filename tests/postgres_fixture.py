@@ -1,9 +1,15 @@
 """Disposable PostgreSQL roles; administrative credentials never run application commands."""
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 from hashlib import sha256
+from http.client import HTTPConnection
+import io
 import json
 import os
 from secrets import token_urlsafe
+from threading import Thread
+from time import monotonic, sleep
+from urllib.parse import urlsplit
+from urllib.request import HTTPCookieProcessor
 from uuid import uuid4
 
 import psycopg
@@ -74,6 +80,156 @@ class PostgresFixture:
         if row_factory is not None:
             connection.row_factory=row_factory
         return connection
+
+
+def wait_until_blocked(admin, blocker_pid, message="request never blocked on the held lock", count=1):
+    """Poll PostgreSQL's real wait graph instead of guessing with a sleep."""
+    deadline = monotonic() + 5
+    while True:
+        waiting = admin.execute(
+            "SELECT pid FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid))",
+            (blocker_pid,)).fetchall()
+        if len(waiting) >= count:
+            return waiting
+        if monotonic() > deadline:
+            raise AssertionError(message)
+        sleep(0.01)
+
+
+def wait_until_expired(admin, account, message="session did not reach its expiry"):
+    """Wait on the database clock, not a fixed sleep."""
+    deadline = monotonic() + 5
+    while True:
+        row = admin.execute("SELECT clock_timestamp() > expires_at AS expired FROM sandbox_sessions"
+                            " WHERE account_id=%s", (account,)).fetchone()
+        if row is not None and row["expired"]:
+            return
+        if monotonic() > deadline:
+            raise AssertionError(message)
+        sleep(0.01)
+
+
+@contextmanager
+def session_token(fixture, account):
+    """Create the account's only valid session and yield its raw cookie token."""
+    token = token_urlsafe(32)
+    fixture.owner.execute(
+        "INSERT INTO sandbox_sessions VALUES (%s,%s,clock_timestamp()+make_interval(secs=>3600))"
+        " ON CONFLICT (account_id) DO UPDATE SET token_hash=EXCLUDED.token_hash,"
+        " expires_at=EXCLUDED.expires_at",
+        (account, sha256(token.encode()).digest()))
+    yield token
+
+
+def app_body_read_post(app, path, payload, token, invalidate):
+    """POST straight into the WSGI app and invalidate on the body read.
+
+    Waitress buffers the whole request body before dispatching WSGI, so a TCP
+    split-body request only proves invalidation during network buffering. This
+    gate proves the application itself read the body (the documented
+    body-before-identity ordering) before the independent invalidation commits.
+    Returns (status, decoded JSON, gate_reached).
+    """
+    raw = json.dumps(payload).encode()
+    inner = io.BytesIO(raw)
+    armed = {"done": False}
+
+    class InvalidatingReader:
+        def read(self, size=-1):
+            if not armed["done"]:
+                armed["done"] = True
+                invalidate()
+            return inner.read(size)
+
+    env = {
+        "REQUEST_METHOD": "POST",
+        "PATH_INFO": path,
+        "QUERY_STRING": "",
+        "HTTP_HOST": app.host,
+        "HTTP_ORIGIN": app.origin,
+        "CONTENT_TYPE": "application/json",
+        "CONTENT_LENGTH": str(len(raw)),
+        "HTTP_COOKIE": f"crm_sandbox={token}",
+        "wsgi.input": InvalidatingReader(),
+    }
+    captured = {}
+
+    def respond(status, headers):
+        captured["status"] = status
+
+    body = b"".join(app(env, respond))
+    try:
+        data = json.loads(body.decode())
+    except ValueError:
+        data = None
+    return int(captured["status"].split()[0]), data, armed["done"]
+
+
+@contextmanager
+def held_membership(fixture, workspace, project, account):
+    """Hold one membership row in an independent owner transaction.
+
+    The caller releases the lock by committing its state change on the yielded
+    connection; the context manager rolls back if the block exits early.
+    """
+    blocker = fixture.migration()
+    blocker.execute("BEGIN")
+    try:
+        blocker.execute("""SELECT role FROM project_members
+            WHERE workspace_id=%s AND project_id=%s AND account_id=%s FOR UPDATE""",
+                        (workspace, project, account))
+        yield blocker
+    finally:
+        try:
+            blocker.execute("ROLLBACK")
+        except Exception:
+            pass
+
+
+class SplitBodyPost:
+    """A JSON POST whose body is sent in two writes.
+
+    The application reads a feature POST body before identity(), so a session
+    logout/rotation/expiry committed between the two writes is observed by the
+    same identity/authorization path a slow network body would hit.
+    """
+
+    def __init__(self, base, path, payload, client, *, headers=None):
+        parts = urlsplit(base)
+        self.connection = HTTPConnection(parts.hostname, parts.port or 80, timeout=15)
+        self.body = json.dumps(payload).encode()
+        cookie = next((item.value for handler in client.handlers
+                       if isinstance(handler, HTTPCookieProcessor)
+                       for item in handler.cookiejar if item.name == "crm_sandbox"), None)
+        self.connection.putrequest("POST", path)
+        self.connection.putheader("Origin", base)
+        self.connection.putheader("Content-Type", "application/json")
+        self.connection.putheader("Content-Length", str(len(self.body)))
+        if cookie:
+            self.connection.putheader("Cookie", f"crm_sandbox={cookie}")
+        for name, value in (headers or {}).items():
+            self.connection.putheader(name, value)
+        self.connection.endheaders()
+        self.split = max(1, len(self.body) // 2)
+        self.connection.send(self.body[:self.split])
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def finish(self):
+        self.connection.send(self.body[self.split:])
+        response = self.connection.getresponse()
+        raw = response.read()
+        try:
+            return response.status, json.loads(raw)
+        except ValueError:
+            return response.status, None
+
+    def close(self):
+        self.connection.close()
 
 
 def historical_material(owner):

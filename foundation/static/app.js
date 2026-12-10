@@ -127,6 +127,9 @@ async function setProject(path) {
   const account = accountId ? "&account="+encodeURIComponent(accountId) : "";
   $("open-tasks").href = "/tasks?project="+encodeURIComponent(path || "")+account;
   $("open-dossiers").href = "/dossiers?project="+encodeURIComponent(path || "")+account;
+  $("open-boq").href = "/boq?project="+encodeURIComponent(path || "")+account;
+  $("open-schedule").href = "/schedule?project="+encodeURIComponent(path || "")+account;
+  $("open-diary").href = "/diary?project="+encodeURIComponent(path || "")+account;
   $("record-view").value = "all";
   display(null);
   $("records").replaceChildren();

@@ -1,0 +1,263 @@
+"use strict";
+const $=id=>document.getElementById(id);
+const project=new URLSearchParams(location.search).get("project") || "";
+const base=/^\/api\/workspaces\/[0-9a-f-]{36}\/projects\/[0-9a-f-]{36}\/materials$/.test(project) ? project.replace(/materials$/, "diary") : null;
+const projectBase=base ? base.replace(/\/diary$/, "") : null;
+const STATES={draft:"Nháp",submitted:"Đã trình",approved:"Đã duyệt",reopened:"Mở lại"};
+const ACTIONS={save:"Lưu bản",submit:"Trình duyệt",approve:"Duyệt",reopen:"Mở lại"};
+const WEATHERS={sunny:"Nắng",cloudy:"Nhiều mây",rain:"Mưa",storm:"Mưa lớn / bão"};
+const UNITS={m:"m",m2:"m²",m3:"m³",kg:"kg",t:"tấn",cai:"cái",bo:"bộ",cong:"công",ls:"lô"};
+let busy=false, pending=null, saved=null, conflict=false, accountId=null;
+let today=null, days=[], day=null, scheduleItems=[], mode=null;
+function notice(message="") { $("notice").textContent=message; $("notice").hidden=!message; }
+function el(tag,text="") { const node=document.createElement(tag); node.textContent=text; return node; }
+function dateText(value) { const [y,m,d]=value.split("-"); return `${d}/${m}/${y}`; }
+function timeText(value) { const date=new Date(value); return Number.isNaN(date.valueOf()) ? value : new Intl.DateTimeFormat("vi-VN",{dateStyle:"short",timeStyle:"short"}).format(date); }
+async function api(url, record) {
+  const options={cache:"no-store",signal:AbortSignal.timeout(9000),headers:{}};
+  if (accountId) options.headers["X-CRM-Account"]=accountId;
+  if (record) Object.assign(options,{method:"POST",headers:{...options.headers,"Content-Type":"application/json"},body:JSON.stringify(record)});
+  const response=await fetch(url,options); let result={};
+  try { result=await response.json(); } catch (_) { /* A malformed response is not an acknowledgement. */ }
+  if (!response.ok) throw Object.assign(new Error(result.message || "Không tải được dữ liệu."),{status:response.status});
+  return result;
+}
+function controls() {
+  for (const node of $("workspace").querySelectorAll("input,select,button,textarea")) node.disabled=busy || Boolean(pending && node.id!=="retry") || Boolean(saved && node.id!=="refresh-saved") || Boolean(conflict && node.id!=="latest");
+  $("retry-panel").hidden=!pending; $("saved-panel").hidden=!saved; $("conflict").hidden=!conflict;
+  if (busy || pending || saved || conflict) return;
+  const editable=Boolean(day && (day.actions||[]).includes("save") && day.selected_revision===day.revision);
+  $("editor").hidden=!(mode==="new" || editable);
+  if (mode==="new") {
+    $("save").hidden=false; $("submit").hidden=true;
+  } else {
+    $("save").hidden=!editable; $("submit").hidden=!editable;
+  }
+  if (day) {
+    $("diary-date").disabled=true; $("schedule-item").disabled=true;
+  }
+  const decisions=day && day.selected_revision===day.revision ? (day.actions||[]) : [];
+  $("decision").hidden=!decisions.some(action=>action==="approve" || action==="reopen");
+  $("approve").hidden=!decisions.includes("approve"); $("reopen").hidden=!decisions.includes("reopen");
+  $("decision-note-label").firstChild.textContent=decisions.includes("approve") ? "Ý kiến duyệt" : "Lý do mở lại";
+  $("add-labor").disabled=$("labor-rows").children.length>=10;
+  $("add-material").disabled=$("material-rows").children.length>=20;
+}
+function clearPrivate() {
+  $("workspace").hidden=true; $("context").textContent=""; $("account").textContent="";
+  $("days").replaceChildren(); $("day-content").replaceChildren(); $("history").replaceChildren();
+  $("day-view").hidden=true; $("empty").hidden=true; $("editor").reset(); $("editor").hidden=true;
+  $("labor-rows").replaceChildren(); $("material-rows").replaceChildren();
+  pending=saved=null; conflict=false; accountId=null; day=null; days=[]; mode=null; scheduleItems=[]; today=null;
+}
+async function run(fn) {
+  if (busy) return; busy=true; controls(); notice();
+  try { await fn(); } catch (error) {
+    if ([401,403,404].includes(error.status)) { clearPrivate(); $("retry-project").hidden=false; }
+    notice(saved ? "Đã lưu nhật ký. Hãy tải lại để xem kết quả." : pending ? "Chưa xác nhận được kết quả. Hãy thử lại cùng lần gửi." : error.message || "Không kết nối được. Vui lòng thử lại.");
+  } finally { busy=false; controls(); }
+}
+function renderDays() {
+  $("days").replaceChildren();
+  for (const row of days) {
+    const item=el("li"), button=el("button");
+    button.type="button"; button.dataset.date=row.diary_date;
+    button.setAttribute("aria-current",String(day?.diary_date===row.diary_date));
+    button.append(el("span",`${dateText(row.diary_date)} · ${row.crew}`), el("span",`${STATES[row.state]} · bản ${row.revision}`));
+    button.onclick=()=>run(()=>openDay(row.diary_date));
+    item.append(button); $("days").append(item);
+  }
+}
+function addRow(container, row) {
+  if (row) container.append(row);
+  controls();
+}
+function contentField(label, value) {
+  const wrapper=el("div",""), term=el("dt",label), detail=el("dd", value==="" || value===null || value===undefined ? "—" : String(value));
+  wrapper.append(term,detail); return wrapper;
+}
+function renderDay(data) {
+  day=data; mode="view";
+  $("day-view").hidden=false; $("empty").hidden=true;
+  $("day-heading").textContent=`Ngày ${dateText(data.diary_date)} · bản ${data.selected_revision}`;
+  $("day-state").textContent=STATES[data.state];
+  const revision=data.revision_detail;
+  $("day-pins").textContent=`${revision.schedule_title} · BoQ ${revision.boq_code} ${revision.boq_name} · Kế hoạch ${dateText(revision.planned_start_on)} → ${dateText(revision.planned_finish_on)} (bản tiến độ ${revision.schedule_revision})`;
+  const content=$("day-content"); content.replaceChildren();
+  const list=el("dl","");
+  list.append(contentField("Tổ / đội",revision.crew),
+              contentField("Công việc đã làm",revision.work_done),
+              contentField("Thời tiết",`${WEATHERS[revision.weather]}${revision.temperature_c===null ? "" : ` · ${revision.temperature_c}°C`}`),
+              contentField("Điều kiện",revision.conditions_note));
+  content.append(list);
+  content.append(el("h3","Nhân công"));
+  const labor=el("ul","");
+  if (!data.labor.length) labor.append(el("li","Không ghi nhân công."));
+  for (const row of data.labor) labor.append(el("li",`${row.trade} · ${row.workers} người · ${row.hours} giờ`));
+  content.append(labor, el("h3","Vật tư đã dùng"));
+  const materials=el("ul","");
+  if (!data.materials.length) materials.append(el("li","Không ghi vật tư."));
+  for (const row of data.materials) materials.append(el("li",`${row.name} · ${row.quantity} ${UNITS[row.unit]}`));
+  content.append(materials);
+  $("revision").max=String(data.revision); $("revision-picker").hidden=data.revision<=1;
+  $("revision").value=String(data.selected_revision);
+  const history=$("history"); history.replaceChildren();
+  for (const row of data.history) {
+    const item=el("li","");
+    item.append(el("strong",`Bản ${row.revision} · ${ACTIONS[row.action]} · ${STATES[row.state]}`));
+    item.append(el("span",` · ${row.actor} · ${timeText(row.occurred_at)}`));
+    if (row.reason) item.append(el("p",row.reason));
+    history.append(item);
+  }
+  $("revision-picker").hidden=data.revision<=1;
+  $("account").textContent=data.account_name;
+  buildEditor(data);
+}
+function field(label,name,type,value="",maxLength) {
+  const wrapper=el("label",label), input=document.createElement("input");
+  input.name=name; input.type=type; input.value=value ?? "";
+  if (maxLength) input.maxLength=maxLength;
+  wrapper.append(input); return wrapper;
+}
+function entryRow(kind,row={}) {
+  const fs=document.createElement("fieldset"); fs.dataset.kind=kind;
+  if (kind==="labor") {
+    fs.append(field("Tổ / nghề","trade","text",row.trade,100),
+              field("Số người","workers","number",row.workers),
+              field("Số giờ","hours","number",row.hours));
+    const workers=fs.querySelector('[name="workers"]'); workers.min="1"; workers.max="500"; workers.step="1";
+    const hours=fs.querySelector('[name="hours"]'); hours.min="0.5"; hours.max="24"; hours.step="0.5";
+  } else {
+    fs.append(field("Tên vật tư","name","text",row.name,150));
+    const unitLabel=el("label","Đơn vị"), unit=document.createElement("select"); unit.name="unit";
+    for (const [value,text] of Object.entries(UNITS)) unit.add(new Option(text,value));
+    unit.value=row.unit || "m3"; unitLabel.append(unit); fs.append(unitLabel);
+    fs.append(field("Khối lượng","quantity","text",row.quantity,20));
+  }
+  const remove=el("button","Xóa dòng"); remove.type="button";
+  remove.onclick=()=>{ fs.remove(); controls(); };
+  fs.append(remove); return fs;
+}
+function buildEditor(data) {
+  const editable=data.selected_revision===data.revision && (data.actions||[]).includes("save");
+  if (!editable) { mode="view"; $("editor").hidden=true; $("labor-rows").replaceChildren(); $("material-rows").replaceChildren(); return; }
+  mode="edit";
+  $("editor-title").textContent=`Bổ sung ngày ${dateText(data.diary_date)}`;
+  $("editor-help").textContent=`Công việc và BoQ đã ghim theo bản tiến độ ${data.revision_detail.schedule_revision}. Bản sửa hiện tại là ${data.revision}.`;
+  $("diary-date").value=data.diary_date; $("diary-date").disabled=true;
+  const item=$("schedule-item"); item.replaceChildren(new Option(`${data.revision_detail.schedule_title} · BoQ ${data.revision_detail.boq_code}`,data.revision_detail.schedule_item_id));
+  item.value=data.revision_detail.schedule_item_id; item.disabled=true;
+  $("crew").value=data.revision_detail.crew;
+  $("weather").value=data.revision_detail.weather;
+  $("temperature").value=data.revision_detail.temperature_c ?? "";
+  $("work-done").value=data.revision_detail.work_done;
+  $("conditions").value=data.revision_detail.conditions_note ?? "";
+  $("labor-rows").replaceChildren(); $("material-rows").replaceChildren();
+  for (const row of data.labor) $("labor-rows").append(entryRow("labor",row));
+  for (const row of data.materials) $("material-rows").append(entryRow("material",row));
+  $("editor").hidden=false;
+}
+async function loadScheduleItems() {
+  const result=await api(projectBase+"/schedule");
+  scheduleItems=(result.items||[]).filter(item=>item.kind==="task" && item.boq_item_id && item.boq_code);
+  return result;
+}
+function newDay() {
+  mode="new"; day=null;
+  $("editor").reset(); $("editor").hidden=false; $("day-view").hidden=true; $("empty").hidden=true;
+  $("editor-title").textContent="Ghi ngày mới";
+  $("editor-help").textContent="Ngày làm việc dùng giờ Việt Nam và phải nằm trong khoảng ngày của công việc đã lập tiến độ.";
+  $("diary-date").value=today || ""; $("diary-date").disabled=false;
+  const item=$("schedule-item"); item.replaceChildren(); item.disabled=false;
+  if (!scheduleItems.length) item.add(new Option("Chưa có công việc đã lập tiến độ",""));
+  for (const row of scheduleItems) item.add(new Option(`${row.title} · BoQ ${row.boq_code} · ${dateText(row.start_on)} → ${dateText(row.finish_on)}`,row.id));
+  $("crew").value=""; $("weather").value="sunny"; $("temperature").value="";
+  $("work-done").value=""; $("conditions").value="";
+  $("labor-rows").replaceChildren(entryRow("labor"));
+  $("material-rows").replaceChildren();
+  controls();
+}
+function integerOrNull(value) { return value === "" ? null : Number(value); }
+function collectRows(container, fields, keyField) {
+  const rows=[];
+  for (const fs of container.children) {
+    const values={};
+    for (const name of fields) values[name]=fs.querySelector(`[name="${name}"]`).value.trim();
+    if (values[keyField]==="") continue;
+    rows.push(values);
+  }
+  return rows;
+}
+function savePayload() {
+  const payload={action:"save",key:crypto.randomUUID(),diary_date:$("diary-date").value,
+    base_revision: mode==="new" ? 0 : day.revision,
+    schedule_item_id: mode==="new" ? $("schedule-item").value : day.revision_detail.schedule_item_id,
+    crew:$("crew").value.trim(),work_done:$("work-done").value.trim(),weather:$("weather").value,
+    temperature_c:integerOrNull($("temperature").value),conditions_note:$("conditions").value.trim() || null,
+    labor:collectRows($("labor-rows"),["trade","workers","hours"],"trade"),
+    materials:collectRows($("material-rows"),["name","unit","quantity"],"name")};
+  if (!payload.schedule_item_id) throw new Error("Hãy chọn công việc đã lập tiến độ.");
+  payload.labor=payload.labor.map(row=>({trade:row.trade,workers:Number(row.workers),hours:row.hours}));
+  return payload;
+}
+function decisionPayload(action) {
+  const note=$("decision-note").value.trim();
+  if (day.selected_revision!==day.revision) throw new Error("Bản cũ chỉ để xem. Hãy chọn bản hiện tại trước khi quyết định.");
+  if (action==="reopen" && !note) throw new Error("Hãy nhập lý do mở lại ngày đã duyệt.");
+  const target={diary_date:day.diary_date,revision:day.selected_revision,version:day.version};
+  if (action==="reopen") return {action,key:crypto.randomUUID(),...target,reason:note};
+  return {action,key:crypto.randomUUID(),...target,note:note || null};
+}
+async function send(record) {
+  pending=record; controls();
+  try {
+    const receipt=await api(base,pending);
+    if (!receipt || typeof receipt.revision!=="number" || typeof receipt.state!=="string") throw new Error("Chưa xác nhận được kết quả.");
+    saved=receipt;
+  } catch (error) {
+    if ([401,403,404].includes(error.status)) { pending=null; throw error; }
+    if ([400,409,413].includes(error.status)) {
+      pending=null;
+      if (error.status===409) { conflict=true; notice("Nhật ký đã thay đổi. Hãy tải bản mới nhất và kiểm tra."); return; }
+      throw error;
+    }
+    throw error;
+  }
+  pending=null; await refreshSaved();
+}
+async function loadList(openFirst=false) {
+  const result=await api(base+"?limit=50");
+  if (typeof result.account_id!=="string" || (accountId && result.account_id!==accountId)) throw Object.assign(new Error("Phiên đăng nhập đã thay đổi. Hãy chọn lại dự án."),{status:403});
+  accountId=result.account_id; today=result.today; days=result.items;
+  $("context").textContent=result.project_name; $("account").textContent=result.account_name;
+  renderDays(); $("workspace").hidden=false; $("retry-project").hidden=true;
+  if (openFirst && days.length) await openDay(days[0].diary_date);
+  else if (!days.length) { $("day-view").hidden=true; $("day-content").replaceChildren(); $("history").replaceChildren(); $("editor").hidden=true; $("empty").hidden=false; mode="view"; }
+}
+async function openDay(value, revision=null) {
+  const result=await api(base+"/"+value+(revision===null ? "" : "?revision="+revision));
+  if (result.account_id!==accountId) throw Object.assign(new Error("Phiên đăng nhập đã thay đổi."),{status:403});
+  renderDay(result); renderDays(); controls();
+}
+async function refreshSaved() {
+  const target=saved?.diary_date || day?.diary_date;
+  saved=null;
+  await loadList();
+  if (target) await openDay(target);
+  notice("Đã lưu nhật ký.");
+}
+$("add-labor").onclick=()=>{ if ($("labor-rows").children.length<10) $("labor-rows").append(entryRow("labor")); controls(); };
+$("add-material").onclick=()=>{ if ($("material-rows").children.length<20) $("material-rows").append(entryRow("material")); controls(); };
+$("new").onclick=()=>run(async()=>{ const result=await loadScheduleItems(); newDay(); if (!scheduleItems.length) notice(result.current_revision ? "Chưa có công việc nào gắn BoQ trong tiến độ hiện tại." : "Hãy lập tiến độ có BoQ trước khi ghi nhật ký."); });
+$("editor").onsubmit=e=>{ e.preventDefault(); void run(()=>send(savePayload())); };
+$("submit").onclick=()=>run(()=>send({action:"submit",key:crypto.randomUUID(),diary_date:day.diary_date,revision:day.selected_revision,version:day.version}));
+$("approve").onclick=()=>run(()=>send(decisionPayload("approve")));
+$("reopen").onclick=()=>run(()=>send(decisionPayload("reopen")));
+$("retry").onclick=()=>run(()=>send(pending));
+$("refresh-saved").onclick=()=>run(refreshSaved);
+$("latest").onclick=()=>run(async()=>{ conflict=false; await loadList(); if (day) await openDay(day.diary_date); notice("Đã tải bản mới nhất. Nội dung cũ không được ghi đè."); });
+$("reload").onclick=()=>run(async()=>{ const selected=day?.diary_date; await loadList(); if (selected && days.some(row=>row.diary_date===selected)) await openDay(selected); });
+$("retry-project").onclick=()=>run(start);
+$("revision-picker").onsubmit=e=>{ e.preventDefault(); void run(()=>openDay(day.diary_date,Number($("revision").value))); };
+async function start() { if (!base) throw new Error("Hãy chọn dự án tại màn hình đề xuất mua vật tư."); await loadList(true); }
+void run(start);

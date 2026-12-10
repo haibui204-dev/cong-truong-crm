@@ -1,6 +1,7 @@
 """Loopback-only WSGI adapter for the synthetic PostgreSQL slice."""
 from base64 import urlsafe_b64encode, urlsafe_b64decode
 from contextlib import closing
+from datetime import date
 from hashlib import scrypt, sha256
 from hmac import compare_digest, digest
 import json
@@ -18,7 +19,7 @@ except ImportError:  # pragma: no cover - pool package always present in slice
     PoolTimeout = TooManyRequests = psycopg.OperationalError
 
 from .material_requests import MaterialError, Scope, _membership, _session, command, list_requests
-from . import dossiers, project_files, tasks
+from . import boq, diary, dossiers, project_files, schedule, tasks
 from .runtime_roles import RuntimeRoleError, connect_runtime
 
 STATIC = Path(__file__).with_name("static")
@@ -28,6 +29,9 @@ MAX_BODY = 8192
 MAX_DOSSIER_BODY = 65536
 ROOT = r"/api/workspaces/([^/]+)/projects/([^/]+)/materials"
 TASKS = r"/api/workspaces/([^/]+)/projects/([^/]+)/tasks(?:/([^/]+))?"
+BOQ = r"/api/workspaces/([^/]+)/projects/([^/]+)/boq(?:/(preview|imports/[^/]+|[1-9][0-9]{0,9}))?"
+SCHEDULE = r"/api/workspaces/([^/]+)/projects/([^/]+)/schedule(?:/(commands/[^/]+|[1-9][0-9]{0,9}))?"
+DIARY = r"/api/workspaces/([^/]+)/projects/([^/]+)/diary(?:/(commands/[^/]+|[0-9]{4}-[0-9]{2}-[0-9]{2}))?"
 DOSSIERS = r"/api/workspaces/([^/]+)/projects/([^/]+)/dossiers(?:/([^/]+))?"
 DOSSIER_FILES = r"/api/workspaces/([^/]+)/projects/([^/]+)/dossiers/([^/]+)/revisions/([^/]+)/files(?:/([^/]+))?"
 MESSAGES = {
@@ -123,7 +127,10 @@ class App:
             method, path = env["REQUEST_METHOD"], env["PATH_INFO"]
             if len(path) > 300 or len(env.get("QUERY_STRING", "")) > 1024:
                 raise MaterialError(400, "URI too long")
-            asset = {"/tasks":("tasks.html","text/html"), "/tasks.js":("tasks.js","text/javascript"),
+            asset = {"/boq":("boq.html","text/html"), "/boq.js":("boq.js","text/javascript"),
+                     "/schedule":("schedule.html","text/html"), "/schedule.js":("schedule.js","text/javascript"),
+                     "/diary":("diary.html","text/html"), "/diary.js":("diary.js","text/javascript"),
+                     "/tasks":("tasks.html","text/html"), "/tasks.js":("tasks.js","text/javascript"),
                      "/dossiers":("dossiers.html","text/html"), "/dossiers.js":("dossiers.js","text/javascript"),
                      "/":("index.html","text/html"), "/app.js":("app.js","text/javascript"),
                      "/style.css":("style.css","text/css")}.get(path)
@@ -139,6 +146,9 @@ class App:
                     payload, mime = result, None
                 else:
                     payload = json.dumps(result, ensure_ascii=False, default=json_default).encode()
+        except boq.RowErrors as error:
+            status = error.status
+            payload = json.dumps({"message": MESSAGES[status], "errors": error.errors}, ensure_ascii=False).encode()
         except MaterialError as error:
             status = error.status
             payload = json.dumps({"message":MESSAGES[status]}, ensure_ascii=False).encode()
@@ -217,14 +227,33 @@ class App:
     def api(self, env, method, path):
         query = env.get("QUERY_STRING","")
         dossier_match = re.fullmatch(DOSSIERS,path)
+        boq_match = re.fullmatch(BOQ, path)
+        schedule_match = re.fullmatch(SCHEDULE, path)
+        diary_match = re.fullmatch(DIARY, path)
         file_match = re.fullmatch(DOSSIER_FILES,path)
-        if query and path != "/api/projects" and not re.fullmatch(ROOT + r"(?:/[^/]+)?", path) and not re.fullmatch(TASKS,path) and not dossier_match:
+        if query and path != "/api/projects" and not re.fullmatch(ROOT + r"(?:/[^/]+)?", path) and not re.fullmatch(TASKS,path) and not dossier_match and not boq_match and not diary_match:
             raise MaterialError(400,"Unexpected query")
         dossier_record = None
         if dossier_match and method == "POST" and dossier_match[3] is None:
             if query:
                 raise MaterialError(400,"Unexpected query")
             dossier_record = body(env, maximum=MAX_DOSSIER_BODY)
+        # Pre-read every new feature POST body before identity(), matching the
+        # Slice A task/material/dossier ordering: a logout, rotation or expiry
+        # during the network read must be observed by identity() as 401.
+        boq_record = None
+        if boq_match and method == "POST" and boq_match[3] in (None, "preview"):
+            if query:
+                raise MaterialError(400, "Unexpected query")
+            boq_record = body(env, maximum=boq.MAX_BODY)
+        schedule_record = None
+        if schedule_match and method == "POST" and schedule_match[3] is None:
+            schedule_record = body(env, maximum=schedule.MAX_BODY)
+        diary_record = None
+        if diary_match and method == "POST" and diary_match[3] is None:
+            if query:
+                raise MaterialError(400, "Unexpected query")
+            diary_record = body(env, maximum=diary.MAX_BODY)
         # Read task/material bodies before resolving identity: a logout,
         # rotation or expiry during the network read must deny with 401
         # before any authority check or write (same as dossier POST above).
@@ -280,6 +309,18 @@ class App:
                     WHERE m.account_id=%s""" + where + " ORDER BY p.workspace_id,p.id LIMIT 51",args).fetchall()
                 next_key = rows[49]["workspace_id"].bytes + rows[49]["id"].bytes if len(rows)>50 else None
                 result = {"items":rows[:50],"after":self.cursor(f"projects/{identity['id']}/50/",anchor=next_key)}
+            elif boq_match:
+                self.require_account(env, identity)
+                return self.boq_api(db, identity, method, boq_match, query, boq_record,
+                                    session_hash=self.token_hash(env))
+            elif schedule_match:
+                self.require_account(env, identity)
+                return self.schedule_api(db, identity, method, schedule_match, schedule_record,
+                                         session_hash=self.token_hash(env))
+            elif diary_match:
+                self.require_account(env, identity)
+                return self.diary_api(db, identity, method, diary_match, query, diary_record,
+                                      session_hash=self.token_hash(env))
             elif dossier_match or file_match:
                 self.require_account(env, identity)
                 if file_match:
@@ -372,6 +413,109 @@ class App:
                     result["history_after"] = self.cursor(binding, anchor=version.to_bytes(8, "big"))
             else:
                 raise MaterialError(404,"Unknown page")
+        return 200, result, []
+
+    def boq_api(self, db, identity, method, match, query, record, session_hash=None):
+        scope = Scope(uuid(match[1]), uuid(match[2]), identity["id"])
+        route = match[3]
+        if record is not None:
+            preview = route == "preview"
+            if not preview:
+                record["key"] = uuid(record.get("key"))
+            result = boq.change(db, scope, record, preview=preview, session_hash=session_hash)
+            return (200 if preview else 201), result, []
+        if method != "GET" or route == "preview":
+            raise MaterialError(405, "Unsupported")
+        if route and route.startswith("imports/"):
+            if query:
+                raise MaterialError(400, "Unexpected query")
+            return 200, boq.import_status(db, scope, uuid(route.split("/")[1]),
+                                          session_hash=session_hash), []
+        try:
+            fields = parse_qs(query, keep_blank_values=True, strict_parsing=True, max_num_fields=2)
+            size = fields.get("limit", ["50"])[0]
+            if (set(fields) - {"limit", "after"} or any(len(v) != 1 for v in fields.values())
+                    or not re.fullmatch(r"[0-9]{1,3}", size) or not 1 <= int(size) <= 100):
+                raise ValueError
+        except ValueError as error:
+            raise MaterialError(400, "Invalid BoQ page") from error
+        limit = int(size)
+        binding = f"boq/{scope.workspace}/{scope.project}/{scope.actor}/{route}/{limit}/"
+        anchor = None
+        if "after" in fields:
+            anchor = int.from_bytes(self.cursor(binding, token=fields["after"][0], size=4), "big")
+        if route:
+            if int(route) > boq.MAX_VERSION:
+                raise MaterialError(400, "Invalid baseline version")
+            result = boq.detail(db, scope, int(route), limit, anchor, session_hash=session_hash)
+        else:
+            result = boq.history(db, scope, limit, anchor, session_hash=session_hash)
+            result.update(account_id=identity["id"], account_name=identity["display_name"])
+        after = result["after"]
+        result["after"] = self.cursor(binding, anchor=after.to_bytes(4, "big") if after else None)
+        return 200, result, []
+
+    def schedule_api(self, db, identity, method, match, record, session_hash=None):
+        scope = Scope(uuid(match[1]), uuid(match[2]), identity["id"])
+        if record is not None:
+            return 201, schedule.change(db, scope, record, session_hash=session_hash), []
+        if method != "GET":
+            raise MaterialError(405, "Unsupported")
+        route = match[3]
+        if route and route.startswith("commands/"):
+            return 200, schedule.command_status(db, scope, uuid(route.split("/")[1]),
+                                                session_hash=session_hash), []
+        result = schedule.read(db, scope, int(route) if route else None, session_hash=session_hash)
+        result.update(account_id=identity["id"], account_name=identity["display_name"])
+        return 200, result, []
+
+    def diary_api(self, db, identity, method, match, query, record, session_hash=None):
+        scope = Scope(uuid(match[1]), uuid(match[2]), identity["id"])
+        if record is not None:
+            receipt = diary.change(db, scope, record, session_hash=session_hash)
+            return (201 if record.get("action") == "save" else 200), receipt, []
+        if method != "GET":
+            raise MaterialError(405, "Unsupported")
+        route = match[3]
+        if route and route.startswith("commands/"):
+            if query:
+                raise MaterialError(400, "Unexpected query")
+            return 200, diary.command_status(db, scope, uuid(route.split("/")[1]),
+                                             session_hash=session_hash), []
+        if route:
+            revision = None
+            if query:
+                try:
+                    fields = parse_qs(query, keep_blank_values=True, strict_parsing=True, max_num_fields=1)
+                except ValueError as error:
+                    raise MaterialError(400, "Invalid diary revision page") from error
+                size = fields.get("revision", [""])[0]
+                if set(fields) != {"revision"} or not re.fullmatch(r"[1-9][0-9]{0,9}", size):
+                    raise MaterialError(400, "Invalid diary revision page")
+                revision = int(size)
+            result = diary.read(db, scope, route, revision, session_hash=session_hash)
+        else:
+            try:
+                fields = parse_qs(query, keep_blank_values=True, strict_parsing=True, max_num_fields=2)
+                size = fields.get("limit", ["50"])[0]
+                if (set(fields) - {"limit", "after"} or any(len(v) != 1 for v in fields.values())
+                        or not re.fullmatch(r"[0-9]{1,3}", size) or not 1 <= int(size) <= 100):
+                    raise ValueError
+            except ValueError as error:
+                raise MaterialError(400, "Invalid diary page") from error
+            limit = int(size)
+            binding = f"diary/{scope.workspace}/{scope.project}/{scope.actor}/{limit}/"
+            after = None
+            if "after" in fields:
+                ordinal = int.from_bytes(self.cursor(binding, token=fields["after"][0], size=4), "big")
+                try:
+                    after = date.fromordinal(ordinal)
+                except ValueError as error:
+                    raise MaterialError(400, "Invalid diary page") from error
+            result = diary.read(db, scope, limit=limit, after=after, session_hash=session_hash)
+            result["after"] = (self.cursor(binding, anchor=result["after"].toordinal().to_bytes(4, "big"))
+                               if result["after"] else None)
+        result.update(account_id=identity["id"], account_name=identity["display_name"])
         return 200, result, []
 
     def dossier_api(self, db, identity, method, match, query, record, session_hash=None):

@@ -380,7 +380,8 @@ class RuntimeRoleTests(unittest.TestCase):
         self.assertEqual(["001_material_requests.sql","002_browser_sessions.sql",
                           "003_runtime_membership_lock.sql","004_project_tasks.sql",
                           "005_task_noop_receipts.sql","006_technical_dossiers.sql",
-                          "007_project_files.sql"],
+                          "007_project_files.sql","008_work_breakdown_boq.sql",
+                          "009_construction_schedule.sql","010_daily_diary.sql"],
                          [row["name"] for row in fixture.owner.execute(
                              "SELECT name FROM schema_migrations ORDER BY name").fetchall()])
         fixture.configure()

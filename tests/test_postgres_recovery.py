@@ -155,11 +155,12 @@ class RecoveryTests(unittest.TestCase):
             dossier_file["file_id"], dossier_file["file_size"], captured_digest)
         self.assertEqual(attachment_bytes, captured_bytes)
         migration_records = source.owner.execute("SELECT * FROM schema_migrations ORDER BY name").fetchall()
-        self.assertEqual(7, len(migration_records))
+        self.assertEqual(10, len(migration_records))
         self.assertEqual(["001_material_requests.sql", "002_browser_sessions.sql",
                           "003_runtime_membership_lock.sql", "004_project_tasks.sql",
                           "005_task_noop_receipts.sql", "006_technical_dossiers.sql",
-                          "007_project_files.sql"],
+                          "007_project_files.sql", "008_work_breakdown_boq.sql",
+                          "009_construction_schedule.sql", "010_daily_diary.sql"],
                          [row["name"] for row in migration_records])
         self.assertEqual([415_670_181, 415_670_183],
                          [row["estimate_vnd"] for row in before["material_revisions"]])
