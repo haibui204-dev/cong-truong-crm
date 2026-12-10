@@ -56,14 +56,29 @@ async function list(append=false) {
   }
   nextVersions=page.after; $("more").hidden=!nextVersions;
 }
+async function cumulative(version) {
+  const url=base.replace(/\/boq$/, "/quantities")+"?version="+version+"&limit=100";
+  const installed=new Map();
+  let after=null;
+  // At most three bounded pages (200 BoQ rows) keep this read proportional to the baseline.
+  for (let page=0; page<3; page+=1) {
+    const result=await api(url+(after ? "&after="+encodeURIComponent(after) : ""));
+    for (const row of result.items) installed.set(row.work_item_id,row.installed_quantity);
+    after=result.after;
+    if (!after) break;
+  }
+  return installed;
+}
 async function detail(version, append=false) {
   const page=await api(pageUrl(base+"/"+version,append && nextRows));
+  const installed=await cumulative(version);
   if (!append) { $("rows").replaceChildren(); selected=version; }
   $("detail").hidden=false; $("detail-heading").textContent="Phiên bản " + page.baseline.version;
   $("summary").textContent=page.baseline.row_count + " dòng · Tổng " + formatMoney(page.baseline.total_vnd) + " VND · " + new Date(page.baseline.imported_at).toLocaleString("vi-VN",{timeZone:"Asia/Ho_Chi_Minh"});
   for (const item of page.items) {
     const tr=document.createElement("tr");
-    for (const value of [item.code,item.parent_code,item.name,item.unit,item.quantity,item.rate_vnd == null ? null : formatMoney(item.rate_vnd),item.amount_vnd == null ? null : formatMoney(item.amount_vnd)]) {
+    const done=item.unit ? (installed.get(item.id) ?? "0.000") : null;
+    for (const value of [item.code,item.parent_code,item.name,item.unit,item.quantity,done,item.rate_vnd == null ? null : formatMoney(item.rate_vnd),item.amount_vnd == null ? null : formatMoney(item.amount_vnd)]) {
       const td=document.createElement("td"); td.textContent=value == null || value==="" ? "—" : value; tr.append(td);
     }
     $("rows").append(tr);

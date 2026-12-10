@@ -1,0 +1,415 @@
+"""Released installed-quantity measurements on exact diary revisions and BoQ lines.
+
+A measurement pins one diary revision, one published BoQ line and its unit, one
+Vietnam business date, one crew/location and the ``installed`` direction. Every
+version is immutable: a correction appends a new version with a reason and an
+explicit supersession link, and only the latest released, non-superseded version
+contributes to the cumulative quantity of its exact BoQ line.
+"""
+from datetime import date
+from decimal import Decimal, InvalidOperation
+from hashlib import sha256
+import json
+import re
+from uuid import UUID, uuid4
+
+from .material_requests import MaterialError, _membership, _session, _short
+from .tasks import identifier
+
+
+MAX_BODY = 64 * 1024
+MAX_VERSION = 2**31 - 1
+MAX_EVIDENCE = 20
+UNITS = ("m", "m2", "m3", "kg", "t", "cai", "bo", "cong", "ls")
+QUANTITY = re.compile(r"(?:0|[1-9][0-9]{0,8})(?:\.[0-9]{1,3})?")
+RECEIPT = "measurement_id, measurement_version AS version, event_version, action, state, occurred_at"
+SELECT = ("q.id AS measurement_id, q.version, q.state, q.quantity::text AS quantity, q.unit,"
+          " q.uom_matches, q.diary_date, q.diary_revision, q.boq_version, q.boq_item_id,"
+          " w.code AS boq_code, b.name AS boq_name, b.unit AS boq_unit, q.crew, q.location,"
+          " q.evidence, q.author_id, COALESCE(a.display_name, 'Tài khoản cũ') AS author,"
+          " q.created_at, q.reason, q.supersedes_version, q.released_by,"
+          " COALESCE(r.display_name, 'Tài khoản cũ') AS released_by_name, q.released_at")
+JOINS = """ FROM quantity_measurements q
+    JOIN boq_lines b ON (b.workspace_id, b.project_id, b.version, b.work_item_id)
+                      = (q.workspace_id, q.project_id, q.boq_version, q.boq_item_id)
+    JOIN boq_work_items w ON (w.workspace_id, w.project_id, w.id)
+                           = (b.workspace_id, b.project_id, b.work_item_id)
+    LEFT JOIN sandbox_credentials a ON a.account_id = q.author_id
+    LEFT JOIN sandbox_credentials r ON r.account_id = q.released_by"""
+
+
+def _date(value):
+    try:
+        parsed = date.fromisoformat(value)
+        if parsed.isoformat() == value:
+            return parsed
+    except (TypeError, ValueError):
+        pass
+    raise MaterialError(400, "Use YYYY-MM-DD dates")
+
+
+def _revision(value):
+    if type(value) is not int or not 1 <= value <= MAX_VERSION:
+        raise MaterialError(400, "Invalid diary revision")
+    return value
+
+
+def _quantity(value, *, positive):
+    if not isinstance(value, str) or not QUANTITY.fullmatch(value):
+        raise MaterialError(400, "Invalid installed quantity")
+    try:
+        parsed = Decimal(value)
+    except InvalidOperation as error:
+        raise MaterialError(400, "Invalid installed quantity") from error
+    if parsed > Decimal("999999999.999") or (parsed <= 0 if positive else parsed < 0):
+        raise MaterialError(400, "Invalid installed quantity")
+    return parsed
+
+
+def _evidence(value):
+    if not isinstance(value, list) or len(value) > MAX_EVIDENCE:
+        raise MaterialError(400, "Invalid evidence references")
+    return [_short(item, 300) for item in value]
+
+
+def _expect(record, fields, message):
+    if set(record) != fields:
+        raise MaterialError(400, message)
+
+
+def _parse_record(record):
+    _expect(record, {"action", "key", "diary_date", "diary_revision", "quantity", "unit",
+                     "crew", "location", "evidence"}, "Invalid measurement fields")
+    unit = record["unit"]
+    if unit not in UNITS:
+        raise MaterialError(400, "Invalid measurement unit")
+    return {
+        "diary_date": _date(record["diary_date"]),
+        "diary_revision": _revision(record["diary_revision"]),
+        "quantity": _quantity(record["quantity"], positive=True),
+        "unit": unit,
+        "crew": _short(record["crew"], 100),
+        "location": _short(record["location"], 150),
+        "evidence": _evidence(record["evidence"]),
+    }
+
+
+def _parse_correct(record):
+    _expect(record, {"action", "key", "measurement_id", "expected_version", "quantity",
+                     "evidence", "reason"}, "Invalid correction fields")
+    measurement = identifier(record["measurement_id"])
+    version = record["expected_version"]
+    if type(version) is not int or not 1 <= version <= MAX_VERSION:
+        raise MaterialError(400, "Invalid measurement version")
+    return {
+        "measurement_id": measurement,
+        "expected_version": version,
+        "quantity": _quantity(record["quantity"], positive=False),
+        "evidence": _evidence(record["evidence"]),
+        "reason": _short(record["reason"], 1000),
+    }
+
+
+def _parse_release(record):
+    _expect(record, {"action", "key", "measurement_id", "expected_version", "diary_revision",
+                     "note"}, "Invalid release fields")
+    measurement = identifier(record["measurement_id"])
+    version = record["expected_version"]
+    if type(version) is not int or not 1 <= version <= MAX_VERSION:
+        raise MaterialError(400, "Invalid measurement version")
+    note = record["note"]
+    return {
+        "measurement_id": measurement,
+        "expected_version": version,
+        "diary_revision": _revision(record["diary_revision"]),
+        "reason": None if note is None else _short(note, 1000),
+    }
+
+
+def _authorize(db, scope, *, manager=False, session_hash=None):
+    # Same lock order as the other slices: session row, then membership row,
+    # then a fresh-clock session recheck after any blocking wait.
+    if session_hash is not None:
+        _session(db, scope, session_hash)
+    role = _membership(db, scope)
+    if session_hash is not None:
+        _session(db, scope, session_hash)
+    if not db.execute("SELECT 1 FROM sandbox_credentials WHERE account_id=%s AND enabled",
+                      (scope.actor,)).fetchone():
+        raise MaterialError(401, "Account disabled")
+    if manager and role != "manager":
+        raise MaterialError(403, "Manager required")
+    return role
+
+
+def _receipt(db, scope, key):
+    return db.execute(f"""SELECT {RECEIPT}, fingerprint FROM quantity_events
+        WHERE workspace_id=%s AND project_id=%s AND actor_id=%s AND command_key=%s""",
+                      (scope.workspace, scope.project, scope.actor, key)).fetchone()
+
+
+def _event_version(db, project, measurement):
+    row = db.execute("""SELECT coalesce(max(event_version), 0) + 1 AS version FROM quantity_events
+        WHERE workspace_id=%s AND project_id=%s AND measurement_id=%s""",
+                     (*project, measurement)).fetchone()
+    return row["version"]
+
+
+def _event(db, scope, project, measurement, version, event_version, action, previous, state,
+           key, fingerprint, reason=None):
+    return db.execute(f"""INSERT INTO quantity_events (workspace_id, project_id, measurement_id,
+        event_version, measurement_version, action, previous_state, state, actor_id, reason,
+        command_key, fingerprint) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+        RETURNING {RECEIPT}""",
+                      (*project, measurement, event_version, version, action, previous, state,
+                       scope.actor, reason, key, fingerprint)).fetchone()
+
+
+def _head(db, project, measurement):
+    return db.execute("""SELECT id, version, state, author_id, diary_date, diary_revision,
+        boq_version, boq_item_id, unit, quantity::text AS quantity, direction, crew, location,
+        evidence, uom_matches, released_by FROM quantity_measurements
+        WHERE workspace_id=%s AND project_id=%s AND id=%s
+        ORDER BY version DESC LIMIT 1 FOR UPDATE""", (*project, measurement)).fetchone()
+
+
+def _record(db, scope, project, data, key, fingerprint):
+    entry = db.execute("""SELECT boq_version, boq_item_id FROM diary_revisions
+        WHERE workspace_id=%s AND project_id=%s AND diary_date=%s AND revision=%s""",
+                       (*project, data["diary_date"], data["diary_revision"])).fetchone()
+    if entry is None:
+        raise MaterialError(404, "Unknown diary revision")
+    line = db.execute("""SELECT unit FROM boq_lines
+        WHERE workspace_id=%s AND project_id=%s AND version=%s AND work_item_id=%s""",
+                      (*project, entry["boq_version"], entry["boq_item_id"])).fetchone()
+    if line is None or line["unit"] == "":
+        raise MaterialError(409, "Diary revision is not pinned to a measured BoQ line")
+    measurement = uuid4()
+    db.execute("""INSERT INTO quantity_measurements (workspace_id, project_id, id, version,
+        diary_date, diary_revision, boq_version, boq_item_id, unit, quantity, direction, crew,
+        location, evidence, state, uom_matches, author_id, recorded_by)
+        VALUES (%s,%s,%s,1,%s,%s,%s,%s,%s,%s,'installed',%s,%s,%s,'draft',%s,%s,%s)""",
+               (*project, measurement, data["diary_date"], data["diary_revision"],
+                entry["boq_version"], entry["boq_item_id"], data["unit"],
+                str(data["quantity"]), data["crew"], data["location"], data["evidence"],
+                data["unit"] == line["unit"], scope.actor, scope.actor))
+    return _event(db, scope, project, measurement, 1, 1, "record", None, "draft",
+                  key, fingerprint)
+
+
+def _revise(db, scope, project, data, key, fingerprint, *, release):
+    head = _head(db, project, data["measurement_id"])
+    if head is None:
+        raise MaterialError(404, "Unknown measurement")
+    if head["version"] != data["expected_version"]:
+        # Stale command prepared against an older version: no event, no receipt.
+        raise MaterialError(409, "Measurement changed; reload before retry")
+
+    if not release:
+        if head["state"] != "released":
+            raise MaterialError(409, "Only a released measurement version can be corrected")
+        version = head["version"] + 1
+        db.execute("""INSERT INTO quantity_measurements (workspace_id, project_id, id, version,
+            diary_date, diary_revision, boq_version, boq_item_id, unit, quantity, direction,
+            crew, location, evidence, state, uom_matches, author_id, recorded_by, reason,
+            supersedes_version)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'installed',%s,%s,%s,'draft',%s,%s,%s,%s,%s)""",
+                   (*project, head["id"], version, head["diary_date"], head["diary_revision"],
+                    head["boq_version"], head["boq_item_id"], head["unit"],
+                    str(data["quantity"]), head["crew"], head["location"], data["evidence"],
+                    head["uom_matches"], head["author_id"], scope.actor, data["reason"],
+                    head["version"]))
+        return _event(db, scope, project, head["id"], version,
+                      _event_version(db, project, head["id"]), "correct", "released", "draft",
+                      key, fingerprint, data["reason"])
+
+    if head["state"] != "draft":
+        raise MaterialError(409, "Measurement version is not a pending draft")
+    if head["diary_revision"] != data["diary_revision"]:
+        raise MaterialError(409, "Measurement changed; reload before retry")
+    if not head["uom_matches"]:
+        raise MaterialError(409, "Measurement unit does not match the pinned BoQ line; held")
+    if not head["evidence"]:
+        raise MaterialError(400, "Release requires evidence references")
+    if head["author_id"] == scope.actor:
+        raise MaterialError(403, "The measurement author cannot release it")
+    approved = db.execute("""SELECT 1 FROM diary_events
+        WHERE workspace_id=%s AND project_id=%s AND diary_date=%s AND revision=%s
+          AND action='approve' LIMIT 1""",
+                          (*project, head["diary_date"], head["diary_revision"])).fetchone()
+    if approved is None:
+        raise MaterialError(409, "Pinned diary revision is not approved")
+    if head["version"] > 1:
+        updated = db.execute("""UPDATE quantity_measurements SET state='superseded'
+            WHERE workspace_id=%s AND project_id=%s AND id=%s AND version=%s AND state='released'""",
+                             (*project, head["id"], head["version"] - 1)).rowcount
+        if updated != 1:
+            raise MaterialError(409, "Measurement changed; reload before retry")
+    updated = db.execute("""UPDATE quantity_measurements
+        SET state='released', released_by=%s, released_at=clock_timestamp()
+        WHERE workspace_id=%s AND project_id=%s AND id=%s AND version=%s AND state='draft'""",
+                         (scope.actor, *project, head["id"], head["version"])).rowcount
+    if updated != 1:
+        raise MaterialError(409, "Measurement changed; reload before retry")
+    return _event(db, scope, project, head["id"], head["version"],
+                  _event_version(db, project, head["id"]), "release", "draft", "released",
+                  key, fingerprint, data["reason"])
+
+
+def change(db, scope, record, session_hash=None):
+    if not isinstance(record, dict):
+        raise MaterialError(400, "Invalid quantity command")
+    action = record.get("action")
+    if action == "record":
+        data = _parse_record(record)
+    elif action == "correct":
+        data = _parse_correct(record)
+    elif action == "release":
+        data = _parse_release(record)
+    else:
+        raise MaterialError(400, "Unknown quantity action")
+    key = identifier(record["key"])
+    canonical = json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    fingerprint = sha256(canonical.encode("utf-8")).digest()
+
+    project = (scope.workspace, scope.project)
+    with db.transaction():
+        db.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+        _authorize(db, scope, manager=action in ("correct", "release"), session_hash=session_hash)
+        # Serialize one command key across retries: the receipt namespace is the
+        # only resource a first create and its replay can share without a row.
+        db.execute("""SELECT pg_advisory_xact_lock(hashtextextended(
+            current_schema() || '/quantity/' || %s, 4711))""",
+                   (f"{scope.workspace}/{scope.project}/{scope.actor}/{key}",))
+        if session_hash is not None:
+            _session(db, scope, session_hash)
+        if receipt := _receipt(db, scope, key):
+            if receipt.pop("fingerprint") != fingerprint:
+                raise MaterialError(409, "Quantity command key reused")
+            return receipt
+        if action == "record":
+            return _record(db, scope, project, data, key, fingerprint)
+        return _revise(db, scope, project, data, key, fingerprint, release=action == "release")
+
+
+def _quantity_rows(rows):
+    for row in rows:
+        if row.get("quantity") is not None:
+            row["quantity"] = format(Decimal(row["quantity"]), ".3f")
+        if row.get("installed_quantity") is not None:
+            row["installed_quantity"] = format(Decimal(row["installed_quantity"]), ".3f")
+    return rows
+
+
+def _diary_read(db, scope, project, day, revision, limit, after):
+    if revision is None:
+        current = db.execute("""SELECT revision FROM diary_days
+            WHERE workspace_id=%s AND project_id=%s AND diary_date=%s""", (*project, day)).fetchone()
+        if current is None:
+            raise MaterialError(404, "Unknown diary day")
+        revision = current["revision"]
+    context = db.execute("""SELECT r.diary_revision, b.version AS boq_version, b.work_item_id AS boq_item_id,
+            b.unit AS boq_unit, w.code AS boq_code, b.name AS boq_name
+        FROM (SELECT %s::integer AS diary_revision) r
+        LEFT JOIN LATERAL (
+            SELECT dr.boq_version, dr.boq_item_id FROM diary_revisions dr
+            WHERE dr.workspace_id=%s AND dr.project_id=%s AND dr.diary_date=%s AND dr.revision=r.diary_revision
+        ) p ON true
+        LEFT JOIN boq_lines b ON (b.workspace_id, b.project_id, b.version, b.work_item_id)
+                              = (%s, %s, p.boq_version, p.boq_item_id)
+        LEFT JOIN boq_work_items w ON (w.workspace_id, w.project_id, w.id)
+                                   = (b.workspace_id, b.project_id, b.work_item_id)""",
+                          (revision, *project, day, *project)).fetchone()
+    if context is None or context["boq_unit"] is None:
+        raise MaterialError(404, "Unknown diary revision")
+    bound, params = "", (*project, day)
+    if after is not None:
+        bound, params = " AND (q.id, q.version) > (%s, %s)", (*params, *after)
+    rows = db.execute(f"SELECT {SELECT}{JOINS} WHERE q.workspace_id=%s AND q.project_id=%s"
+                      f" AND q.diary_date=%s{bound} ORDER BY q.id, q.version LIMIT %s",
+                      (*params, limit + 1)).fetchall()
+    items = _quantity_rows(rows[:limit])
+    return {"diary_date": day, "diary_revision": revision,
+            "boq_version": context["boq_version"], "boq_item_id": context["boq_item_id"],
+            "boq_unit": context["boq_unit"], "boq_code": context["boq_code"],
+            "boq_name": context["boq_name"], "items": items,
+            "after": (rows[limit - 1]["measurement_id"], rows[limit - 1]["version"])
+            if len(rows) > limit else None}
+
+
+def _baseline_read(db, project, version, limit, after):
+    baseline = db.execute("""SELECT version, row_count FROM boq_baselines
+        WHERE workspace_id=%s AND project_id=%s AND version=%s""",
+                          (*project, version)).fetchone()
+    if baseline is None:
+        raise MaterialError(404, "Unknown BoQ baseline")
+    rows = db.execute("""SELECT l.position, l.work_item_id, w.code, l.name,
+            nullif(l.unit, '') AS unit, l.quantity::text AS quantity,
+            COALESCE((SELECT sum(q.quantity) FROM quantity_measurements q
+                WHERE q.workspace_id=l.workspace_id AND q.project_id=l.project_id
+                  AND q.boq_version=l.version AND q.boq_item_id=l.work_item_id
+                  AND q.unit=l.unit AND q.direction='installed' AND q.state='released'), 0)::text
+                AS installed_quantity
+        FROM boq_lines l JOIN boq_work_items w
+          ON (w.workspace_id, w.project_id, w.id) = (l.workspace_id, l.project_id, l.work_item_id)
+        WHERE l.workspace_id=%s AND l.project_id=%s AND l.version=%s AND l.position > %s
+        ORDER BY l.position LIMIT %s""",
+                      (*project, version, after or 0, limit + 1)).fetchall()
+    items = _quantity_rows(rows[:limit])
+    return {"baseline": baseline, "items": items,
+            "after": rows[limit - 1]["position"] if len(rows) > limit else None}
+
+
+def _measurement_read(db, project, measurement, limit, after):
+    rows = db.execute(f"SELECT {SELECT}{JOINS} WHERE q.workspace_id=%s AND q.project_id=%s"
+                      f" AND q.id=%s AND q.version > %s ORDER BY q.version LIMIT %s",
+                      (*project, measurement, after or 0, limit + 1)).fetchall()
+    if not rows:
+        raise MaterialError(404, "Unknown measurement")
+    events = db.execute("""SELECT e.event_version, e.measurement_version, e.action, e.previous_state,
+            e.state, e.reason, e.occurred_at, COALESCE(c.display_name, 'Tài khoản cũ') AS actor
+        FROM quantity_events e LEFT JOIN sandbox_credentials c ON c.account_id=e.actor_id
+        WHERE e.workspace_id=%s AND e.project_id=%s AND e.measurement_id=%s
+        ORDER BY e.event_version DESC LIMIT 21""", (*project, measurement)).fetchall()
+    items = _quantity_rows(rows[:limit])
+    return {"measurement_id": measurement, "items": items,
+            "after": rows[limit - 1]["version"] if len(rows) > limit else None,
+            "events": events[:20], "history_truncated": len(events) > 20}
+
+
+def read(db, scope, *, diary_date=None, version=None, measurement_id=None, limit=50, after=None,
+         revision=None, session_hash=None):
+    selectors = [value is not None for value in (diary_date, version, measurement_id)]
+    if selectors.count(True) != 1:
+        raise MaterialError(400, "Select one quantity view")
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise MaterialError(400, "Invalid quantity page")
+    if version is not None and (type(version) is not int or not 1 <= version <= MAX_VERSION):
+        raise MaterialError(400, "Invalid BoQ baseline version")
+    if diary_date is not None:
+        diary_date = _date(diary_date)
+    if measurement_id is not None and not isinstance(measurement_id, UUID):
+        measurement_id = identifier(measurement_id)
+    if revision is not None:
+        revision = _revision(revision)
+    project = (scope.workspace, scope.project)
+    with db.transaction():
+        role = _authorize(db, scope, session_hash=session_hash)
+        project_name = db.execute("SELECT name FROM projects WHERE workspace_id=%s AND id=%s",
+                                  project).fetchone()["name"]
+        result = {"role": role, "project_name": project_name}
+        if diary_date is not None:
+            return {**result, **_diary_read(db, scope, project, diary_date, revision, limit, after)}
+        if version is not None:
+            return {**result, **_baseline_read(db, project, version, limit, after)}
+        return {**result, **_measurement_read(db, project, measurement_id, limit, after)}
+
+
+def command_status(db, scope, key, session_hash=None):
+    with db.transaction():
+        _authorize(db, scope, session_hash=session_hash)
+        receipt = _receipt(db, scope, key)
+        if receipt is None:
+            raise MaterialError(404, "Unknown quantity command")
+        receipt.pop("fingerprint")
+        return receipt

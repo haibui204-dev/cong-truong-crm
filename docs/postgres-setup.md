@@ -1,10 +1,11 @@
 # PostgreSQL foundation · local setup (synthetic only)
 
 Run the PostgreSQL browser pilot against a disposable database. This guide covers
-the schema on this branch (migrations `001`–`007`: material requests, browser
+the schema on this branch (migrations `001`–`011`: material requests, browser
 sessions, runtime membership lock, project tasks, task no-op receipts, technical
-dossiers and project files). It does not provision production, import real data or
-create a restore procedure.
+dossiers, project files, work breakdown/BoQ, construction schedule, daily diary
+and installed-quantity measurements). It does not provision production, import
+real data or create a restore procedure.
 
 ## Requirements
 
@@ -115,6 +116,7 @@ export CRM_TEST_ADMIN_DSN='postgresql://<admin>:<password>@127.0.0.1:5432/crm_te
 .venv/bin/python -B -m unittest discover -s tests -p test_postgres_dossiers.py -v
 .venv/bin/python -B -m unittest discover -s tests -p test_postgres_project_files.py -v
 .venv/bin/python -B -m unittest discover -s tests -p test_postgres_tasks.py -v
+.venv/bin/python -m pytest -q tests/test_postgres_migrations.py tests/test_postgres_boq.py tests/test_postgres_schedule.py tests/test_postgres_diary.py tests/test_postgres_quantities.py
 .venv/bin/python -B -m unittest discover -s tests -p test_postgres_pool_503.py -v
 .venv/bin/python -B -m unittest discover -s tests -p test_pilot_assets.py -v
 ```

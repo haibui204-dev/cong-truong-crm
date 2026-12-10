@@ -19,9 +19,17 @@ python3 -B -m unittest discover -s tests -p test_postgres_processes.py -v
 python3 -B -m unittest discover -s tests -p test_postgres_dossiers.py -v
 python3 -B -m unittest discover -s tests -p test_postgres_project_files.py -v
 python3 -B -m unittest discover -s tests -p test_postgres_tasks.py -v
+python3 -m pytest -q tests/test_postgres_migrations.py tests/test_postgres_boq.py tests/test_postgres_schedule.py tests/test_postgres_diary.py tests/test_postgres_quantities.py
 python3 -B -m unittest discover -s tests -p test_postgres_pool_503.py -v
 python3 -B -m unittest discover -s tests -p test_pilot_assets.py -v
 ```
+
+- `test_postgres_migrations.py`: chạy migration thật 001–011 trên schema sạch và
+  nâng cấp từ bộ Slice A 001–007, giữ nguyên hash các migration đã áp dụng.
+- `test_postgres_quantities.py`: khối lượng đã thi công gắn bản nhật ký và dòng
+  BoQ đã ghim; tổng 4.00 + 3.50 = 7.50, sửa 4.00 → 3.00 còn 6.50 với lịch sử
+  duyệt cũ; replay cùng khóa, 409 khi phiên bản cũ, đơn vị lệch bị giữ, cô lập
+  dự án/tenant và hai kết nối độc lập tranh nhau một người thắng.
 
 - `test_postgres_material_requests.py`: miền đề nghị mua vật tư, phiên bản bất
   biến, quyết định trùng và ghi đồng thời.

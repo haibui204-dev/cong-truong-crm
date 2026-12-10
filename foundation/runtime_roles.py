@@ -19,7 +19,8 @@ READ_TABLES = frozenset({"projects", "project_members", "material_requests", "ma
                          "technical_dossiers", "technical_revisions", "technical_events",
                          "boq_work_items", "boq_baselines", "boq_lines",
                          "schedule_revisions", "schedule_items", "schedule_dates", "schedule_dependencies",
-                         "diary_days", "diary_revisions", "diary_labor", "diary_materials", "diary_events"})
+                         "diary_days", "diary_revisions", "diary_labor", "diary_materials", "diary_events",
+                         "quantity_measurements", "quantity_events"})
 TABLES = READ_TABLES | {"workspaces", "accounts", "schema_migrations"}
 INSERT_COLUMNS = {
     "boq_work_items": ("workspace_id", "project_id", "id", "code", "unit"),
@@ -44,6 +45,13 @@ INSERT_COLUMNS = {
                         "name", "unit", "quantity"),
     "diary_events": ("workspace_id", "project_id", "diary_date", "version", "revision", "action",
                      "previous_state", "state", "actor_id", "reason", "command_key", "fingerprint"),
+    "quantity_measurements": ("workspace_id", "project_id", "id", "version", "diary_date",
+                              "diary_revision", "boq_version", "boq_item_id", "unit", "quantity",
+                              "direction", "crew", "location", "evidence", "state", "uom_matches",
+                              "author_id", "recorded_by", "reason", "supersedes_version"),
+    "quantity_events": ("workspace_id", "project_id", "measurement_id", "event_version",
+                        "measurement_version", "action", "previous_state", "state", "actor_id",
+                        "reason", "command_key", "fingerprint"),
     "project_tasks": ("workspace_id","project_id","id","assignee","title","scope","acceptance","due"),
     "task_events": ("workspace_id","project_id","task_id","version","actor","command_key","fingerprint","previous_status","status"),
     "material_requests": ("workspace_id", "project_id", "id", "author_id", "state", "version", "revision"),
@@ -61,6 +69,7 @@ INSERT_COLUMNS = {
 UPDATE_COLUMNS = {"project_tasks": ("status","version"), "material_requests": ("state", "version", "revision"),
                   "technical_dossiers": ("state", "version", "revision"),
                   "diary_days": ("state", "version", "revision"),
+                  "quantity_measurements": ("state", "released_by", "released_at"),
                   "sandbox_sessions": ("token_hash", "expires_at")}
 EXPECTED_COLUMNS = {
     "workspaces": ("id",),
@@ -113,6 +122,14 @@ EXPECTED_COLUMNS = {
     "diary_events": ("workspace_id", "project_id", "diary_date", "version", "revision", "action",
                      "previous_state", "state", "actor_id", "policy_version", "reason", "command_key",
                      "fingerprint", "occurred_at"),
+    "quantity_measurements": ("workspace_id", "project_id", "id", "version", "diary_date",
+                              "diary_revision", "boq_version", "boq_item_id", "unit", "quantity",
+                              "direction", "crew", "location", "evidence", "state", "uom_matches",
+                              "author_id", "recorded_by", "created_at", "reason", "supersedes_version",
+                              "released_by", "released_at"),
+    "quantity_events": ("workspace_id", "project_id", "measurement_id", "event_version",
+                        "measurement_version", "action", "previous_state", "state", "actor_id",
+                        "reason", "command_key", "fingerprint", "occurred_at"),
     "schema_migrations": ("name", "sha256", "applied_at"),
 }
 TABLE_PRIVILEGES = ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER", "MAINTAIN")

@@ -3,12 +3,13 @@ const $=id=>document.getElementById(id);
 const project=new URLSearchParams(location.search).get("project") || "";
 const base=/^\/api\/workspaces\/[0-9a-f-]{36}\/projects\/[0-9a-f-]{36}\/materials$/.test(project) ? project.replace(/materials$/, "diary") : null;
 const projectBase=base ? base.replace(/\/diary$/, "") : null;
+const quantityBase=projectBase ? projectBase + "/quantities" : null;
 const STATES={draft:"Nháp",submitted:"Đã trình",approved:"Đã duyệt",reopened:"Mở lại"};
 const ACTIONS={save:"Lưu bản",submit:"Trình duyệt",approve:"Duyệt",reopen:"Mở lại"};
 const WEATHERS={sunny:"Nắng",cloudy:"Nhiều mây",rain:"Mưa",storm:"Mưa lớn / bão"};
 const UNITS={m:"m",m2:"m²",m3:"m³",kg:"kg",t:"tấn",cai:"cái",bo:"bộ",cong:"công",ls:"lô"};
 let busy=false, pending=null, saved=null, conflict=false, accountId=null;
-let today=null, days=[], day=null, scheduleItems=[], mode=null;
+let today=null, days=[], day=null, scheduleItems=[], mode=null, dayRole=null, quantityContext=null, quantityItems=[];
 function notice(message="") { $("notice").textContent=message; $("notice").hidden=!message; }
 function el(tag,text="") { const node=document.createElement(tag); node.textContent=text; return node; }
 function dateText(value) { const [y,m,d]=value.split("-"); return `${d}/${m}/${y}`; }
@@ -47,8 +48,11 @@ function clearPrivate() {
   $("workspace").hidden=true; $("context").textContent=""; $("account").textContent="";
   $("days").replaceChildren(); $("day-content").replaceChildren(); $("history").replaceChildren();
   $("day-view").hidden=true; $("empty").hidden=true; $("editor").reset(); $("editor").hidden=true;
+  $("quantities").hidden=true; $("quantity-list").replaceChildren(); $("quantity-form").reset();
+  $("quantity-form").hidden=true; $("quantity-total").textContent="";
   $("labor-rows").replaceChildren(); $("material-rows").replaceChildren();
   pending=saved=null; conflict=false; accountId=null; day=null; days=[]; mode=null; scheduleItems=[]; today=null;
+  dayRole=null; quantityContext=null; quantityItems=[];
 }
 async function run(fn) {
   if (busy) return; busy=true; controls(); notice();
@@ -77,7 +81,7 @@ function contentField(label, value) {
   wrapper.append(term,detail); return wrapper;
 }
 function renderDay(data) {
-  day=data; mode="view";
+  day=data; mode="view"; dayRole=data.role;
   $("day-view").hidden=false; $("empty").hidden=true;
   $("day-heading").textContent=`Ngày ${dateText(data.diary_date)} · bản ${data.selected_revision}`;
   $("day-state").textContent=STATES[data.state];
@@ -157,6 +161,65 @@ function buildEditor(data) {
   for (const row of data.materials) $("material-rows").append(entryRow("material",row));
   $("editor").hidden=false;
 }
+async function quantityCommand(payload) {
+  const receipt=await api(quantityBase,payload);
+  if (!receipt || typeof receipt.version!=="number") throw new Error("Chưa xác nhận được kết quả khối lượng.");
+  await loadQuantities();
+  notice("Đã cập nhật khối lượng thi công.");
+}
+async function correctQuantity(item) {
+  const value=window.prompt("Khối lượng đúng (tối đa 3 chữ số thập phân):",item.quantity);
+  if (value===null) return;
+  const reason=window.prompt("Lý do sửa khối lượng:","");
+  if (!reason || !reason.trim()) throw new Error("Hãy nhập lý do sửa khối lượng.");
+  await quantityCommand({action:"correct",key:crypto.randomUUID(),measurement_id:item.measurement_id,
+    expected_version:item.version,quantity:value.trim(),evidence:item.evidence||[],reason:reason.trim()});
+}
+function renderQuantities() {
+  const list=$("quantity-list"); list.replaceChildren();
+  $("quantities").hidden=false;
+  if (!quantityItems.length) list.append(el("li","Chưa ghi khối lượng cho ngày này."));
+  const totals={};
+  for (const item of quantityItems) {
+    const state=item.state==="released"?"đã duyệt":item.state==="superseded"?"bản cũ đã thay thế":"bản nháp";
+    const lines=el("div","");
+    lines.append(el("strong",`${item.quantity} ${UNITS[item.unit] || item.unit} · ${state}`),
+                 el("span",` · BoQ ${item.boq_code} · tổ ${item.crew} · ${item.author}`));
+    if (!item.uom_matches) lines.append(el("p","Đơn vị không khớp dòng BoQ đã ghim nên khối lượng bị giữ, không thể duyệt."));
+    if (item.reason) lines.append(el("p","Lý do sửa: "+item.reason));
+    if (item.released_by_name) lines.append(el("p",`Duyệt: ${item.released_by_name} · ${timeText(item.released_at)}`));
+    if (item.evidence && item.evidence.length) lines.append(el("p","Minh chứng: "+item.evidence.join(", ")));
+    if (dayRole==="manager" && item.state==="draft") {
+      const release=el("button","Duyệt khối lượng"); release.type="button";
+      release.onclick=()=>run(()=>quantityCommand({action:"release",key:crypto.randomUUID(),
+        measurement_id:item.measurement_id,expected_version:item.version,
+        diary_revision:item.diary_revision,note:null}));
+      lines.append(release);
+    }
+    if (dayRole==="manager" && item.state==="released") {
+      const fix=el("button","Sửa khối lượng"); fix.type="button";
+      fix.onclick=()=>run(()=>correctQuantity(item));
+      lines.append(fix);
+    }
+    if (item.state==="released") totals[item.unit]=(totals[item.unit]||0)+Number(item.quantity);
+    const li=el("li",""); li.append(lines); list.append(li);
+  }
+  $("quantity-total").textContent=Object.keys(totals).length
+    ? "Tổng đã duyệt theo ngày: "+Object.entries(totals).map(([unit,value])=>`${value.toFixed(3)} ${UNITS[unit] || unit}`).join(" · ")
+    : "";
+  const form=$("quantity-form");
+  form.hidden=!quantityContext || day.selected_revision!==day.revision;
+  if (!form.hidden) {
+    $("quantity-unit").value=quantityContext.boq_unit || "";
+    if (!$("quantity-crew").value) $("quantity-crew").value=day.revision_detail.crew || "";
+  }
+}
+async function loadQuantities() {
+  const result=await api(quantityBase+"?diary_date="+day.diary_date+"&revision="+day.selected_revision);
+  if (result.account_id!==accountId) throw Object.assign(new Error("Phiên đăng nhập đã thay đổi."),{status:403});
+  quantityContext=result; quantityItems=result.items||[];
+  renderQuantities();
+}
 async function loadScheduleItems() {
   const result=await api(projectBase+"/schedule");
   scheduleItems=(result.items||[]).filter(item=>item.kind==="task" && item.boq_item_id && item.boq_code);
@@ -165,6 +228,7 @@ async function loadScheduleItems() {
 function newDay() {
   mode="new"; day=null;
   $("editor").reset(); $("editor").hidden=false; $("day-view").hidden=true; $("empty").hidden=true;
+  $("quantities").hidden=true; $("quantity-form").hidden=true;
   $("editor-title").textContent="Ghi ngày mới";
   $("editor-help").textContent="Ngày làm việc dùng giờ Việt Nam và phải nằm trong khoảng ngày của công việc đã lập tiến độ.";
   $("diary-date").value=today || ""; $("diary-date").disabled=false;
@@ -238,6 +302,7 @@ async function openDay(value, revision=null) {
   const result=await api(base+"/"+value+(revision===null ? "" : "?revision="+revision));
   if (result.account_id!==accountId) throw Object.assign(new Error("Phiên đăng nhập đã thay đổi."),{status:403});
   renderDay(result); renderDays(); controls();
+  await loadQuantities();
 }
 async function refreshSaved() {
   const target=saved?.diary_date || day?.diary_date;
@@ -248,6 +313,14 @@ async function refreshSaved() {
 }
 $("add-labor").onclick=()=>{ if ($("labor-rows").children.length<10) $("labor-rows").append(entryRow("labor")); controls(); };
 $("add-material").onclick=()=>{ if ($("material-rows").children.length<20) $("material-rows").append(entryRow("material")); controls(); };
+$("quantity-form").onsubmit=e=>{ e.preventDefault(); void run(async()=>{
+  const evidence=$("quantity-evidence").value.split("\n").map(value=>value.trim()).filter(Boolean);
+  await quantityCommand({action:"record",key:crypto.randomUUID(),diary_date:day.diary_date,
+    diary_revision:day.selected_revision,quantity:$("quantity-value").value.trim(),
+    unit:$("quantity-unit").value,crew:$("quantity-crew").value.trim(),
+    location:$("quantity-location").value.trim(),evidence});
+  $("quantity-value").value=""; $("quantity-evidence").value="";
+});};
 $("new").onclick=()=>run(async()=>{ const result=await loadScheduleItems(); newDay(); if (!scheduleItems.length) notice(result.current_revision ? "Chưa có công việc nào gắn BoQ trong tiến độ hiện tại." : "Hãy lập tiến độ có BoQ trước khi ghi nhật ký."); });
 $("editor").onsubmit=e=>{ e.preventDefault(); void run(()=>send(savePayload())); };
 $("submit").onclick=()=>run(()=>send({action:"submit",key:crypto.randomUUID(),diary_date:day.diary_date,revision:day.selected_revision,version:day.version}));
