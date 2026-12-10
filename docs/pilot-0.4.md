@@ -19,9 +19,9 @@ The immutable history records the actor, timestamp, revision, version, policy an
 
 ## Local setup and upgrade
 
-Use PostgreSQL 17 and Python 3.12 or later. Follow the [database, login and environment setup](postgres-runtime-roles.md#fresh-local-setup) to provision a disposable database, install dependencies and set `CRM_MIGRATION_DSN`, `CRM_RUNTIME_DSN`, `CRM_RUNTIME_ROLE` and `CRM_SANDBOX_CURSOR_KEY`. Run the following commands from the repository root on the Pilot 0.4 revision.
+Use PostgreSQL 17 and Python 3.12 or later. Follow the [database, login and environment setup](postgres-setup.md) to provision a disposable database, install dependencies and set `CRM_MIGRATION_DSN`, `CRM_RUNTIME_DSN`, `CRM_RUNTIME_ROLE` and `CRM_SANDBOX_CURSOR_KEY`. Run the following commands from the repository root on the Pilot 0.4 revision.
 
-For a new schema, run `.venv/bin/python -m foundation.seed_browser --schema crm_sandbox_my_preview`. Pilot 0.4 seeding applies migrations 001–006 and configures runtime grants in one transaction. Keep the printed synthetic credentials for the walkthrough.
+For a new schema, run `.venv/bin/python -m foundation.seed_browser --schema crm_sandbox_my_preview`. On this branch, seeding applies migrations 001–007 (including the later task, receipt and project-file tables) and configures runtime grants in one transaction. Keep the printed synthetic credentials for the walkthrough.
 
 For an existing Pilot 0.3 schema, stop every preview process and use its schema name in the following command. Connect with the existing non-superuser schema owner through `CRM_MIGRATION_DSN` and set `CRM_RUNTIME_ROLE` to the separate restricted login for that schema.
 
