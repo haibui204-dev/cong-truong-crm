@@ -28,7 +28,7 @@ Chọn một ứng dụng web mobile-first, một backend dạng modular monolit
 
 ## Các gói việc triển khai
 
-Backlog chính thức và phụ thuộc **WP01–WP07** ở [phạm vi sản phẩm](product-scope.md#gói-giao-việc-và-điều-kiện-bàn-giao). Cách chia dưới đây là mốc tích hợp, không phải một bộ mã việc riêng: WP01 chốt quy trình; WP02 làm lõi; WP03–WP06 hoàn thành và kiểm thử từng luồng; WP07 đưa qua nghiệm thu trước khi dùng thật. Dùng tài liệu phạm vi làm nguồn duy nhất khi thay đổi việc và điều kiện nghiệm thu.
+Backlog chính thức và phụ thuộc **WP01–WP07** ở [phạm vi sản phẩm](product-scope.md#3-gói-giao-việc-và-điều-kiện-bàn-giao). Cách chia dưới đây là mốc tích hợp, không phải một bộ mã việc riêng: WP01 chốt quy trình; WP02 làm lõi; WP03–WP06 hoàn thành và kiểm thử từng luồng; WP07 đưa qua nghiệm thu trước khi dùng thật. Dùng tài liệu phạm vi làm nguồn duy nhất khi thay đổi việc và điều kiện nghiệm thu.
 
 **Cửa vào pilot:** một dự án, một PM, tối thiểu một người trình, một người duyệt, một kế toán đối chiếu; chốt hai mẫu trước (đề xuất mua vật tư và đề nghị thanh toán; chỉ thêm mẫu thứ ba sau khi đo luồng đầu). Tập dữ liệu tối thiểu đã được chủ sở hữu duyệt, chưa nối FastCons; thử nhập CSV một chiều trong môi trường cách ly sau khi chốt hợp đồng dữ liệu. Ghi nhận tỷ lệ công việc có người/hạn, thời gian xử lý hồ sơ so với hiện hành, sai lệch đối chiếu và phản hồi thao tác trên điện thoại. Go khi tất cả kiểm thử phân quyền và số tiền đều đạt, đã thử phục hồi và người vận hành chấp nhận. Không đặt hạn hoặc chuyển hệ thống khi chưa có người và dữ liệu thật.
 

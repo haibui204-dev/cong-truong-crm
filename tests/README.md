@@ -1,4 +1,57 @@
-# Kiểm thử M0
+# Kiểm thử Công Trường CRM
+
+## PostgreSQL và tài khoản runtime riêng
+
+Các bộ dưới đây cần PostgreSQL 17 dùng riêng cho dữ liệu giả. Đặt
+`CRM_TEST_ADMIN_DSN` thành DSN quản trị của một database có thể hủy; không dùng
+database hay tài khoản production. Bộ fixture tạo schema riêng cùng hai tài khoản
+LOGIN ngẫu nhiên: tài khoản migration sở hữu schema, tài khoản runtime không sở
+hữu đối tượng, không có thành viên role khác và chỉ nhận quyền ứng dụng cần
+thiết. Mật khẩu sinh trong bộ nhớ, không ghi ra repo hoặc log. Cách dựng database
+và chạy preview thủ công ở [hướng dẫn PostgreSQL](../docs/postgres-setup.md).
+
+```sh
+export CRM_TEST_ADMIN_DSN='postgresql://<admin>:<password>@127.0.0.1:5432/crm_test'
+python3 -B -m unittest discover -s tests -p test_postgres_material_requests.py -v
+python3 -B -m unittest discover -s tests -p test_postgres_runtime_roles.py -v
+python3 -B -m unittest discover -s tests -p test_postgres_browser_app.py -v
+python3 -B -m unittest discover -s tests -p test_postgres_processes.py -v
+python3 -B -m unittest discover -s tests -p test_postgres_dossiers.py -v
+python3 -B -m unittest discover -s tests -p test_postgres_project_files.py -v
+python3 -B -m unittest discover -s tests -p test_postgres_tasks.py -v
+python3 -B -m unittest discover -s tests -p test_postgres_pool_503.py -v
+python3 -B -m unittest discover -s tests -p test_pilot_assets.py -v
+```
+
+- `test_postgres_material_requests.py`: miền đề nghị mua vật tư, phiên bản bất
+  biến, quyết định trùng và ghi đồng thời.
+- `test_postgres_runtime_roles.py`: quyền runtime bị từ chối tại PostgreSQL, giả
+  tài khoản bằng `SET ROLE`, bảng tạm giả quyền, thứ tự khóa và nâng cấp schema
+  có dữ liệu từ các migration trước.
+- `test_postgres_browser_app.py`: luồng HTTP/trình duyệt trên runtime thật, phiên
+  đăng nhập, phân quyền theo dự án và các đường đọc/ghi.
+- `test_postgres_processes.py`: hai tiến trình loopback độc lập, khóa membership
+  và thu hồi phiên.
+- `test_postgres_dossiers.py`: trình, trả bổ sung, trình lại, duyệt hồ sơ kỹ
+  thuật; lịch sử theo phiên bản và quyết định cạnh tranh.
+- `test_postgres_project_files.py`: tệp riêng tư gắn với revision, giới hạn
+  loại/kích thước, tải xuống sau thu hồi quyền, hạn mức theo dự án.
+- `test_postgres_tasks.py`: giao việc, lịch sử theo phiên bản, biên nhận không
+  đổi trạng thái và giới hạn trang.
+- `test_postgres_pool_503.py`: cạn pool trả JSON 503, không lẫn với 429.
+- `test_pilot_assets.py`: hợp đồng API-only của pilot SQLite; không phục vụ
+  HTML/JS/CSS tĩnh.
+
+`test_postgres_recovery.py` cần hai cụm PostgreSQL 17 và `docker exec`, nên chạy
+trong workflow riêng
+[`postgres-recovery.yml`](../.github/workflows/postgres-recovery.yml).
+
+Trình duyệt dùng Chromium cài trong CI. Bộ đầy đủ hiện có bằng chứng trên Ubuntu;
+các kiểm thử quyền tệp dùng POSIX `0600`, nên native Windows chưa được xác nhận —
+dùng WSL2 với dữ liệu trong filesystem Linux cho bộ hiện tại. Khi thiếu database,
+dùng bằng chứng CI của đúng commit và ghi rõ môi trường đã kiểm chứng.
+
+## M0 cũ
 
 - `node --test tests/model.test.js`: 6 nhóm kiểm thử logic không cần thư viện bên ngoài.
 - `CRM_URL=http://127.0.0.1:4173/ node tests/browser.cjs`: bản kịch bản browser tái sử dụng trên môi trường phát triển thông thường có sẵn Playwright và Chromium. Có thể đặt `CHROMIUM` là đường dẫn browser đã cài. Có thể đặt `CRM_ARTIFACTS` là thư mục ghi ảnh. Không dùng kịch bản này thay cho công cụ QA chính thức của Sites trong môi trường quản lý.

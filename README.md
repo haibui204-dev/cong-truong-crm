@@ -20,6 +20,10 @@ Thử theo thứ tự:
 - [Backlog phân công CSV](docs/backlog.csv): phạm vi, điều kiện nghiệm thu và phụ thuộc theo từng việc.
 - `tests/`: kiểm thử logic chạy bằng `node --test tests/model.test.js`, không cần cài thư viện npm. Bộ kịch bản trình duyệt tùy chọn ở `tests/browser.cjs`; chạy trên một môi trường kiểm thử với Playwright/Chromium riêng, đặt `CRM_URL` trỏ đúng bản thử. Không chạy với FastCons hay Production.
 
+## Bản pilot PostgreSQL (nhà phát triển)
+
+`foundation/` là bản pilot riêng trên PostgreSQL cho dữ liệu giả, tách khỏi bản M0 trong `site/`. Xem [thiết lập PostgreSQL](docs/postgres-setup.md), [Pilot 0.4](docs/pilot-0.4.md) và [Pilot 0.5](docs/pilot-0.5.md). Bản này cũng chỉ dùng dữ liệu giả và chưa phải hệ thống vận hành.
+
 ## Không phải bản vận hành
 
 Nút đổi vai chỉ minh họa. Không có đăng nhập, phân quyền theo dự án trên máy chủ, đồng bộ, dữ liệu thật, upload chứng từ, sổ cái hay chuyển tiền. Không nhập dữ liệu thật. Bảo mật production, log/audit máy chủ, tệp riêng và khôi phục dữ liệu là điều kiện trước khi pilot. Qua được demo không đồng nghĩa đủ điều kiện triển khai ngoài công trường.

@@ -1,0 +1,172 @@
+"""Disposable PostgreSQL roles; administrative credentials never run application commands."""
+from contextlib import ExitStack, closing
+from hashlib import sha256
+import json
+import os
+from secrets import token_urlsafe
+from uuid import uuid4
+
+import psycopg
+from psycopg import sql
+from psycopg.conninfo import make_conninfo
+from psycopg.rows import dict_row
+
+from foundation.material_requests import Scope
+from foundation.migrate import apply, MIGRATIONS
+from foundation.runtime_roles import configure_runtime, connect_migration, connect_runtime
+
+
+class PostgresFixture:
+    """One owner, runtime login and schema per test, with independently authenticated connections."""
+
+    def __init__(self, testcase, *, create_schema=True):
+        self.stack=ExitStack()
+        testcase.addCleanup(self.stack.close)
+        self.admin_dsn=os.environ.get("CRM_TEST_ADMIN_DSN")
+        if not self.admin_dsn:
+            raise RuntimeError("Set CRM_TEST_ADMIN_DSN to an administrator of a disposable PostgreSQL 17 database")
+        self.admin=self.stack.enter_context(closing(psycopg.connect(
+            self.admin_dsn,autocommit=True,connect_timeout=5,row_factory=dict_row)))
+        admin=self.admin.execute("SELECT rolsuper FROM pg_roles WHERE rolname=current_user").fetchone()
+        if not admin["rolsuper"]:
+            raise RuntimeError("The disposable test bootstrap requires an administrator to create/drop isolated roles")
+        suffix=uuid4().hex
+        self.schema="crm_test_"+suffix
+        self.owner_role="crm_test_owner_"+suffix
+        self.runtime_role="crm_test_runtime_"+suffix
+        self.roles=[]
+        self.stack.callback(self._drop_roles)
+        passwords={role:token_urlsafe(32) for role in (self.owner_role,self.runtime_role)}
+        for role in (self.owner_role,self.runtime_role):
+            self.admin.execute(sql.SQL("""CREATE ROLE {} LOGIN PASSWORD {} NOSUPERUSER NOCREATEDB
+                NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT""").format(
+                    sql.Identifier(role),sql.Literal(passwords[role])))
+            self.roles.append(role)
+        database=self.admin.execute("SELECT current_database() AS name").fetchone()["name"]
+        self.admin.execute(sql.SQL("GRANT CONNECT,CREATE ON DATABASE {} TO {}").format(
+            sql.Identifier(database),sql.Identifier(self.owner_role)))
+        self.admin.execute(sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(
+            sql.Identifier(database),sql.Identifier(self.runtime_role)))
+        self.owner_dsn=make_conninfo(self.admin_dsn,user=self.owner_role,password=passwords[self.owner_role])
+        self.runtime_dsn=make_conninfo(self.admin_dsn,user=self.runtime_role,password=passwords[self.runtime_role])
+        self.owner=self.migration()
+        if create_schema:
+            self.owner.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(self.schema)))
+
+    def _drop_roles(self):
+        # Only names generated above are eligible; all application/listener connections close first.
+        self.admin.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(self.schema)))
+        for role in reversed(self.roles):
+            self.admin.execute(sql.SQL("DROP OWNED BY {} CASCADE").format(sql.Identifier(role)))
+            self.admin.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(role)))
+
+    def migration(self):
+        return self.stack.enter_context(closing(connect_migration(self.owner_dsn,self.schema)))
+
+    def migrate(self, directory=MIGRATIONS):
+        apply(self.owner,directory)
+
+    def configure(self):
+        configure_runtime(self.owner,self.schema,self.runtime_role)
+
+    def runtime(self, *, row_factory=None):
+        connection=self.stack.enter_context(closing(connect_runtime(self.runtime_dsn,self.schema)))
+        if row_factory is not None:
+            connection.row_factory=row_factory
+        return connection
+
+
+def historical_material(owner):
+    """Populate the documented001/002 format directly; no post003 service runs before migration003.
+
+    Four historical commands preserve the canonical fingerprints, two submitted revisions,
+    and their original receipts, including an earlier receipt whose aggregate is now approved.
+    """
+    workspace, project, author, manager, request=(uuid4() for _ in range(5))
+    author_scope=Scope(workspace,project,author)
+    manager_scope=Scope(workspace,project,manager)
+    commands=[
+        (author_scope,dict(action="submit",title="Bản gốc",justification="Căn cứ gốc",estimate=1000),
+         dict(id=request,version=1,revision=1,state="submitted")),
+        (manager_scope,dict(action="return",request=request,version=1,reason="Cần giải trình"),
+         dict(id=request,version=2,revision=1,state="returned")),
+        (author_scope,dict(action="resubmit",request=request,version=2,title="Bản bổ sung",
+                           justification="Căn cứ bổ sung",estimate=1250),
+         dict(id=request,version=3,revision=2,state="submitted")),
+        (manager_scope,dict(action="approve",request=request,version=3,reason="Đã đối chiếu"),
+         dict(id=request,version=4,revision=2,state="approved")),
+    ]
+    with owner.transaction():
+        owner.execute("INSERT INTO workspaces (id) VALUES (%s)",(workspace,))
+        owner.execute("INSERT INTO accounts (id) VALUES (%s),(%s)",(author,manager))
+        owner.execute("INSERT INTO projects (workspace_id,id) VALUES (%s,%s)",(workspace,project))
+        owner.execute("""INSERT INTO project_members VALUES (%s,%s,%s,'member'),(%s,%s,%s,'manager')""",
+                      (workspace,project,author,workspace,project,manager))
+        owner.execute("""INSERT INTO material_requests
+            (workspace_id,project_id,id,author_id,state,version,revision)
+            VALUES (%s,%s,%s,%s,'approved',4,2)""",(workspace,project,request,author))
+        previous=None
+        for scope, payload, receipt in commands:
+            payload["key"]=uuid4()
+            if payload["action"] in ("submit","resubmit"):
+                owner.execute("""INSERT INTO material_revisions
+                    (workspace_id,project_id,request_id,revision,title,justification,estimate_vnd)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s)""",
+                              (workspace,project,request,receipt["revision"],payload["title"],
+                               payload["justification"],payload["estimate"]))
+            owner.execute("""INSERT INTO material_events
+                (workspace_id,project_id,request_id,version,revision,actor_id,previous_state,state,policy_version,reason)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,1,%s)""",
+                          (workspace,project,request,receipt["version"],receipt["revision"],scope.actor,
+                           previous,receipt["state"],payload.get("reason")))
+            fingerprint=sha256(json.dumps([
+                payload["action"],str(payload["request"]) if payload.get("request") else None,
+                payload.get("version"),payload.get("title"),payload.get("justification"),
+                payload.get("estimate"),payload.get("reason")],ensure_ascii=False,separators=(",",":")).encode()).digest()
+            owner.execute("""INSERT INTO material_commands
+                (workspace_id,project_id,actor_id,key,fingerprint,request_id,version)
+                VALUES (%s,%s,%s,%s,%s,%s,%s)""",
+                          (workspace,project,scope.actor,payload["key"],fingerprint,request,receipt["version"]))
+            previous=receipt["state"]
+    return author_scope, manager_scope, commands
+
+
+def historical_snapshot(owner, include_dossiers=False):
+    """Compare the same explicit historical set before/after each upgrade.
+
+    Material tables are always compared. Dossier tables are only compared in the
+    populated-dossier (006->007) and recovery checks where dossiers are populated;
+    001/002 baselines run before 006 exists, so they use the material-only set.
+    technical_revisions uses explicit 006 columns (excluding 007 file_*), so a 006
+    snapshot compares equal after the 007 upgrade; file bytes are verified via the
+    authenticated download route, not the snapshot.
+    """
+    pairs = [
+        ("material_requests", "id"), ("material_revisions", "request_id,revision"),
+        ("material_events", "request_id,version"), ("material_commands", "request_id,version"),
+    ]
+    if include_dossiers:
+        pairs += [
+            ("technical_dossiers", "id"),
+            ("technical_events", "dossier_id,version"),
+        ]
+        dossiers = {
+            table: owner.execute(sql.SQL("SELECT * FROM {} ORDER BY {}").format(
+                sql.Identifier(table), sql.SQL(order))).fetchall()
+            for table, order in pairs if table.startswith("technical_") and table != "technical_revisions"
+        }
+        # Explicit 006 columns for cross-version (006->007) comparability.
+        dossiers["technical_revisions"] = owner.execute(
+            """SELECT workspace_id,project_id,dossier_id,revision,reference,scope,evidence,submitted_at
+               FROM technical_revisions ORDER BY dossier_id,revision""").fetchall()
+        material = {
+            table: owner.execute(sql.SQL("SELECT * FROM {} ORDER BY {}").format(
+                sql.Identifier(table), sql.SQL(order))).fetchall()
+            for table, order in pairs if not table.startswith("technical_")
+        }
+        return {**material, **dossiers}
+    return {
+        table: owner.execute(sql.SQL("SELECT * FROM {} ORDER BY {}").format(
+            sql.Identifier(table), sql.SQL(order))).fetchall()
+        for table, order in pairs
+    }

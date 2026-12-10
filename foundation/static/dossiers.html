@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hồ sơ kỹ thuật · Công Trường CRM</title>
+<link rel="stylesheet" href="/style.css">
+<script defer src="/dossiers.js"></script>
+</head>
+<body class="dossiers">
+<header><strong>Công Trường CRM</strong><span class="tag">Môi trường giả lập</span></header>
+<main>
+  <div class="intro">
+    <h1>Hồ sơ kỹ thuật</h1>
+    <a href="/">Đề xuất mua vật tư</a>
+  </div>
+  <p id="notice" role="status" hidden></p>
+  <button id="retry-project" type="button" hidden>Tải lại dự án</button>
+  <section id="workspace" hidden>
+    <div class="card toolbar"><strong id="context"></strong><span id="account"></span></div>
+    <div class="columns">
+      <section class="card">
+        <div class="row"><h2>Danh sách hồ sơ</h2><button id="reload" type="button">Tải lại</button></div>
+        <label>Danh sách<select id="record-view"><option value="mine">Việc của tôi</option><option value="all">Tất cả hồ sơ</option></select></label>
+        <button id="new" type="button">Lập hồ sơ mới</button>
+        <ul id="list" aria-label="Danh sách hồ sơ kỹ thuật"></ul>
+        <button id="more" type="button" hidden>Xem thêm hồ sơ</button>
+      </section>
+      <section class="card">
+        <article id="detail" hidden>
+          <h2 id="name" tabindex="-1"></h2><p id="summary"></p>
+          <dl>
+            <dt>Mã tham chiếu</dt><dd id="current-reference"></dd>
+            <dt>Phạm vi</dt><dd id="current-scope"></dd>
+            <dt>Minh chứng</dt><dd id="current-evidence"></dd>
+          </dl>
+          <h3>Lịch sử phiên bản</h3>
+          <ol id="events"></ol><button id="older" type="button" hidden>Xem phiên bản trước</button>
+        </article>
+        <form id="editor" hidden>
+          <h2 id="editor-heading">Lập hồ sơ mới</h2>
+          <div id="identity-fields">
+            <label>Loại hồ sơ<select name="category" required><option value="drawing">Bản vẽ</option><option value="inspection">Kiểm tra hiện trường</option><option value="acceptance">Nghiệm thu</option><option value="handover">Bàn giao</option></select></label>
+            <label>Tên hồ sơ<input name="title" maxlength="150" required></label>
+            <label>Hạn xử lý<input name="due" type="date" required></label>
+          </div>
+          <label>Mã tham chiếu<input name="reference" maxlength="48" required pattern="MAU-[A-Z0-9_\-]{2,44}" autocomplete="off" aria-describedby="reference-help"></label>
+          <small id="reference-help">Dùng mã mẫu như MAU-BV01, với chữ in hoa, số, dấu gạch ngang hoặc gạch dưới.</small>
+          <label>Phạm vi<textarea name="scope" maxlength="1500" required></textarea></label>
+          <label>Minh chứng<textarea name="evidence" maxlength="1500" required aria-describedby="evidence-help"></textarea></label>
+          <small id="evidence-help">Mô tả minh chứng giả lập bằng văn bản.</small>
+          <label>Tệp đính kèm (không bắt buộc)<input name="file" type="file" accept=".txt,.png,text/plain,image/png" aria-describedby="file-help"></label>
+          <small id="file-help">Chỉ dùng tệp giả lập. Chọn tệp văn bản UTF-8 (.txt) hoặc ảnh PNG (.png), tối đa 16 KB. Mỗi phiên bản có tệp riêng.</small>
+          <p id="retained-file" hidden></p>
+          <button id="remove-retained-file" type="button" hidden>Bỏ tệp đã giữ</button>
+          <button class="primary" type="submit" id="submit">Trình hồ sơ</button>
+        </form>
+        <form id="review" hidden>
+          <h3 id="review-heading"></h3>
+          <label>Ý kiến xử lý<textarea name="reason" required maxlength="1000"></textarea></label>
+          <div class="row"><button id="return" type="submit" value="return">Trả bổ sung</button>
+            <button id="approve" class="primary" type="submit" value="approve">Duyệt hồ sơ</button></div>
+        </form>
+        <button id="discard" type="button" hidden>Bỏ nội dung đang sửa</button>
+        <button id="retry" type="button" hidden>Thử lại lần gửi</button>
+        <button id="refresh-saved" type="button" hidden>Tải hồ sơ đã lưu</button>
+        <section class="recovery" id="conflict" aria-labelledby="conflict-heading" hidden>
+          <h3 id="conflict-heading" tabindex="-1">Kiểm tra phiên bản trước khi gửi lại</h3>
+          <div class="retained-draft" id="draft-summary"></div>
+          <div class="row">
+            <button id="latest" type="button">Tải phiên bản mới nhất</button>
+            <button class="primary" id="apply" type="button" hidden>Dùng lại nội dung đã nhập</button>
+            <button id="drop-conflict" type="button">Bỏ bản sửa</button>
+          </div>
+        </section>
+      </section>
+    </div>
+  </section>
+</main>
+</body>
+</html>

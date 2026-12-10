@@ -1,0 +1,132 @@
+# PostgreSQL foundation · local setup (synthetic only)
+
+Run the PostgreSQL browser pilot against a disposable database. This guide covers
+the schema on this branch (migrations `001`–`007`: material requests, browser
+sessions, runtime membership lock, project tasks, task no-op receipts, technical
+dossiers and project files). It does not provision production, import real data or
+create a restore procedure.
+
+## Requirements
+
+- PostgreSQL 17.
+- Python 3.12 or later on Linux/macOS, or WSL2 on Windows. The attachment store
+  is POSIX-only and the full test suite assumes POSIX file permissions; native
+  Windows is not a confirmed environment for those checks.
+
+## Database and roles
+
+Create a disposable database and two separate logins as a PostgreSQL
+administrator. Use one runtime login per active preview schema. Replace the
+placeholder names and passwords locally; never commit them.
+
+```sql
+CREATE DATABASE crm_preview;
+CREATE ROLE crm_preview_migrate LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE
+    NOINHERIT NOREPLICATION NOBYPASSRLS;
+CREATE ROLE crm_preview_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE
+    NOINHERIT NOREPLICATION NOBYPASSRLS;
+GRANT CONNECT ON DATABASE crm_preview TO crm_preview_migrate, crm_preview_runtime;
+GRANT CREATE ON DATABASE crm_preview TO crm_preview_migrate;
+```
+
+Set each password interactively with `\password crm_preview_migrate` and
+`\password crm_preview_runtime`. Do not grant the runtime login database
+`CREATE`, schema ownership or membership in another role. The runtime validator
+rejects privileged or inherited authority when the server opens a connection.
+
+## Environment
+
+From the repository root:
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install -r foundation/browser-requirements.txt
+
+export CRM_MIGRATION_DSN='postgresql://crm_preview_migrate:<password>@127.0.0.1:5432/crm_preview'
+export CRM_RUNTIME_DSN='postgresql://crm_preview_runtime:<password>@127.0.0.1:5432/crm_preview'
+export CRM_RUNTIME_ROLE='crm_preview_runtime'
+export CRM_SANDBOX_CURSOR_KEY="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+```
+
+Keep `CRM_SANDBOX_CURSOR_KEY` stable for the lifetime of a schema: outstanding
+list cursors are signed with it. The migration and runtime DSNs are used by
+different commands below; the preview process must not keep the migration DSN.
+
+File attachments also need a private object directory on a POSIX filesystem:
+
+```sh
+export CRM_SANDBOX_OBJECT_ROOT='<absolute path outside the checkout>'
+chmod 700 "$CRM_SANDBOX_OBJECT_ROOT"
+```
+
+Use one root per schema and the same root in every preview process for that
+schema. Without the variable, the preview serves the dossier workflow without
+stored attachments.
+
+## Create a fresh synthetic schema
+
+```sh
+.venv/bin/python -m foundation.seed_browser --schema crm_sandbox_my_preview
+```
+
+The command creates the `crm_sandbox_*` schema, applies every migration, configures
+runtime grants and prints one-time synthetic logins and passwords. Store them for
+the walkthrough only; they are not written to the repository.
+
+## Upgrade an existing schema
+
+Stop every preview process using the schema first. With the migration DSN and
+runtime role set:
+
+```sh
+.venv/bin/python -m foundation.runtime_roles --schema crm_sandbox_my_preview
+```
+
+The command verifies each applied migration against its recorded SHA-256 digest,
+applies pending forward migrations and refreshes the scoped grants in one
+transaction. Applied migration files are immutable: editing one makes the command
+fail instead of drifting the schema. Do not point an older build at an upgraded
+schema.
+
+## Run the preview
+
+```sh
+unset CRM_MIGRATION_DSN CRM_RUNTIME_ROLE
+.venv/bin/python -m foundation.run_browser --schema crm_sandbox_my_preview --port 8765
+```
+
+Open `http://127.0.0.1:8765/` and sign in with the synthetic credentials. The
+server binds loopback only, validates the runtime grants on every new connection
+and does not auto-migrate. `--pool-size` accepts 1–4 connections and defaults to 2.
+
+## Tests
+
+Set `CRM_TEST_ADMIN_DSN` to a disposable database administrator DSN and run the
+suites from the repository root. The fixture creates an isolated schema plus
+random migration and runtime logins, then drops them. Never point the variable at
+a database you want to keep.
+
+```sh
+export CRM_TEST_ADMIN_DSN='postgresql://<admin>:<password>@127.0.0.1:5432/crm_test'
+.venv/bin/python -B -m unittest discover -s tests -p test_postgres_material_requests.py -v
+.venv/bin/python -B -m unittest discover -s tests -p test_postgres_runtime_roles.py -v
+.venv/bin/python -B -m unittest discover -s tests -p test_postgres_browser_app.py -v
+.venv/bin/python -B -m unittest discover -s tests -p test_postgres_processes.py -v
+.venv/bin/python -B -m unittest discover -s tests -p test_postgres_dossiers.py -v
+.venv/bin/python -B -m unittest discover -s tests -p test_postgres_project_files.py -v
+.venv/bin/python -B -m unittest discover -s tests -p test_postgres_tasks.py -v
+.venv/bin/python -B -m unittest discover -s tests -p test_postgres_pool_503.py -v
+.venv/bin/python -B -m unittest discover -s tests -p test_pilot_assets.py -v
+```
+
+`test_postgres_recovery.py` runs in the separate recovery workflow because it
+needs two PostgreSQL service containers and `docker exec`; see
+[`postgres-recovery.yml`](../.github/workflows/postgres-recovery.yml).
+
+## Boundary
+
+The runtime login is an existing record-access boundary, not a complete
+multi-tenant isolation proof. End-user authorization stays in the domain and HTTP
+layers, the schema owner remains trusted and the pilot handles synthetic data only.
+Production identity, backups, malware scanning and operational recovery are
+separate gates.

@@ -1,0 +1,58 @@
+name: CRM PostgreSQL foundation
+on:
+  pull_request:
+    branches: [dev/production-foundation, feat/postgres-material-purchases, integration/production-foundation-20261129, main]
+    paths:
+      - 'foundation/**'
+      - 'tests/test_postgres_*.py'
+      - 'tests/test_pilot_assets.py'
+      - 'pilot/**'
+      - 'tests/postgres_fixture.py'
+      - '.github/workflows/postgres-foundation.yml'
+permissions:
+  contents: read
+jobs:
+  material-requests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: crm_test
+          POSTGRES_PASSWORD: disposable_ci_password
+          POSTGRES_DB: crm_test
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U crm_test -d crm_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Install isolated test dependencies
+        run: |
+          python3 --version
+          python3 -m venv "$RUNNER_TEMP/crm-postgres"
+          "$RUNNER_TEMP/crm-postgres/bin/pip" install -r foundation/browser-requirements.txt playwright==1.65.2
+      - name: Exercise runtime-role permissions and independent PostgreSQL connections
+        env:
+          CRM_TEST_ADMIN_DSN: postgresql://crm_test:disposable_ci_password@127.0.0.1:${{ job.services.postgres.ports[5432] }}/crm_test
+        run: |
+          "$RUNNER_TEMP/crm-postgres/bin/python" -c 'import os, psycopg; db = psycopg.connect(os.environ["CRM_TEST_ADMIN_DSN"]); print(db.execute("SHOW server_version").fetchone()[0]); db.close()'
+          "$RUNNER_TEMP/crm-postgres/bin/python" -B -m unittest discover -s tests -p test_postgres_material_requests.py -v
+          "$RUNNER_TEMP/crm-postgres/bin/python" -B -m unittest discover -s tests -p test_postgres_runtime_roles.py -v
+      - name: Install isolated Chromium
+        run: '"$RUNNER_TEMP/crm-postgres/bin/python" -m playwright install --with-deps chromium --only-shell'
+      - name: Verify browser workflow over HTTP and PostgreSQL
+        env:
+          CRM_TEST_ADMIN_DSN: postgresql://crm_test:disposable_ci_password@127.0.0.1:${{ job.services.postgres.ports[5432] }}/crm_test
+        run: |
+          "$RUNNER_TEMP/crm-postgres/bin/python" -B -m unittest discover -s tests -p test_postgres_browser_app.py -v
+          "$RUNNER_TEMP/crm-postgres/bin/python" -B -m unittest discover -s tests -p test_postgres_processes.py -v
+          "$RUNNER_TEMP/crm-postgres/bin/python" -B -m unittest discover -s tests -p test_postgres_dossiers.py -v
+          "$RUNNER_TEMP/crm-postgres/bin/python" -B -m unittest discover -s tests -p test_postgres_project_files.py -v
+          "$RUNNER_TEMP/crm-postgres/bin/python" -B -m unittest discover -s tests -p test_postgres_tasks.py -v
+          "$RUNNER_TEMP/crm-postgres/bin/python" -B -m unittest discover -s tests -p test_postgres_pool_503.py -v
+          "$RUNNER_TEMP/crm-postgres/bin/python" -B -m unittest discover -s tests -p test_pilot_assets.py -v
