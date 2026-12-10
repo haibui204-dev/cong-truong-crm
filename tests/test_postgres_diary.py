@@ -622,9 +622,29 @@ class DiaryTests(LoopbackProcessFixture, BrowserFixture):
         second = diary_save(item_id, day="2026-12-02", base_revision=1,
                             work_done="Nội dung riêng tư bản hai")
         self.save(member, second)
+        # A second day lets an authorized read issue a real signed continuation
+        # cursor; the denial matrix must cover the app's cursor branch.
+        self.save(member, diary_save(item_id, day="2026-12-01", work_done="Ngày trước"))
+        continuation = self.read(member, "?limit=1")["after"]
+        self.assertTrue(continuation, "authorized read did not issue a continuation cursor")
         workspace, project, account = (self.author[field] for field in
                                        ("workspace", "project", "account"))
-        for suffix in ("", "/2026-12-02?revision=1", f"/commands/{second['key']}"):
+
+        def durable():
+            """Durable day/revision rows, event log and the committed receipt."""
+            return (
+                [dict(row) for row in self.db.execute("""SELECT diary_date, state, version, revision
+                    FROM diary_days ORDER BY diary_date""").fetchall()],
+                [dict(row) for row in self.db.execute("""SELECT diary_date, revision, work_done
+                    FROM diary_revisions ORDER BY diary_date, revision""").fetchall()],
+                self.db.execute("SELECT count(*) AS n FROM diary_events").fetchone()["n"],
+                [dict(row) for row in self.db.execute("""SELECT diary_date, action, command_key
+                    FROM diary_events WHERE command_key=%s""", (second["key"],)).fetchall()],
+            )
+
+        before = durable()
+        for suffix in ("", "/2026-12-02?revision=1", f"/commands/{second['key']}",
+                       "?limit=1&after=" + continuation):
             with self.subTest(suffix=suffix):
                 self.db.execute("""INSERT INTO project_members VALUES (%s,%s,%s,'member')
                     ON CONFLICT (workspace_id,project_id,account_id) DO UPDATE SET role='member'""",
@@ -657,10 +677,12 @@ class DiaryTests(LoopbackProcessFixture, BrowserFixture):
                 self.assertEqual(404, outcome["status"], outcome.get("body"))
                 self.assertEqual({"message": "Không tìm thấy hồ sơ hoặc dự án."}, outcome.get("body"))
                 rendered = json.dumps(outcome.get("body"), ensure_ascii=False)
-                for private in ("Nội dung riêng tư", "items", "revision_detail", "crew"):
+                for private in ("Nội dung riêng tư", "Ngày trước", "items", "revision_detail", "crew"):
                     self.assertNotIn(private, rendered)
-        self.assertEqual(1, self.db.execute("SELECT count(*) AS n FROM diary_days").fetchone()["n"])
-        self.assertEqual(5, self.db.execute("SELECT count(*) AS n FROM diary_events").fetchone()["n"])
+                self.assertEqual(before, durable(),
+                                 "the denied diary read changed contents/events/receipts")
+        self.assertEqual(2, self.db.execute("SELECT count(*) AS n FROM diary_days").fetchone()["n"])
+        self.assertEqual(6, self.db.execute("SELECT count(*) AS n FROM diary_events").fetchone()["n"])
 
     def test_committed_decision_replay_waits_for_current_access(self):
         manager, item_id = self.setup_work()

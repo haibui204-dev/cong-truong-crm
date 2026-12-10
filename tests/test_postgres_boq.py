@@ -461,6 +461,24 @@ class BoqTests(BrowserFixture):
         command = batch(line("RACE", quantity="2", rate="500"))
         self.save(manager, command)
         workspace, project = self.manager["workspace"], self.manager["project"]
+
+        def durable():
+            """Baseline rows (including the committed receipt) and item state."""
+            return (
+                [dict(row) for row in self.db.execute("""SELECT version, previous_version, row_count,
+                        total_vnd::text, actor_id, command_key, fingerprint
+                    FROM boq_baselines WHERE workspace_id=%s AND project_id=%s
+                    ORDER BY version""", (workspace, project)).fetchall()],
+                [dict(row) for row in self.db.execute("""SELECT id, code, unit FROM boq_work_items
+                    WHERE workspace_id=%s AND project_id=%s ORDER BY code""",
+                                                      (workspace, project)).fetchall()],
+                [dict(row) for row in self.db.execute("""SELECT version, position, work_item_id,
+                        quantity::text, rate_vnd::text, amount_vnd::text FROM boq_lines
+                    WHERE workspace_id=%s AND project_id=%s ORDER BY version, position""",
+                                                      (workspace, project)).fetchall()],
+            )
+
+        before = durable()
         endpoints = (f"/imports/{command['key']}", "")
         for suffix in endpoints:
             with self.subTest(suffix=suffix):
@@ -489,6 +507,8 @@ class BoqTests(BrowserFixture):
                 self.assertEqual(404, outcome["status"], outcome.get("body"))
                 self.assertEqual({"message": "Không tìm thấy hồ sơ hoặc dự án."}, outcome["body"])
                 self.assertNotIn("total_vnd", json.dumps(outcome["body"], ensure_ascii=False))
+                self.assertEqual(before, durable(),
+                                 "the denied private read changed baseline/item/receipt state")
 
     def app(self):
         return App(self.fixture.runtime_dsn, self.fixture.schema, "http://127.0.0.1:8765", token_bytes(32))
@@ -586,6 +606,24 @@ class BoqTests(BrowserFixture):
         continuation = "/1?" + urlencode(dict(limit=1, after=cursor))
         workspace, project, account = (self.manager[field] for field in
                                        ("workspace", "project", "account"))
+
+        def durable():
+            """Baseline rows (including the committed receipt) and item state."""
+            return (
+                [dict(row) for row in self.db.execute("""SELECT version, previous_version, row_count,
+                        total_vnd::text, actor_id, command_key, fingerprint
+                    FROM boq_baselines WHERE workspace_id=%s AND project_id=%s
+                    ORDER BY version""", (workspace, project)).fetchall()],
+                [dict(row) for row in self.db.execute("""SELECT id, code, unit FROM boq_work_items
+                    WHERE workspace_id=%s AND project_id=%s ORDER BY code""",
+                                                      (workspace, project)).fetchall()],
+                [dict(row) for row in self.db.execute("""SELECT version, position, work_item_id,
+                        quantity::text, rate_vnd::text, amount_vnd::text FROM boq_lines
+                    WHERE workspace_id=%s AND project_id=%s ORDER BY version, position""",
+                                                      (workspace, project)).fetchall()],
+            )
+
+        before = durable()
         for suffix in ("/1", continuation):
             with self.subTest(suffix=suffix):
                 self.restore_manager_membership()
@@ -615,6 +653,8 @@ class BoqTests(BrowserFixture):
                 self.assertEqual({"message": "Không tìm thấy hồ sơ hoặc dự án."}, outcome.get("body"))
                 for private in ("PRIV-1", "PRIV-2", "items", "baseline"):
                     self.assertNotIn(private, rendered)
+                self.assertEqual(before, durable(),
+                                 "the denied private read changed baseline/item/receipt state")
 
     def test_committed_import_replay_waits_for_current_access(self):
         manager = self.user(self.manager)
