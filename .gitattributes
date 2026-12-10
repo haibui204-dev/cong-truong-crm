@@ -1,0 +1,16 @@
+# Keep source text consistent across Linux, macOS and Windows.
+* text=auto eol=lf
+
+# Native command scripts keep their platform-required line endings.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Never normalize binary artifacts.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.pdf binary
+*.zip binary
