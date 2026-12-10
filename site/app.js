@@ -110,25 +110,28 @@ const table=(labels,rows,description)=>'<div class="table-wrap" tabindex="0" rol
 const toolField=(key,label,content)=>'<label>'+esc(label)+content+'</label>';
 const filtSelect=(key,label,values,value,all)=>toolField(key,label,'<select data-filter="'+key+'">'+options(values,value,all)+'</select>');
 const filterSearch=g=>toolField('q','Tìm kiếm','<input type="search" data-filter="q" value="'+esc(g.q)+'" placeholder="Tên hoặc mã">');
+const resultsBox=(count,body)=>'<div id="results"><div class="filters-result" id="results-count" role="status" aria-live="polite">'+count+'</div><div id="results-body">'+body+'</div></div>';
 function taskRows(){
  const g=groups.tasks;
  const found=state.tasks.filter(r=>(!g.q||[r.title,r.id].some(v=>v.toLocaleLowerCase('vi').includes(g.q.toLocaleLowerCase('vi'))))&&(!g.project||g.project===r.project)&&(!g.status||g.status===r.status)&&(g.scope!=='mine'||r.owner===actor));
- return '<div class="filters-result">'+found.length+' công việc</div>'+(found.length?table(['Công việc','Dự án','Người thực hiện','Hạn','Trạng thái'],found.map(r=>[txtbtn(r.title,'task-detail',r.id)+'<div class="row-note">'+esc(r.id)+'</div>',esc(project(r.project)),esc(actorName(r.owner)),r.status==='done'?esc(C.formatDate(r.due)):deadline(r.due),badge(r.status,C.taskStates)]),'Danh sách công việc'):empty('Không tìm thấy công việc phù hợp.'));
+ return {count:found.length+' công việc',body:found.length?table(['Công việc','Dự án','Người thực hiện','Hạn','Trạng thái'],found.map(r=>[txtbtn(r.title,'task-detail',r.id)+'<div class="row-note">'+esc(r.id)+'</div>',esc(project(r.project)),esc(actorName(r.owner)),r.status==='done'?esc(C.formatDate(r.due)):deadline(r.due),badge(r.status,C.taskStates)]),'Danh sách công việc'):empty('Không tìm thấy công việc phù hợp.') };
 }
 function tasks(){
  const g=groups.tasks;
+ const {count,body}=taskRows();
  return heading('TIẾN ĐỘ','Công việc','Giao việc với một người chịu trách nhiệm, hạn và kết quả cần bàn giao.',actor==='pm'?btn('Giao việc','add-task','primary','plus'):'')+
- '<section class="panel"><div class="toolbar">'+filterSearch(g)+filtSelect('project','Dự án',projectOptions(),g.project,'Tất cả dự án')+filtSelect('status','Trạng thái',C.taskStates,g.status,'Tất cả trạng thái')+filtSelect('scope','Phạm vi',{all:'Tất cả công việc',mine:'Việc của tôi'},g.scope,'')+'</div><div id="results">'+taskRows()+'</div></section>';
+ '<section class="panel"><div class="toolbar">'+filterSearch(g)+filtSelect('project','Dự án',projectOptions(),g.project,'Tất cả dự án')+filtSelect('status','Trạng thái',C.taskStates,g.status,'Tất cả trạng thái')+filtSelect('scope','Phạm vi',{all:'Tất cả công việc',mine:'Việc của tôi'},g.scope,'')+'</div>'+resultsBox(count,body)+'</section>';
 }
 function proposalRows(){
  const g=groups.proposals;
  const found=state.proposals.filter(r=>(!g.q||[r.title,r.id].some(v=>v.toLocaleLowerCase('vi').includes(g.q.toLocaleLowerCase('vi'))))&&(!g.project||g.project===r.project)&&(!g.status||g.status===r.status)&&(!g.kind||g.kind===r.kind));
- return '<div class="filters-result">'+found.length+' hồ sơ</div>'+(found.length?table(['Hồ sơ','Dự án','Loại','Hạn','Trạng thái'],found.map(r=>[txtbtn(r.title,'proposal-detail',r.id)+'<div class="row-note">'+esc(r.id)+'</div>',esc(project(r.project)),esc(C.kinds[r.kind]),esc(C.formatDate(r.due)),requestBadge(r)]),'Danh sách hồ sơ'):empty('Không tìm thấy hồ sơ phù hợp.'));
+ return {count:found.length+' hồ sơ',body:found.length?table(['Hồ sơ','Dự án','Loại','Hạn','Trạng thái'],found.map(r=>[txtbtn(r.title,'proposal-detail',r.id)+'<div class="row-note">'+esc(r.id)+'</div>',esc(project(r.project)),esc(C.kinds[r.kind]),esc(C.formatDate(r.due)),requestBadge(r)]),'Danh sách hồ sơ'):empty('Không tìm thấy hồ sơ phù hợp.') };
 }
 function proposals(){
  const g=groups.proposals;
+ const {count,body}=proposalRows();
  return heading('HỒ SƠ','Đề xuất & đơn từ','Tách người lập, người rà soát và quyết định trong giao diện mô phỏng.',btn('Tạo hồ sơ','add-proposal','primary','plus'))+
- '<section class="panel"><div class="toolbar">'+filterSearch(g)+filtSelect('project','Dự án',projectOptions(),g.project,'Tất cả dự án')+filtSelect('status','Trạng thái',C.states,g.status,'Tất cả trạng thái')+filtSelect('kind','Loại hồ sơ',C.kinds,g.kind,'Tất cả loại')+'</div><div id="results">'+proposalRows()+'</div></section>';
+ '<section class="panel"><div class="toolbar">'+filterSearch(g)+filtSelect('project','Dự án',projectOptions(),g.project,'Tất cả dự án')+filtSelect('status','Trạng thái',C.states,g.status,'Tất cả trạng thái')+filtSelect('kind','Loại hồ sơ',C.kinds,g.kind,'Tất cả loại')+'</div>'+resultsBox(count,body)+'</section>';
 }
 function finance(){
  const p=state.proposals.filter(C.payable), a=p.reduce((s,r)=>s+C.approved(r),0), debt=p.reduce((s,r)=>s+C.recognized(state,r),0), paid=p.reduce((s,r)=>s+C.paid(state,r),0), pending=p.filter(r=>['submitted','reviewed'].includes(r.status)).reduce((s,r)=>s+r.amount,0);
@@ -161,12 +164,16 @@ function setRoute(focus){
  route=Object.hasOwn(routes,key)?key:'overview';render(focus);
 }
 window.addEventListener('hashchange',()=>{if(dialog.open)dialog.close();setRoute(true);window.scrollTo({top:0});});
+qs('.skip')?.addEventListener('click',e=>{e.preventDefault();view.focus({preventScroll:true});view.scrollIntoView();});
 function updateFilter(e){
  let key=e.target.dataset.filter;
  if(key&&groups[route]){
    if((e.type==='input'&&key!=='q')||(e.type==='change'&&key==='q'))return;
    groups[route][key]=e.target.value;
-   qs('#results').innerHTML=route==='tasks'?taskRows():proposalRows();
+   const {count,body}=route==='tasks'?taskRows():proposalRows();
+   qs('#results-body').innerHTML=body;
+   const countEl=qs('#results-count');
+   if(countEl&&countEl.textContent!==count)countEl.textContent=count;
  }
  if(e.target.id==='ai-mode'&&e.type==='change'){aiMode=e.target.value;qs('#ai-text').value=C.aiContext(state,aiMode);}
 }
@@ -187,13 +194,13 @@ function frame(k,t,body){
  qs('#modal-title').focus();
 }
 function form(k,t,fields,handler,label='Lưu',notice=''){
- frame(k,t,notice+'<form><div class="form-grid">'+fields+'</div><p class="error" aria-live="polite"></p><div class="actionrow">'+submit(label)+btn('Hủy','close-modal')+'</div></form>');
+ frame(k,t,notice+'<form><div class="form-grid">'+fields+'</div><p class="error" tabindex="-1"></p><div class="actionrow">'+submit(label)+btn('Hủy','close-modal')+'</div></form>');
  const fm=qs('form',dialog);
  fm.onsubmit=e=>{
    e.preventDefault();
    const data=Object.fromEntries(new FormData(fm));
    try{handler(data);save();render();if(storageOK)showToast('Đã lưu trên bản thử.');}
-   catch(err){qs('.error',fm).textContent=err.message;}
+   catch(err){const er=qs('.error',fm);er.textContent=err.message;er.focus();}
  };
  return fm;
 }
@@ -240,8 +247,8 @@ function taskDetail(id){
  const can=actor==='pm'||t.owner===actor;
  frame(t.id,t.title,'<dl class="meta-grid">'+meta('Dự án',textData(project(t.project)))+meta('Người thực hiện',textData(actorName(t.owner)))+meta('Hạng mục',textData(t.workstream))+meta('Hạn hoàn thành',esc(C.formatDate(t.due)))+meta('Ưu tiên',t.priority==='high'?pill('Cao','amber'):pill('Bình thường'))+meta('Trạng thái',badge(t.status,C.taskStates))+'</dl>'+
  '<h3 class="row-title">Phạm vi / kết quả bàn giao</h3><p class="detail-text">'+textData(t.note)+'</p><h3 class="row-title section-gap">Tiêu chí hoàn thành</h3><p class="detail-text">'+textData(t.acceptance)+'</p>'+
- (can?'<form class="summary-row">'+field('Cập nhật trạng thái',select('status',C.taskStates,t.status))+'<p class="error" aria-live="polite"></p><div class="actionrow">'+submit('Cập nhật')+'</div></form>':''));
- if(can){const fm=qs('form',dialog);fm.onsubmit=e=>{e.preventDefault();try{C.taskStatus(state,actor,id,new FormData(fm).get('status'));save();render();taskDetail(id);if(storageOK)showToast('Đã cập nhật trạng thái.');}catch(err){qs('.error',fm).textContent=err.message;}};}
+ (can?'<form class="summary-row">'+field('Cập nhật trạng thái',select('status',C.taskStates,t.status))+'<p class="error" tabindex="-1"></p><div class="actionrow">'+submit('Cập nhật')+'</div></form>':''));
+ if(can){const fm=qs('form',dialog);fm.onsubmit=e=>{e.preventDefault();try{C.taskStatus(state,actor,id,new FormData(fm).get('status'));save();render();taskDetail(id);if(storageOK)showToast('Đã cập nhật trạng thái.');}catch(err){const er=qs('.error',fm);er.textContent=err.message;er.focus();}};}
 }
 function proposalForm(id=''){
  const old=id?C.get(state.proposals,id):null,r=old||{};
