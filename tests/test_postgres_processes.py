@@ -18,15 +18,18 @@ from foundation.seed_browser import seed
 from postgres_fixture import PostgresFixture
 
 
-class ProcessTests(unittest.TestCase):
-    def start_process(self, fixture, key):
+class LoopbackProcessFixture:
+    def start_process(self, fixture, key, *, object_root=None):
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
         base = f"http://127.0.0.1:{port}"
         env = os.environ.copy()
         env.pop("CRM_TEST_ADMIN_DSN", None)
+        env.pop("CRM_SANDBOX_OBJECT_ROOT", None)
         env.update(CRM_RUNTIME_DSN=fixture.runtime_dsn, CRM_SANDBOX_CURSOR_KEY=key)
+        if object_root is not None:
+            env["CRM_SANDBOX_OBJECT_ROOT"] = object_root
         proc = subprocess.Popen([sys.executable, "-m", "foundation.run_browser", "--port",
                                  str(port), "--pool-size", "1", "--schema", fixture.schema], env=env)
         self.addCleanup(self.stop_process, proc)
@@ -47,6 +50,8 @@ class ProcessTests(unittest.TestCase):
             proc.kill()
         proc.wait(timeout=10)
 
+
+class ProcessTests(LoopbackProcessFixture, unittest.TestCase):
     def test_process_loss_and_bounded_admission(self):
         fixture = PostgresFixture(self, create_schema=False)
         author, _, _ = seed(fixture.owner, fixture.schema)

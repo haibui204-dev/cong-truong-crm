@@ -1,7 +1,7 @@
 name: CRM PostgreSQL foundation
 on:
   pull_request:
-    branches: [dev/production-foundation, feat/postgres-material-purchases, integration/production-foundation-20261129, main]
+    branches: [dev/production-foundation, feat/postgres-material-purchases, integration/production-foundation-20261129, main, feat/sliceA-foundation-tasks]
     paths:
       - 'foundation/**'
       - 'tests/test_postgres_*.py'
@@ -35,7 +35,7 @@ jobs:
         run: |
           python3 --version
           python3 -m venv "$RUNNER_TEMP/crm-postgres"
-          "$RUNNER_TEMP/crm-postgres/bin/pip" install -r foundation/browser-requirements.txt playwright==1.65.2
+          "$RUNNER_TEMP/crm-postgres/bin/pip" install -r foundation/browser-requirements.txt playwright==1.65.2 pytest==9.2.0
       - name: Exercise runtime-role permissions and independent PostgreSQL connections
         env:
           CRM_TEST_ADMIN_DSN: postgresql://crm_test:disposable_ci_password@127.0.0.1:${{ job.services.postgres.ports[5432] }}/crm_test
@@ -43,6 +43,12 @@ jobs:
           "$RUNNER_TEMP/crm-postgres/bin/python" -c 'import os, psycopg; db = psycopg.connect(os.environ["CRM_TEST_ADMIN_DSN"]); print(db.execute("SHOW server_version").fetchone()[0]); db.close()'
           "$RUNNER_TEMP/crm-postgres/bin/python" -B -m unittest discover -s tests -p test_postgres_material_requests.py -v
           "$RUNNER_TEMP/crm-postgres/bin/python" -B -m unittest discover -s tests -p test_postgres_runtime_roles.py -v
+      - name: Verify Slice B migrations and feature modules with pytest
+        env:
+          CRM_TEST_ADMIN_DSN: postgresql://crm_test:***@127.0.0.1:${{ job.services.postgres.ports[5432] }}/crm_test
+          PYTHONPATH: tests
+        run: |
+          "$RUNNER_TEMP/crm-postgres/bin/python" -m pytest -q tests/test_postgres_migrations.py tests/test_postgres_boq.py tests/test_postgres_schedule.py tests/test_postgres_diary.py
       - name: Install isolated Chromium
         run: '"$RUNNER_TEMP/crm-postgres/bin/python" -m playwright install --with-deps chromium --only-shell'
       - name: Verify browser workflow over HTTP and PostgreSQL
@@ -54,5 +60,7 @@ jobs:
           "$RUNNER_TEMP/crm-postgres/bin/python" -B -m unittest discover -s tests -p test_postgres_dossiers.py -v
           "$RUNNER_TEMP/crm-postgres/bin/python" -B -m unittest discover -s tests -p test_postgres_project_files.py -v
           "$RUNNER_TEMP/crm-postgres/bin/python" -B -m unittest discover -s tests -p test_postgres_tasks.py -v
+          "$RUNNER_TEMP/crm-postgres/bin/python" -B -m unittest discover -s tests -p test_postgres_schedule_browser.py -v
+          "$RUNNER_TEMP/crm-postgres/bin/python" -B -m unittest discover -s tests -p test_postgres_diary_browser.py -v
           "$RUNNER_TEMP/crm-postgres/bin/python" -B -m unittest discover -s tests -p test_postgres_pool_503.py -v
           "$RUNNER_TEMP/crm-postgres/bin/python" -B -m unittest discover -s tests -p test_pilot_assets.py -v

@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tiến độ thi công · Công Trường CRM</title><link rel="stylesheet" href="/style.css"><script defer src="/schedule.js"></script></head>
+<body class="schedule"><header><strong>Công Trường CRM</strong><span class="tag">Môi trường giả lập</span></header><main>
+<div class="intro"><h1>Tiến độ thi công</h1><a href="/">Chọn dự án / Đề xuất mua vật tư</a></div>
+<p id="notice" role="status" aria-live="polite" hidden></p><button id="retry-project" type="button" hidden>Tải lại dự án</button>
+<section id="workspace" hidden><div class="card toolbar"><strong id="context"></strong><span id="account"></span></div>
+<section class="card schedule-card"><div class="row"><h2>Tiến độ dự án</h2><button id="reload" type="button">Tải bản mới nhất</button></div>
+<form id="revision-picker"><label>Phiên bản cần xem<input id="revision" type="number" min="1" step="1" required></label><button type="submit">Xem phiên bản</button></form>
+<p id="summary"></p><div id="schedule-plot" hidden>
+<div class="schedule-key"><span class="selected">Bản đang xem</span><span class="baseline">Kế hoạch gốc</span><span class="milestone">Mốc</span></div>
+<div id="timeline" aria-label="Khoảng thời gian của biểu đồ"></div>
+<div id="chart" aria-label="Biểu đồ tiến độ" role="list"></div>
+</div><p id="empty" hidden>Chưa có tiến độ. Quản lý có thể lập kế hoạch gốc.</p></section>
+<section class="card schedule-card"><form id="editor" hidden><h2 id="editor-title">Lập kế hoạch gốc</h2>
+<p id="editor-help"></p><div id="edit-rows"></div><button id="add-row" type="button">Thêm công việc hoặc mốc</button><button id="submit" class="primary" type="submit">Lưu tiến độ</button></form>
+<section id="conflict" class="recovery" hidden><h3>Tiến độ đã thay đổi</h3><p>Nội dung đang sửa được giữ lại. Tải bản mới nhất và kiểm tra trước khi tiếp tục.</p><button id="latest" type="button">Tải bản mới nhất</button></section>
+<section id="retry-panel" class="recovery" hidden><p>Chưa xác nhận được kết quả. Thử lại cùng lần gửi để tránh tạo phiên bản trùng.</p><button id="retry" type="button">Thử lại lần gửi</button></section>
+<section id="saved-panel" class="recovery saved" hidden><p>Đã lưu tiến độ. Tải lại để xem kết quả.</p><button id="refresh-saved" type="button">Tải tiến độ đã lưu</button></section></section>
+</section></main></body></html>

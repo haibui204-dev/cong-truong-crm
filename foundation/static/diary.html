@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nhật ký hiện trường · Công Trường CRM</title><link rel="stylesheet" href="/style.css"><script defer src="/diary.js"></script></head>
+<body class="diary"><header><strong>Công Trường CRM</strong><span class="tag">Môi trường giả lập</span></header><main>
+<div class="intro"><p class="overline">HIỆN TRƯỜNG / NHẬT KÝ</p><h1>Nhật ký hiện trường</h1><a href="/">Chọn dự án / Đề xuất mua vật tư</a></div>
+<p id="notice" role="status" aria-live="polite" hidden></p><button id="retry-project" type="button" hidden>Tải lại dự án</button>
+<section id="workspace" hidden><div class="card toolbar"><strong id="context"></strong><span id="account"></span></div>
+<div class="columns">
+<section class="card"><div class="row"><h2>Ngày đã ghi</h2><button id="reload" type="button">Tải lại</button></div>
+<p class="hint">Mỗi ngày gắn với một công việc đã lập tiến độ. Chỉ ghi trong khoảng ngày của kế hoạch đã ghim.</p>
+<ul id="days" aria-label="Danh sách ngày nhật ký"></ul>
+<button id="new" class="primary" type="button">Ghi ngày mới</button></section>
+<section class="card"><article id="day-view" hidden><div class="row"><h2 id="day-heading"></h2><span id="day-state" class="badge"></span></div>
+<p id="day-pins" class="hint"></p>
+<form id="revision-picker"><label>Xem bản sửa<input id="revision" type="number" min="1" step="1" required></label><button type="submit">Xem bản</button></form>
+<div id="day-content"></div>
+<h3>Lịch sử xử lý</h3><ol id="history"></ol>
+<section id="decision" class="recovery" hidden><h3 id="decision-title">Duyệt ngày</h3>
+<label id="decision-note-label">Ý kiến duyệt<textarea id="decision-note" maxlength="1000"></textarea></label>
+<div class="row"><button id="approve" class="primary" type="button">Duyệt ngày</button><button id="reopen" type="button">Mở lại để bổ sung</button></div></section>
+</article><p id="empty" hidden>Chưa có nhật ký. Chọn <strong>Ghi ngày mới</strong> để tạo bản nháp đầu tiên.</p></section>
+</div>
+<section class="card"><form id="editor" hidden><h2 id="editor-title">Ghi ngày mới</h2>
+<p id="editor-help" class="hint"></p>
+<div class="diary-fields">
+<label>Ngày làm việc (giờ Việt Nam)<input id="diary-date" type="date" required></label>
+<label>Công việc theo tiến độ<select id="schedule-item" required></select></label>
+<label>Tổ / đội thi công<input id="crew" type="text" maxlength="100" required></label>
+<label>Thời tiết<select id="weather"><option value="sunny">Nắng</option><option value="cloudy">Nhiều mây</option><option value="rain">Mưa</option><option value="storm">Mưa lớn / bão</option></select></label>
+<label>Nhiệt độ (°C, không bắt buộc)<input id="temperature" type="number" min="-10" max="60" step="1"></label>
+</div>
+<label>Công việc đã làm<textarea id="work-done" maxlength="2000" required></textarea></label>
+<label>Điều kiện thi công<textarea id="conditions" maxlength="500"></textarea></label>
+<fieldset><legend>Nhân công</legend><div id="labor-rows" class="repeat-rows"></div><button id="add-labor" type="button">Thêm tổ nhân công</button></fieldset>
+<fieldset><legend>Vật tư đã dùng</legend><div id="material-rows" class="repeat-rows"></div><button id="add-material" type="button">Thêm vật tư</button></fieldset>
+<div class="row"><button id="save" class="primary" type="submit">Lưu bản nháp</button><button id="submit" type="button">Trình duyệt</button></div>
+</form>
+<section id="conflict" class="recovery" hidden><h3>Nhật ký đã thay đổi</h3><p>Nội dung đang sửa được giữ lại. Tải bản mới nhất và kiểm tra trước khi tiếp tục.</p><button id="latest" type="button">Tải bản mới nhất</button></section>
+<section id="retry-panel" class="recovery" hidden><p>Chưa xác nhận được kết quả. Thử lại cùng lần gửi để tránh tạo bản trùng.</p><button id="retry" type="button">Thử lại lần gửi</button></section>
+<section id="saved-panel" class="recovery saved" hidden><p>Đã lưu nhật ký. Tải lại để xem kết quả.</p><button id="refresh-saved" type="button">Tải nhật ký đã lưu</button></section></section>
+</section></main></body></html>
