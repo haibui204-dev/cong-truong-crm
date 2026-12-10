@@ -11,7 +11,7 @@ from pathlib import Path
 from secrets import token_bytes, token_urlsafe
 from shutil import copyfile
 from tempfile import TemporaryDirectory
-from threading import Barrier
+from threading import Barrier, Thread
 from urllib.request import HTTPCookieProcessor, build_opener
 from uuid import uuid4
 
@@ -22,7 +22,8 @@ from foundation.diary import business_date
 from foundation.migrate import MIGRATIONS
 from foundation.runtime_roles import validate_runtime
 from foundation import schedule
-from postgres_fixture import PostgresFixture, historical_material, historical_snapshot
+from postgres_fixture import (PostgresFixture, SplitBodyPost, held_membership, historical_material,
+                              historical_snapshot, wait_until_blocked, wait_until_expired)
 from test_postgres_browser_app import BrowserFixture
 from test_postgres_processes import LoopbackProcessFixture
 
@@ -59,8 +60,9 @@ def diary_save(schedule_item_id, *, day="2026-12-02", base_revision=0, key=None,
                     dict(name="Thép D16", unit="kg", quantity="1250")])
 
 
-def decision(action, day, revision, key=None, **extra):
-    payload = dict(action=action, key=key or str(uuid4()), diary_date=day, revision=revision, **extra)
+def decision(action, day, revision, version=None, key=None, **extra):
+    payload = dict(action=action, key=key or str(uuid4()), diary_date=day, revision=revision,
+                   version=version, **extra)
     if action == "approve":
         payload.setdefault("note", None)
     return payload
@@ -165,7 +167,7 @@ class DiaryTests(LoopbackProcessFixture, BrowserFixture):
         member = self.user(self.author)
         draft = diary_save(item_id, day="2026-12-02")
         self.save(member, draft)
-        submitted = self.save(member, decision("submit", "2026-12-02", 1))
+        submitted = self.save(member, decision("submit", "2026-12-02", 1, 1))
         self.assertEqual((2, 1, "submitted"),
                          (submitted["version"], submitted["revision"], submitted["state"]))
         submitted = self.read(manager, "/2026-12-02")
@@ -173,16 +175,16 @@ class DiaryTests(LoopbackProcessFixture, BrowserFixture):
                                                          submitted["revision"]))
         self.assertEqual(409, self.send(member, diary_save(item_id, day="2026-12-02",
                                                            base_revision=1))[0])
-        self.assertEqual(403, self.send(member, decision("approve", "2026-12-02", 1))[0])
-        self.assertEqual(409, self.send(manager, decision("approve", "2026-12-02", 2))[0])
-        approved = self.save(manager, decision("approve", "2026-12-02", 1, note="Đã đối chiếu"))
+        self.assertEqual(403, self.send(member, decision("approve", "2026-12-02", 1, 2))[0])
+        self.assertEqual(409, self.send(manager, decision("approve", "2026-12-02", 2, 2))[0])
+        approved = self.save(manager, decision("approve", "2026-12-02", 1, 2, note="Đã đối chiếu"))
         self.assertEqual((3, 1, "approved"), (approved["version"], approved["revision"],
                                               approved["state"]))
         approved_read = self.read(member, "/2026-12-02")
         self.assertEqual(([], 1), (approved_read["actions"], approved_read["approved_revision"]))
-        self.assertEqual(403, self.send(member, decision("reopen", "2026-12-02", 1,
+        self.assertEqual(403, self.send(member, decision("reopen", "2026-12-02", 1, 3,
                                                          reason="Tự mở lại"))[0])
-        reopened = self.save(manager, decision("reopen", "2026-12-02", 1,
+        reopened = self.save(manager, decision("reopen", "2026-12-02", 1, 3,
                                                reason="Bổ sung nhân công buổi chiều"))
         self.assertEqual((4, 1, "reopened"), (reopened["version"], reopened["revision"],
                                               reopened["state"]))
@@ -197,9 +199,9 @@ class DiaryTests(LoopbackProcessFixture, BrowserFixture):
             materials=[dict(name="Bê tông tươi", unit="m3", quantity="22.500")]))
         self.assertEqual((5, 2, "reopened"), (corrected["version"], corrected["revision"],
                                               corrected["state"]))
-        self.assertEqual(409, self.send(manager, decision("approve", "2026-12-02", 1))[0])
-        self.save(member, decision("submit", "2026-12-02", 2))
-        final = self.save(manager, decision("approve", "2026-12-02", 2, note="Duyệt bản sửa"))
+        self.assertEqual(409, self.send(manager, decision("approve", "2026-12-02", 1, 5))[0])
+        self.save(member, decision("submit", "2026-12-02", 2, 5))
+        final = self.save(manager, decision("approve", "2026-12-02", 2, 6, note="Duyệt bản sửa"))
         self.assertEqual((7, 2, "approved"), (final["version"], final["revision"], final["state"]))
         original = self.read(member, "/2026-12-02?revision=1")
         self.assertEqual((1, "Tổ móng A", "Đổ bê tông móng trục A", 2),
@@ -310,12 +312,12 @@ class DiaryTests(LoopbackProcessFixture, BrowserFixture):
                 self.assertEqual(400, status, error)
                 self.assertTrue(error["message"])
         self.assertEqual([], self.read(member)["items"])
-        for query, expected in (({"action": "submit", "key": str(uuid4()),
+        for query, expected in (({"action": "submit", "key": str(uuid4()), "version": 1,
                                   "diary_date": "2026-12-02", "revision": 1, "extra": 1}, 400),
-                                ({"action": "approve", "key": str(uuid4()),
+                                ({"action": "approve", "key": str(uuid4()), "version": 1,
                                   "diary_date": "2026-12-02", "revision": 1}, 400),
-                                ({"action": "reopen", "key": str(uuid4()), "diary_date": "2026-12-02",
-                                  "revision": 1}, 400),
+                                ({"action": "reopen", "key": str(uuid4()), "version": 1,
+                                  "diary_date": "2026-12-02", "revision": 1}, 400),
                                 ({"action": "delete", "key": str(uuid4()),
                                   "diary_date": "2026-12-02"}, 400),
                                 (dict(base, base_revision=5), 404)):
@@ -432,24 +434,24 @@ class DiaryTests(LoopbackProcessFixture, BrowserFixture):
         self.assertEqual(404, self.send(self.user(self.outsider), draft)[0])
         self.assertEqual(403, self.send(manager, diary_save(item_id, day="2026-12-02",
                                                             base_revision=1))[0])
-        self.assertEqual(403, self.send(manager, decision("submit", "2026-12-02", 1))[0])
-        self.assertEqual(403, self.send(member, decision("approve", "2026-12-02", 1))[0])
-        self.assertEqual(403, self.send(member, decision("reopen", "2026-12-02", 1,
+        self.assertEqual(403, self.send(manager, decision("submit", "2026-12-02", 1, 1))[0])
+        self.assertEqual(403, self.send(member, decision("approve", "2026-12-02", 1, 1))[0])
+        self.assertEqual(403, self.send(member, decision("reopen", "2026-12-02", 1, 1,
                                                          reason="Không có quyền"))[0])
         self.assertEqual(403, self.send(manager, draft, origin="https://example.invalid")[0])
         self.assertEqual(403, self.send(manager, draft,
                                         headers={"X-CRM-Account": str(self.author["account"])})[0])
-        self.save(member, decision("submit", "2026-12-02", 1))
-        self.save(manager, decision("approve", "2026-12-02", 1))
+        self.save(member, decision("submit", "2026-12-02", 1, 1))
+        self.save(manager, decision("approve", "2026-12-02", 1, 2))
         self.assertEqual(1, self.read(member, "/2026-12-02")["revision"])
         self.db.execute("UPDATE project_members SET role='member' WHERE account_id=%s",
                         (self.manager["account"],))
-        self.assertEqual(403, self.send(manager, decision("reopen", "2026-12-02", 1,
+        self.assertEqual(403, self.send(manager, decision("reopen", "2026-12-02", 1, 3,
                                                           reason="Đã bị hạ quyền"))[0])
         self.db.execute("UPDATE project_members SET role='manager' WHERE account_id=%s",
                         (self.manager["account"],))
         self.assertEqual("reopened", self.save(manager, decision(
-            "reopen", "2026-12-02", 1, reason="Mở lại hợp lệ"))["state"])
+            "reopen", "2026-12-02", 1, 3, reason="Mở lại hợp lệ"))["state"])
         self.db.execute("UPDATE sandbox_credentials SET enabled=false WHERE account_id=%s",
                         (self.author["account"],))
         self.assertEqual(401, self.http(member, "GET", detail_path)[0])
@@ -461,6 +463,227 @@ class DiaryTests(LoopbackProcessFixture, BrowserFixture):
         self.assertEqual(404, self.http(member, "GET", detail_path)[0])
         self.assertEqual(404, self.send(member, diary_save(item_id, day="2026-12-03"))[0])
 
+    def test_historical_selection_is_read_only_and_decision_binds_displayed_revision(self):
+        manager, item_id = self.setup_work()
+        member = self.user(self.author)
+        self.save(member, diary_save(item_id, day="2026-12-02"))
+        self.save(member, decision("submit", "2026-12-02", 1, 1))
+        self.save(manager, decision("approve", "2026-12-02", 1, 2))
+        self.save(manager, decision("reopen", "2026-12-02", 1, 3, reason="Bổ sung bản hai"))
+        self.save(member, diary_save(item_id, day="2026-12-02", base_revision=1,
+                                     work_done="Bản hai đã bổ sung"))
+        self.save(member, decision("submit", "2026-12-02", 2, 5))
+
+        historical = self.read(manager, "/2026-12-02?revision=1")
+        self.assertEqual((1, 2, []), (historical["selected_revision"], historical["revision"],
+                                      historical["actions"]))
+        before = (self.db.execute("SELECT count(*) AS n FROM diary_events").fetchone()["n"],
+                  self.db.execute("""SELECT state, version, revision FROM diary_days
+                      WHERE diary_date='2026-12-02'""").fetchone())
+        for payload in (decision("approve", "2026-12-02", 1, 6),
+                        decision("reopen", "2026-12-02", 1, 6, reason="Sai bản đang xem"),
+                        decision("approve", "2026-12-02", 2, 5)):
+            with self.subTest(action=payload["action"], revision=payload["revision"],
+                              version=payload["version"]):
+                status, error = self.send(manager, payload)
+                self.assertEqual(409, status, error)
+                self.assertEqual(
+                    404, self.http(manager, "GET", self.path + "/commands/" + payload["key"])[0])
+        after = (self.db.execute("SELECT count(*) AS n FROM diary_events").fetchone()["n"],
+                 self.db.execute("""SELECT state, version, revision FROM diary_days
+                     WHERE diary_date='2026-12-02'""").fetchone())
+        self.assertEqual(before, after)
+        approved = self.save(manager, decision("approve", "2026-12-02", 2, 6, note="Duyệt bản hiện tại"))
+        self.assertEqual((7, 2, "approved"), (approved["version"], approved["revision"], approved["state"]))
+
+    def test_stale_decision_across_same_revision_reopen_resubmit_cycle_has_no_effect(self):
+        manager, item_id = self.setup_work()
+        member = self.user(self.author)
+        self.save(member, diary_save(item_id, day="2026-12-02"))
+        self.save(member, decision("submit", "2026-12-02", 1, 1))
+        stale = decision("approve", "2026-12-02", 1, 2, note="Duyệt bản đầu đã xem")
+        self.save(manager, decision("approve", "2026-12-02", 1, 2))
+        self.save(manager, decision("reopen", "2026-12-02", 1, 3, reason="Mở lại để bổ sung"))
+        # Same content revision 1 returns to submitted: (state, revision) repeats
+        # its earlier pair, but the monotonic workflow version has moved on.
+        self.save(member, decision("submit", "2026-12-02", 1, 4))
+        before = (self.db.execute("SELECT count(*) AS n FROM diary_events").fetchone()["n"],
+                  self.db.execute("""SELECT state, version, revision FROM diary_days
+                      WHERE diary_date='2026-12-02'""").fetchone())
+        status, error = self.send(manager, stale)
+        self.assertEqual(409, status, error)
+        self.assertEqual(404, self.http(manager, "GET", self.path + "/commands/" + stale["key"])[0])
+        after = (self.db.execute("SELECT count(*) AS n FROM diary_events").fetchone()["n"],
+                 self.db.execute("""SELECT state, version, revision FROM diary_days
+                     WHERE diary_date='2026-12-02'""").fetchone())
+        self.assertEqual(before, after)
+        self.assertEqual(("submitted", 5, 1), tuple(after[1][field] for field in
+                                                    ("state", "version", "revision")))
+        self.save(manager, decision("approve", "2026-12-02", 1, 5, note="Duyệt bản hiện tại"))
+
+    def test_committed_decision_replay_requires_current_authorization(self):
+        manager, item_id = self.setup_work()
+        member = self.user(self.author)
+        self.save(member, diary_save(item_id, day="2026-12-02"))
+        self.save(member, decision("submit", "2026-12-02", 1, 1))
+        key = str(uuid4())
+        approved = decision("approve", "2026-12-02", 1, 2, key=key, note="Đã đối chiếu")
+        receipt = self.save(manager, approved)
+        events = self.db.execute("SELECT count(*) AS n FROM diary_events").fetchone()["n"]
+        self.assertEqual(receipt, self.save(manager, approved))
+        self.assertEqual(events, self.db.execute("SELECT count(*) AS n FROM diary_events").fetchone()["n"])
+        self.save(manager, decision("reopen", "2026-12-02", 1, 3, reason="Mở lại sau duyệt"))
+        events = self.db.execute("SELECT count(*) AS n FROM diary_events").fetchone()["n"]
+        self.assertEqual(receipt, self.save(manager, approved))
+        self.assertEqual(events, self.db.execute("SELECT count(*) AS n FROM diary_events").fetchone()["n"])
+        self.db.execute("UPDATE project_members SET role='member' WHERE account_id=%s",
+                        (self.manager["account"],))
+        self.assertEqual(403, self.send(manager, approved)[0])
+        self.db.execute("UPDATE project_members SET role='manager' WHERE account_id=%s",
+                        (self.manager["account"],))
+        self.db.execute("DELETE FROM project_members WHERE account_id=%s",
+                        (self.manager["account"],))
+        denied = self.send(manager, approved)
+        self.assertEqual(404, denied[0], denied[1])
+        self.assertEqual(events, self.db.execute("SELECT count(*) AS n FROM diary_events").fetchone()["n"])
+
+    def test_split_body_logout_rotation_and_expiry_deny_before_save(self):
+        _, item_id = self.setup_work()
+        for mode in ("logout", "rotation", "expiry"):
+            with self.subTest(mode=mode):
+                member = self.user(self.author)
+                payload = diary_save(item_id, day="2026-12-02")
+                with SplitBodyPost(self.primary, self.path, payload, member) as request:
+                    if mode == "logout":
+                        self.assertEqual(200, self.http(member, "DELETE", "/api/session")[0])
+                    elif mode == "rotation":
+                        self.user(self.author)
+                    else:
+                        self.db.execute(
+                            "UPDATE sandbox_sessions SET expires_at=now() WHERE account_id=%s",
+                            (self.author["account"],))
+                    status, body = request.finish()
+                self.assertEqual(401, status, body)
+                self.assertEqual({"message": "Vui lòng đăng nhập bằng tài khoản thử nghiệm."}, body)
+                fresh = self.user(self.author)
+                self.assertEqual(404, self.http(
+                    fresh, "GET", self.path + "/commands/" + payload["key"])[0])
+                self.assertEqual(0, self.db.execute(
+                    "SELECT count(*) AS n FROM diary_days").fetchone()["n"])
+
+    def test_read_membership_wait_expiry_and_revocation_deny_without_content(self):
+        _, item_id = self.setup_work()
+        member = self.user(self.author)
+        self.save(member, diary_save(item_id, day="2026-12-02", work_done="Nội dung riêng tư"))
+        workspace, project, account = (self.author[field] for field in
+                                       ("workspace", "project", "account"))
+        for scenario, status in (("expiry", 401), ("revoked", 404)):
+            with self.subTest(scenario=scenario):
+                self.db.execute("UPDATE sandbox_credentials SET enabled=true WHERE account_id=%s",
+                                (account,))
+                self.db.execute("""INSERT INTO project_members VALUES (%s,%s,%s,'member')
+                    ON CONFLICT (workspace_id,project_id,account_id) DO UPDATE SET role='member'""",
+                                (workspace, project, account))
+                member = self.user(self.author)
+                if scenario == "expiry":
+                    self.db.execute("""UPDATE sandbox_sessions
+                        SET expires_at=clock_timestamp()+make_interval(secs=>2)
+                        WHERE account_id=%s""", (account,))
+                outcome = {}
+
+                def run():
+                    try:
+                        outcome["status"], outcome["body"] = self.http(
+                            member, "GET", self.path + "/2026-12-02")
+                    except Exception as error:  # noqa: BLE001 - captured for assertion
+                        outcome["error"] = error
+
+                with held_membership(self.fixture, workspace, project, account) as blocker:
+                    worker = Thread(target=run, daemon=True)
+                    worker.start()
+                    wait_until_blocked(self.db, blocker.info.backend_pid,
+                                       "diary read never blocked on the held membership lock")
+                    if scenario == "expiry":
+                        wait_until_expired(self.db, account)
+                    else:
+                        blocker.execute("""DELETE FROM project_members
+                            WHERE workspace_id=%s AND project_id=%s AND account_id=%s""",
+                                        (workspace, project, account))
+                    blocker.execute("COMMIT")
+                    worker.join(timeout=8)
+                self.assertNotIn("error", outcome, str(outcome.get("error")))
+                self.assertEqual(status, outcome["status"], outcome.get("body"))
+                self.assertNotIn("Nội dung riêng tư",
+                                 json.dumps(outcome.get("body"), ensure_ascii=False))
+                self.assertEqual(1, self.db.execute(
+                    "SELECT count(*) AS n FROM diary_days").fetchone()["n"])
+
+    def test_decision_wait_on_project_lock_denies_without_event_or_receipt(self):
+        manager, item_id = self.setup_work()
+        member = self.user(self.author)
+        self.save(member, diary_save(item_id, day="2026-12-02"))
+        self.save(member, decision("submit", "2026-12-02", 1, 1))
+        workspace, project, account = (self.manager[field] for field in
+                                       ("workspace", "project", "account"))
+        for scenario in ("expiry", "disabled"):
+            with self.subTest(scenario=scenario):
+                self.db.execute("UPDATE sandbox_credentials SET enabled=true WHERE account_id=%s",
+                                (account,))
+                self.db.execute("""INSERT INTO project_members VALUES (%s,%s,%s,'manager')
+                    ON CONFLICT (workspace_id,project_id,account_id) DO UPDATE SET role='manager'""",
+                                (workspace, project, account))
+                manager = self.user(self.manager)
+                payload = decision("approve", "2026-12-02", 1, 2, note="Duyệt khi chờ khóa")
+                if scenario == "expiry":
+                    self.db.execute("""UPDATE sandbox_sessions
+                        SET expires_at=clock_timestamp()+make_interval(secs=>2)
+                        WHERE account_id=%s""", (account,))
+                outcome = {}
+
+                def run():
+                    try:
+                        outcome["status"], outcome["body"] = self.send(manager, payload)
+                    except Exception as error:  # noqa: BLE001 - captured for assertion
+                        outcome["error"] = error
+
+                blocker = self.fixture.migration()
+                blocker.execute("BEGIN")
+                try:
+                    blocker.execute(
+                        "SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || '/' || %s, 4709))",
+                        (f"{workspace}/{project}",))
+                    worker = Thread(target=run, daemon=True)
+                    worker.start()
+                    wait_until_blocked(self.db, blocker.info.backend_pid,
+                                       "diary decision never blocked on the held project lock")
+                    if scenario == "expiry":
+                        wait_until_expired(self.db, account)
+                    else:
+                        blocker.execute("UPDATE sandbox_credentials SET enabled=false WHERE account_id=%s",
+                                        (account,))
+                    blocker.execute("COMMIT")
+                    worker.join(timeout=8)
+                finally:
+                    try:
+                        blocker.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                self.assertNotIn("error", outcome, str(outcome.get("error")))
+                self.assertEqual(401, outcome["status"], outcome.get("body"))
+                stored = self.db.execute("""SELECT state, version, revision FROM diary_days
+                    WHERE diary_date='2026-12-02'""").fetchone()
+                self.assertEqual(("submitted", 2, 1), tuple(stored[field] for field in
+                                                            ("state", "version", "revision")))
+                self.assertEqual(2, self.db.execute(
+                    "SELECT count(*) AS n FROM diary_events").fetchone()["n"])
+                self.db.execute("UPDATE sandbox_credentials SET enabled=true WHERE account_id=%s",
+                                (account,))
+                self.db.execute("""INSERT INTO project_members VALUES (%s,%s,%s,'manager')
+                    ON CONFLICT (workspace_id,project_id,account_id) DO UPDATE SET role='manager'""",
+                                (workspace, project, account))
+                self.assertEqual(404, self.http(self.user(self.manager), "GET",
+                                                self.path + "/commands/" + payload["key"])[0])
+
     def test_database_seals_revisions_events_and_rejects_forged_transitions(self):
         manager = self.user(self.manager)
         version, ids = self.publish_boq(manager, boq_line("MONG"))
@@ -469,8 +692,8 @@ class DiaryTests(LoopbackProcessFixture, BrowserFixture):
         self.publish_schedule(manager, version, first, second)
         member = self.user(self.author)
         self.save(member, diary_save(first["id"], day="2026-12-02"))
-        self.save(member, decision("submit", "2026-12-02", 1))
-        self.save(manager, decision("approve", "2026-12-02", 1))
+        self.save(member, decision("submit", "2026-12-02", 1, 1))
+        self.save(manager, decision("approve", "2026-12-02", 1, 2))
         original = {table: self.db.execute(f"SELECT * FROM {table} ORDER BY 1,2,3").fetchall()
                     for table in ("diary_days", "diary_revisions", "diary_labor",
                                   "diary_materials", "diary_events")}
@@ -504,7 +727,7 @@ class DiaryTests(LoopbackProcessFixture, BrowserFixture):
         self.assertEqual((1, "approved"),
                          (self.read(member, "/2026-12-02")["revision"],
                           self.read(member, "/2026-12-02")["state"]))
-        self.save(manager, decision("reopen", "2026-12-02", 1, reason="Kiểm tra khóa"))
+        self.save(manager, decision("reopen", "2026-12-02", 1, 3, reason="Kiểm tra khóa"))
         day = (self.author["workspace"], self.author["project"], "2026-12-02")
         sealed = {table: self.db.execute(f"SELECT * FROM {table} ORDER BY 1,2,3").fetchall()
                   for table in ("diary_days", "diary_revisions", "diary_labor",
@@ -619,7 +842,7 @@ class DiaryTests(LoopbackProcessFixture, BrowserFixture):
         save = diary_save(item_id, day="2026-12-04", base_revision=0)
         self.save(member, save)
         revision = diary_save(item_id, day="2026-12-04", base_revision=1, work_done="Bản sửa")
-        submission = decision("submit", "2026-12-04", 1)
+        submission = decision("submit", "2026-12-04", 1, 1)
         outcomes = race(revision, submission, member, replica_client)
         statuses = sorted(status for status, _ in outcomes)
         self.assertEqual(409, statuses[1], outcomes)
@@ -729,9 +952,9 @@ class DiaryUpgradeTests(BrowserFixture):
         status, saved = self.http(author, "POST", path + "/diary", draft)
         self.assertEqual(201, status, saved)
         self.http(author, "POST", path + "/diary",
-                  decision("submit", "2026-12-02", 1, key=str(uuid4())))
+                  decision("submit", "2026-12-02", 1, 1, key=str(uuid4())))
         status, approved = self.http(manager, "POST", path + "/diary",
-                                     decision("approve", "2026-12-02", 1, note="Duyệt sau nâng cấp"))
+                                     decision("approve", "2026-12-02", 1, 2, note="Duyệt sau nâng cấp"))
         self.assertEqual((200, "approved", 1), (status, approved["state"], approved["revision"]))
         status, detail = self.http(author, "GET", path + "/diary/2026-12-02")
         self.assertEqual((200, "approved", str(work_id)),

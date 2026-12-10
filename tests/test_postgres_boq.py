@@ -11,7 +11,7 @@ from pathlib import Path
 from secrets import token_bytes, token_urlsafe
 from shutil import copyfile
 from tempfile import TemporaryDirectory
-from threading import Barrier
+from threading import Barrier, Thread
 import unittest
 from urllib.parse import urlencode
 from urllib.request import build_opener
@@ -26,7 +26,8 @@ from foundation.material_requests import command
 from foundation.migrate import MIGRATIONS
 from foundation.project_files import ObjectStore
 from foundation.runtime_roles import validate_runtime
-from postgres_fixture import PostgresFixture, historical_material, historical_snapshot
+from postgres_fixture import (PostgresFixture, SplitBodyPost, held_membership, historical_material,
+                              historical_snapshot, wait_until_blocked, wait_until_expired)
 from test_postgres_browser_app import BrowserFixture, VIEWPORTS
 
 
@@ -359,6 +360,134 @@ class BoqTests(BrowserFixture):
         self.assertEqual(404, self.send(manager, command, base=self.replica)[0])
         self.assertEqual([first], self.read(member)["items"])
 
+    def test_split_body_logout_rotation_and_expiry_deny_before_import_or_preview(self):
+        for kind in ("import", "preview"):
+            for mode in ("logout", "rotation", "expiry"):
+                with self.subTest(kind=kind, mode=mode):
+                    manager = self.user(self.manager)
+                    payload = batch(line("BODY")) if kind == "import" else dict(
+                        base_version=0, rows=[line("BODY")])
+                    url = self.path if kind == "import" else self.path + "/preview"
+                    with SplitBodyPost(self.primary, url, payload, manager) as request:
+                        if mode == "logout":
+                            self.assertEqual(200, self.http(manager, "DELETE", "/api/session")[0])
+                        elif mode == "rotation":
+                            self.user(self.manager)
+                        else:
+                            self.db.execute(
+                                "UPDATE sandbox_sessions SET expires_at=now() WHERE account_id=%s",
+                                (self.manager["account"],))
+                        status, body = request.finish()
+                    self.assertEqual(401, status, body)
+                    self.assertEqual({"message": "Vui lòng đăng nhập bằng tài khoản thử nghiệm."}, body)
+                    fresh = self.user(self.manager)
+                    if kind == "import":
+                        self.assertEqual(404, self.http(
+                            fresh, "GET", self.path + "/imports/" + payload["key"])[0])
+                    self.assertEqual(0, self.db.execute(
+                        "SELECT count(*) AS n FROM boq_baselines").fetchone()["n"])
+
+    def restore_manager_membership(self):
+        self.db.execute("UPDATE sandbox_credentials SET enabled=true WHERE account_id=%s",
+                        (self.manager["account"],))
+        self.db.execute("""INSERT INTO project_members VALUES (%s,%s,%s,'manager')
+            ON CONFLICT (workspace_id,project_id,account_id) DO UPDATE SET role='manager'""",
+                        (self.manager["workspace"], self.manager["project"], self.manager["account"]))
+
+    def wait_for_preview(self, manager, preview, blocker, action, message):
+        outcome = {}
+
+        def run():
+            try:
+                outcome["status"], outcome["body"] = self.http(
+                    manager, "POST", self.path + "/preview", preview)
+            except Exception as error:  # noqa: BLE001 - captured for assertion
+                outcome["error"] = error
+
+        worker = Thread(target=run, daemon=True)
+        worker.start()
+        wait_until_blocked(self.db, blocker.info.backend_pid, message)
+        action()
+        worker.join(timeout=8)
+        self.assertNotIn("error", outcome, str(outcome.get("error")))
+        return outcome
+
+    def test_preview_waits_for_membership_then_current_denial_returns_no_private_totals(self):
+        preview = dict(base_version=0, rows=[line("PRIV", quantity="2", rate="500")])
+        messages = {401: "Vui lòng đăng nhập bằng tài khoản thử nghiệm.",
+                    403: "Bạn không có quyền thực hiện thao tác này.",
+                    404: "Không tìm thấy hồ sơ hoặc dự án."}
+        for scenario, status in (("expiry", 401), ("disabled", 401), ("revoked", 404), ("demoted", 403)):
+            with self.subTest(scenario=scenario):
+                self.restore_manager_membership()
+                manager = self.user(self.manager)
+                workspace, project = self.manager["workspace"], self.manager["project"]
+                if scenario == "expiry":
+                    self.db.execute("""UPDATE sandbox_sessions
+                        SET expires_at=clock_timestamp()+make_interval(secs=>2)
+                        WHERE account_id=%s""", (self.manager["account"],))
+                with held_membership(self.fixture, workspace, project, self.manager["account"]) as blocker:
+                    def change(blocker=blocker, scenario=scenario):
+                        if scenario == "expiry":
+                            wait_until_expired(self.db, self.manager["account"])
+                        elif scenario == "disabled":
+                            blocker.execute("UPDATE sandbox_credentials SET enabled=false WHERE account_id=%s",
+                                            (self.manager["account"],))
+                        elif scenario == "revoked":
+                            blocker.execute("""DELETE FROM project_members
+                                WHERE workspace_id=%s AND project_id=%s AND account_id=%s""",
+                                            (workspace, project, self.manager["account"]))
+                        else:
+                            blocker.execute("""UPDATE project_members SET role='member'
+                                WHERE workspace_id=%s AND project_id=%s AND account_id=%s""",
+                                            (workspace, project, self.manager["account"]))
+                        blocker.execute("COMMIT")
+
+                    outcome = self.wait_for_preview(manager, preview, blocker, change,
+                                                    "preview never blocked on the held membership lock")
+                self.assertEqual(status, outcome["status"], outcome.get("body"))
+                self.assertEqual({"message": messages[status]}, outcome["body"])
+                rendered = json.dumps(outcome["body"], ensure_ascii=False)
+                for field in ("total_vnd", "row_count", "base_version"):
+                    self.assertNotIn(field, rendered)
+                self.assertNotIn("1000", rendered)
+                self.assertEqual(0, self.db.execute(
+                    "SELECT count(*) AS n FROM boq_baselines").fetchone()["n"])
+
+    def test_status_and_history_wait_revocation_denies_without_receipt_or_rows(self):
+        manager = self.user(self.manager)
+        command = batch(line("RACE", quantity="2", rate="500"))
+        self.save(manager, command)
+        workspace, project = self.manager["workspace"], self.manager["project"]
+        endpoints = (f"/imports/{command['key']}", "")
+        for suffix in endpoints:
+            with self.subTest(suffix=suffix):
+                self.restore_manager_membership()
+                manager = self.user(self.manager)
+                outcome = {}
+
+                def run():
+                    try:
+                        outcome["status"], outcome["body"] = self.http(
+                            manager, "GET", self.path + suffix)
+                    except Exception as error:  # noqa: BLE001 - captured for assertion
+                        outcome["error"] = error
+
+                with held_membership(self.fixture, workspace, project, self.manager["account"]) as blocker:
+                    worker = Thread(target=run, daemon=True)
+                    worker.start()
+                    wait_until_blocked(self.db, blocker.info.backend_pid,
+                                       "read never blocked on the held membership lock")
+                    blocker.execute("""DELETE FROM project_members
+                        WHERE workspace_id=%s AND project_id=%s AND account_id=%s""",
+                                    (workspace, project, self.manager["account"]))
+                    blocker.execute("COMMIT")
+                    worker.join(timeout=8)
+                self.assertNotIn("error", outcome, str(outcome.get("error")))
+                self.assertEqual(404, outcome["status"], outcome.get("body"))
+                self.assertEqual({"message": "Không tìm thấy hồ sơ hoặc dự án."}, outcome["body"])
+                self.assertNotIn("total_vnd", json.dumps(outcome["body"], ensure_ascii=False))
+
     def open_boq(self, page, account, **options):
         self.browser_login(page, account, **options)
         page.locator("#open-boq").click()
@@ -456,7 +585,13 @@ class BoqTests(BrowserFixture):
         expect(manager.locator("#summary")).to_contain_text("90.500.000 VND")
         self.assertTrue(manager.evaluate("document.documentElement.scrollWidth <= innerWidth"))
 
-        member.locator("#reload").click()
+        member.evaluate("""async () => {
+            const reload = document.getElementById('reload');
+            reload.click();
+            // controls() disables every action synchronously while the
+            // reload is in flight; wait for that exact state to clear.
+            while (reload.disabled) await new Promise(resolve => setTimeout(resolve, 10));
+        }""")
         self.version_button(member, first_version).click()
         expect(member.locator("#rows")).to_contain_text(task_name)
         expect(member.locator("#summary")).to_contain_text("100.125.000 VND")

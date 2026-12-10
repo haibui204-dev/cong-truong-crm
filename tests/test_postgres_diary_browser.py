@@ -151,6 +151,48 @@ class DiaryBrowserTests(BrowserFixture):
             self.assertEqual(1, self.db.execute(
                 "SELECT count(*) AS n FROM diary_days WHERE diary_date='2026-12-02'").fetchone()['n'])
 
+    def test_historical_revision_hides_decision_controls_and_restores_only_at_current(self):
+        manager = self.user(self.manager)
+        member = self.user(self.author)
+        draft = dict(action="save", key=str(uuid4()), diary_date="2026-12-02", base_revision=0,
+                     schedule_item_id=self.work_item, crew="Tổ móng A", work_done="Bản một",
+                     weather="sunny", temperature_c=28, conditions_note=None,
+                     labor=[], materials=[])
+        self.assertEqual(201, self.http(member, "POST", self.path, draft)[0])
+        self.assertEqual(200, self.http(member, "POST", self.path, dict(
+            action="submit", key=str(uuid4()), diary_date="2026-12-02", revision=1, version=1))[0])
+        self.assertEqual(200, self.http(manager, "POST", self.path, dict(
+            action="approve", key=str(uuid4()), diary_date="2026-12-02", revision=1,
+            version=2, note="Duyệt bản một"))[0])
+        self.assertEqual(200, self.http(manager, "POST", self.path, dict(
+            action="reopen", key=str(uuid4()), diary_date="2026-12-02", revision=1,
+            version=3, reason="Bổ sung bản hai"))[0])
+        self.assertEqual(201, self.http(member, "POST", self.path,
+                                        draft | {"key": str(uuid4()), "base_revision": 1,
+                                                 "work_done": "Bản hai"})[0])
+        self.assertEqual(200, self.http(member, "POST", self.path, dict(
+            action="submit", key=str(uuid4()), diary_date="2026-12-02", revision=2,
+            version=5))[0])
+        with self.chromium() as browser, browser.new_context(viewport=VIEWPORTS[0]) as context:
+            page = context.new_page()
+            self.open_diary(page, self.manager)
+            page.locator("#days button").first.click()
+            expect(page.locator("#day-heading")).to_contain_text("bản 2")
+            expect(page.locator("#decision")).to_be_visible()
+            expect(page.locator("#approve")).to_be_visible()
+            page.locator("#revision").fill("1")
+            page.locator("#revision-picker button").click()
+            expect(page.locator("#day-heading")).to_contain_text("bản 1")
+            expect(page.locator("#decision")).to_be_hidden()
+            expect(page.locator("#approve")).to_be_hidden()
+            expect(page.locator("#reopen")).to_be_hidden()
+            expect(page.locator("#editor")).to_be_hidden()
+            page.locator("#revision").fill("2")
+            page.locator("#revision-picker button").click()
+            expect(page.locator("#day-heading")).to_contain_text("bản 2")
+            expect(page.locator("#decision")).to_be_visible()
+            expect(page.locator("#approve")).to_be_visible()
+
     def test_membership_revocation_clears_diary_workspace(self):
         with self.chromium() as browser, browser.new_context(viewport=VIEWPORTS[1]) as context:
             page = context.new_page()

@@ -219,7 +219,17 @@ def change(db, scope, record, *, preview=False, session_hash=None):
     project = (scope.workspace, scope.project)
     with db.transaction():
         if preview:
-            db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            # A preview is a read-only response, but it must authorize against
+            # the current session, credential and locked membership after any
+            # wait. READ COMMITTED takes a fresh snapshot per statement, so a
+            # credential-only disable or membership change committing while
+            # this transaction waits for the membership row is observed by the
+            # post-wait session/credential checks below. Do not take a
+            # REPEATABLE READ snapshot before _authorize: that stale snapshot
+            # would keep authorizing a disabled credential, and a concurrent
+            # membership update would surface as a serialization failure
+            # (generic 503) instead of a current-access denial.
+            db.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
         _authorize(db, scope, manager=True, session_hash=session_hash)
         if preview:
             # No row/write authority is granted by this path; revalidate with a

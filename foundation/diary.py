@@ -230,18 +230,22 @@ def change(db, scope, record, session_hash=None):
         raise MaterialError(400, "Invalid diary command")
     action = record.get("action")
     reason = None
+    expected_version = None
     if action == "save":
         data = _parse_save(record)
         day, revision = data["diary_date"], data["base_revision"]
     elif action == "submit":
-        if set(record) != {"action", "key", "diary_date", "revision"}:
+        if set(record) != {"action", "key", "diary_date", "revision", "version"}:
             raise MaterialError(400, "Invalid diary submit fields")
         day, revision = _date(record["diary_date"]), record["revision"]
+        expected_version = record["version"]
     elif action in ("approve", "reopen"):
-        expected = {"action", "key", "diary_date", "revision", "note" if action == "approve" else "reason"}
+        expected = {"action", "key", "diary_date", "revision", "version",
+                    "note" if action == "approve" else "reason"}
         if set(record) != expected:
             raise MaterialError(400, "Invalid diary decision fields")
         day, revision = _date(record["diary_date"]), record["revision"]
+        expected_version = record["version"]
         note = record["note" if action == "approve" else "reason"]
         if action == "approve" and note is not None:
             reason = _short(note, 1000)
@@ -251,6 +255,8 @@ def change(db, scope, record, session_hash=None):
         raise MaterialError(400, "Unknown diary action")
     if action != "save" and (type(revision) is not int or not 1 <= revision <= MAX_REVISION):
         raise MaterialError(400, "Invalid diary revision")
+    if action != "save" and (type(expected_version) is not int or not 1 <= expected_version <= MAX_REVISION):
+        raise MaterialError(400, "Invalid diary workflow version")
     key = identifier(record["key"])
     canonical = json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     fingerprint = sha256(canonical.encode("utf-8")).digest()
@@ -276,6 +282,16 @@ def change(db, scope, record, session_hash=None):
             # Revalidate with a fresh clock while keeping the session share
             # lock; denial rolls back everything in this transaction.
             _session(db, scope, session_hash)
+
+        if action != "save" and existing is not None and existing["version"] != expected_version:
+            # A decision prepared against an older workflow version must not
+            # act on state or content the actor did not review. This includes
+            # a same-revision reopen/resubmit cycle returning to the same
+            # (state, revision) pair: the workflow version has moved on, so a
+            # stale unused key is rejected with no event, receipt or change.
+            # Exact committed replay (same key and body) is handled above,
+            # after current authorization.
+            raise MaterialError(409, "Diary changed; reload before retry")
 
         if action == "save":
             if data["base_revision"] == 0:
@@ -453,10 +469,15 @@ def read(db, scope, day=None, revision=None, limit=50, after=None, session_hash=
         approved = db.execute("""SELECT max(revision) AS revision FROM diary_events
             WHERE workspace_id=%s AND project_id=%s AND diary_date=%s AND action='approve'""",
                               (*project, day)).fetchone()["revision"]
+        current_selected = selected == current["revision"]
         return {**result, **current,
                 "selected_revision": selected,
                 "approved_revision": approved,
-                "actions": _actions(role, current["state"], current["author_id"], scope.actor),
+                # A historical content view is read-only: never offer a
+                # decision whose payload would target the newer current
+                # revision/state the actor is not viewing.
+                "actions": _actions(role, current["state"], current["author_id"], scope.actor)
+                if current_selected else [],
                 "revision_detail": detail,
                 "labor": _rows(db, "diary_labor", project, day, selected),
                 "materials": _rows(db, "diary_materials", project, day, selected),

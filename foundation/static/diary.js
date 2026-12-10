@@ -36,7 +36,7 @@ function controls() {
   if (day) {
     $("diary-date").disabled=true; $("schedule-item").disabled=true;
   }
-  const decisions=day ? (day.actions||[]) : [];
+  const decisions=day && day.selected_revision===day.revision ? (day.actions||[]) : [];
   $("decision").hidden=!decisions.some(action=>action==="approve" || action==="reopen");
   $("approve").hidden=!decisions.includes("approve"); $("reopen").hidden=!decisions.includes("reopen");
   $("decision-note-label").firstChild.textContent=decisions.includes("approve") ? "Ý kiến duyệt" : "Lý do mở lại";
@@ -202,9 +202,11 @@ function savePayload() {
 }
 function decisionPayload(action) {
   const note=$("decision-note").value.trim();
+  if (day.selected_revision!==day.revision) throw new Error("Bản cũ chỉ để xem. Hãy chọn bản hiện tại trước khi quyết định.");
   if (action==="reopen" && !note) throw new Error("Hãy nhập lý do mở lại ngày đã duyệt.");
-  if (action==="reopen") return {action,key:crypto.randomUUID(),diary_date:day.diary_date,revision:day.revision,reason:note};
-  return {action,key:crypto.randomUUID(),diary_date:day.diary_date,revision:day.revision,note:note || null};
+  const target={diary_date:day.diary_date,revision:day.selected_revision,version:day.version};
+  if (action==="reopen") return {action,key:crypto.randomUUID(),...target,reason:note};
+  return {action,key:crypto.randomUUID(),...target,note:note || null};
 }
 async function send(record) {
   pending=record; controls();
@@ -248,7 +250,7 @@ $("add-labor").onclick=()=>{ if ($("labor-rows").children.length<10) $("labor-ro
 $("add-material").onclick=()=>{ if ($("material-rows").children.length<20) $("material-rows").append(entryRow("material")); controls(); };
 $("new").onclick=()=>run(async()=>{ const result=await loadScheduleItems(); newDay(); if (!scheduleItems.length) notice(result.current_revision ? "Chưa có công việc nào gắn BoQ trong tiến độ hiện tại." : "Hãy lập tiến độ có BoQ trước khi ghi nhật ký."); });
 $("editor").onsubmit=e=>{ e.preventDefault(); void run(()=>send(savePayload())); };
-$("submit").onclick=()=>run(()=>send({action:"submit",key:crypto.randomUUID(),diary_date:day.diary_date,revision:day.revision}));
+$("submit").onclick=()=>run(()=>send({action:"submit",key:crypto.randomUUID(),diary_date:day.diary_date,revision:day.selected_revision,version:day.version}));
 $("approve").onclick=()=>run(()=>send(decisionPayload("approve")));
 $("reopen").onclick=()=>run(()=>send(decisionPayload("reopen")));
 $("retry").onclick=()=>run(()=>send(pending));

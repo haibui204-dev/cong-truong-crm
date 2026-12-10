@@ -10,7 +10,7 @@ from pathlib import Path
 from secrets import token_bytes, token_urlsafe
 from shutil import copyfile
 from tempfile import TemporaryDirectory
-from threading import Barrier
+from threading import Barrier, Thread
 from urllib.request import HTTPCookieProcessor, build_opener
 from uuid import uuid4
 
@@ -19,7 +19,8 @@ from psycopg import errors
 from foundation.browser_app import App, password_verifier
 from foundation.migrate import MIGRATIONS
 from foundation.runtime_roles import validate_runtime
-from postgres_fixture import PostgresFixture, historical_material, historical_snapshot
+from postgres_fixture import (PostgresFixture, SplitBodyPost, held_membership, historical_material,
+                              historical_snapshot, wait_until_blocked, wait_until_expired)
 from test_postgres_browser_app import BrowserFixture
 from test_postgres_processes import LoopbackProcessFixture
 
@@ -234,6 +235,133 @@ class ScheduleTests(LoopbackProcessFixture, BrowserFixture):
         for path in endpoints:
             self.assertEqual(401, self.http(member, "GET", path, base=self.replica)[0])
         self.assertEqual(401, self.send(member, draft, base=self.replica)[0])
+
+    def restore_membership(self, role="manager"):
+        account = self.manager["account"]
+        self.db.execute("UPDATE sandbox_credentials SET enabled=true WHERE account_id=%s", (account,))
+        self.db.execute("""INSERT INTO project_members VALUES (%s,%s,%s,%s)
+            ON CONFLICT (workspace_id,project_id,account_id) DO UPDATE SET role=EXCLUDED.role""",
+                        (self.manager["workspace"], self.manager["project"], account, role))
+
+    def test_split_body_logout_rotation_and_expiry_deny_before_publish(self):
+        manager = self.user(self.manager)
+        version, _ = self.publish_boq(manager, boq_line("SPLIT"))
+        for mode in ("logout", "rotation", "expiry"):
+            with self.subTest(mode=mode):
+                manager = self.user(self.manager)
+                payload = baseline(version, item())
+                with SplitBodyPost(self.primary, self.path, payload, manager) as request:
+                    if mode == "logout":
+                        self.assertEqual(200, self.http(manager, "DELETE", "/api/session")[0])
+                    elif mode == "rotation":
+                        self.user(self.manager)
+                    else:
+                        self.db.execute(
+                            "UPDATE sandbox_sessions SET expires_at=now() WHERE account_id=%s",
+                            (self.manager["account"],))
+                    status, body = request.finish()
+                self.assertEqual(401, status, body)
+                self.assertEqual({"message": "Vui lòng đăng nhập bằng tài khoản thử nghiệm."}, body)
+                fresh = self.user(self.manager)
+                self.assertEqual(404, self.http(
+                    fresh, "GET", self.path + "/commands/" + payload["key"])[0])
+                self.assertEqual(0, self.db.execute(
+                    "SELECT count(*) AS n FROM schedule_revisions").fetchone()["n"])
+
+    def test_read_membership_wait_expiry_and_revocation_deny_without_schedule(self):
+        manager = self.user(self.manager)
+        version, _ = self.publish_boq(manager, boq_line("READ"))
+        self.save(manager, baseline(version, item(title="Công việc riêng tư")))
+        workspace, project, account = (self.manager[field] for field in
+                                       ("workspace", "project", "account"))
+        for scenario, status in (("expiry", 401), ("revoked", 404)):
+            with self.subTest(scenario=scenario):
+                self.restore_membership()
+                manager = self.user(self.manager)
+                if scenario == "expiry":
+                    self.db.execute("""UPDATE sandbox_sessions
+                        SET expires_at=clock_timestamp()+make_interval(secs=>2)
+                        WHERE account_id=%s""", (account,))
+                outcome = {}
+
+                def run():
+                    try:
+                        outcome["status"], outcome["body"] = self.http(manager, "GET", self.path)
+                    except Exception as error:  # noqa: BLE001 - captured for assertion
+                        outcome["error"] = error
+
+                with held_membership(self.fixture, workspace, project, account) as blocker:
+                    worker = Thread(target=run, daemon=True)
+                    worker.start()
+                    wait_until_blocked(self.db, blocker.info.backend_pid,
+                                       "schedule read never blocked on the held membership lock")
+                    if scenario == "expiry":
+                        wait_until_expired(self.db, account)
+                    else:
+                        blocker.execute("""DELETE FROM project_members
+                            WHERE workspace_id=%s AND project_id=%s AND account_id=%s""",
+                                        (workspace, project, account))
+                    blocker.execute("COMMIT")
+                    worker.join(timeout=8)
+                self.assertNotIn("error", outcome, str(outcome.get("error")))
+                self.assertEqual(status, outcome["status"], outcome.get("body"))
+                self.assertNotIn("Công việc riêng tư", json.dumps(outcome.get("body"), ensure_ascii=False))
+                self.assertEqual(1, self.db.execute(
+                    "SELECT count(*) AS n FROM schedule_revisions").fetchone()["n"])
+
+    def test_publish_wait_on_project_lock_denies_after_expiry_or_credential_disable(self):
+        manager = self.user(self.manager)
+        version, _ = self.publish_boq(manager, boq_line("WAIT"))
+        workspace, project, account = (self.manager[field] for field in
+                                       ("workspace", "project", "account"))
+        for scenario in ("expiry", "disabled"):
+            with self.subTest(scenario=scenario):
+                self.restore_membership()
+                manager = self.user(self.manager)
+                payload = baseline(version, item(title="Bản chờ khóa"))
+                if scenario == "expiry":
+                    self.db.execute("""UPDATE sandbox_sessions
+                        SET expires_at=clock_timestamp()+make_interval(secs=>2)
+                        WHERE account_id=%s""", (account,))
+                outcome = {}
+
+                def run():
+                    try:
+                        outcome["status"], outcome["body"] = self.send(manager, payload)
+                    except Exception as error:  # noqa: BLE001 - captured for assertion
+                        outcome["error"] = error
+
+                blocker = self.fixture.migration()
+                blocker.execute("BEGIN")
+                try:
+                    blocker.execute(
+                        "SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || '/' || %s, 4708))",
+                        (f"{workspace}/{project}",))
+                    worker = Thread(target=run, daemon=True)
+                    worker.start()
+                    wait_until_blocked(self.db, blocker.info.backend_pid,
+                                       "schedule publish never blocked on the held project lock")
+                    if scenario == "expiry":
+                        wait_until_expired(self.db, account)
+                    else:
+                        blocker.execute("UPDATE sandbox_credentials SET enabled=false WHERE account_id=%s",
+                                        (account,))
+                    blocker.execute("COMMIT")
+                    worker.join(timeout=8)
+                finally:
+                    try:
+                        blocker.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                self.assertNotIn("error", outcome, str(outcome.get("error")))
+                self.assertEqual(401, outcome["status"], outcome.get("body"))
+                self.assertEqual({"message": "Vui lòng đăng nhập bằng tài khoản thử nghiệm."},
+                                 outcome.get("body"))
+                self.restore_membership()
+                self.assertEqual(404, self.http(self.user(self.manager), "GET",
+                                                f"{self.path}/commands/{payload['key']}")[0])
+                self.assertEqual(0, self.db.execute(
+                    "SELECT count(*) AS n FROM schedule_revisions").fetchone()["n"])
 
     def test_duplicate_and_competing_writes_across_replicas_produce_single_committed_revisions(self):
         manager = self.user(self.manager)
