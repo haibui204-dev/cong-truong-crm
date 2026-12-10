@@ -251,6 +251,18 @@ class QuantityTests(LoopbackProcessFixture, BrowserFixture):
         corrected = self.correct(manager, receipt["measurement_id"], 1, "3.00")[1]
         self.assertEqual(409, self.release(manager, receipt["measurement_id"],
                                            corrected["version"], diary_revision=2)[0])
+        # Zero is allowed as a correction, and negative netting is refused.
+        status, released_correction = self.release(manager, receipt["measurement_id"],
+                                                   corrected["version"])
+        self.assertEqual(201, status, released_correction)
+        status, zeroed = self.correct(manager, receipt["measurement_id"],
+                                      released_correction["version"], "0.000",
+                                      reason="Đối chiếu lại: hạng mục chưa thi công")
+        self.assertEqual(201, status, zeroed)
+        self.assertEqual(400, self.correct(manager, receipt["measurement_id"],
+                                           zeroed["version"], "-1.00")[0])
+        self.assertEqual(201, self.release(manager, receipt["measurement_id"], zeroed["version"])[0])
+        self.assertEqual({"MONG": "0.000"}, self.totals(member)[0])
 
         # Command status is bounded to the authenticated actor's own receipt.
         status, own_status = self.http(manager, "GET", self.quantities_path + "/commands/" + own["key"])
