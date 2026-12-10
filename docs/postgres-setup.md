@@ -7,6 +7,15 @@ dossiers, project files, work breakdown/BoQ, construction schedule, daily diary
 and installed-quantity measurements). It does not provision production, import
 real data or create a restore procedure.
 
+Row 10 progress warnings add no migration: `foundation/progress.py` is a
+read-only projection over those schedule, approved-diary, released-quantity and
+BoQ rows. It reports quantity progress only as `% khối lượng BoQ line`, with an
+explicit `no_data` state when a line has no released measurement (never an
+implied 0 or 100%), and flags scheduled items/milestones whose planned finish
+passed without positive completion evidence. The loopback preview serves it at
+`/progress?project=/api/workspaces/<workspace>/projects/<project>/materials`
+and `GET .../progress?as_of=YYYY-MM-DD&limit=…&after=…` (cursor-bounded).
+
 ## Requirements
 
 - PostgreSQL 17.

@@ -1,0 +1,322 @@
+"""Row 10 progress and delay warnings: planned versus actual, explicit no-data."""
+import json
+from urllib.request import urlopen
+from uuid import uuid4
+
+from foundation import progress
+from foundation.material_requests import MaterialError, Scope
+from test_postgres_browser_app import BrowserFixture
+
+
+def boq_line(code, *, unit="m3", quantity="10.125"):
+    return dict(code=code, parent_code="", name="Hạng mục " + code, unit=unit,
+                quantity=quantity, rate_vnd="1000")
+
+
+def schedule_item(title, *, kind="task", boq_id=None, start="2026-12-01", finish="2026-12-31"):
+    return dict(id=str(uuid4()), title=title, kind=kind, boq_item_id=boq_id,
+                predecessor_ids=[], start_on=start, finish_on=finish)
+
+
+class ProgressTests(BrowserFixture):
+    def setUp(self):
+        super().setUp()
+        self.project_path = self.path.removesuffix("/materials")
+        self.progress_path = self.project_path + "/progress"
+
+    # --- fixture helpers -------------------------------------------------
+    def publish_boq(self, manager, *rows, base_version=0):
+        status, receipt = self.http(manager, "POST", self.project_path + "/boq", dict(
+            key=str(uuid4()), base_version=base_version, rows=list(rows)))
+        self.assertEqual(201, status, receipt)
+        status, detail = self.http(manager, "GET",
+                                   f"{self.project_path}/boq/{receipt['version']}")
+        self.assertEqual(200, status, detail)
+        return receipt["version"], {row["code"]: row["id"] for row in detail["items"]}
+
+    def publish_schedule(self, manager, version, *items):
+        status, receipt = self.http(manager, "POST", self.project_path + "/schedule", dict(
+            key=str(uuid4()), base_revision=0, boq_version=version, items=list(items)))
+        self.assertEqual(201, status, receipt)
+        return receipt
+
+    def diary_day(self, member, item_id, day):
+        status, receipt = self.http(member, "POST", self.project_path + "/diary", dict(
+            action="save", key=str(uuid4()), diary_date=day, base_revision=0,
+            schedule_item_id=item_id, crew="Tổ móng A", work_done="Thi công hạng mục",
+            weather="sunny", temperature_c=28, conditions_note=None, labor=[], materials=[]))
+        self.assertEqual(201, status, receipt)
+        status, receipt = self.http(member, "POST", self.project_path + "/diary", dict(
+            action="submit", key=str(uuid4()), diary_date=day, revision=1, version=1))
+        self.assertEqual(200, status, receipt)
+        return receipt["version"]
+
+    def approved_day(self, member, manager, item_id, day):
+        version = self.diary_day(member, item_id, day)
+        status, receipt = self.http(manager, "POST", self.project_path + "/diary", dict(
+            action="approve", key=str(uuid4()), diary_date=day, revision=1, version=version,
+            note="Đã đối chiếu hiện trường"))
+        self.assertEqual(200, status, receipt)
+        return receipt
+
+    def record(self, member, day, quantity, unit="m3"):
+        return self.http(member, "POST", self.project_path + "/quantities", dict(
+            action="record", key=str(uuid4()), diary_date=day, diary_revision=1,
+            quantity=quantity, unit=unit, crew="Tổ móng A", location="Trục A",
+            evidence=["ảnh hiện trường"]))
+
+    def release(self, manager, measurement, version):
+        return self.http(manager, "POST", self.project_path + "/quantities", dict(
+            action="release", key=str(uuid4()), measurement_id=measurement,
+            expected_version=version, diary_revision=1, note=None))
+
+    def correct(self, manager, measurement, version, quantity, reason="Sửa khối lượng"):
+        return self.http(manager, "POST", self.project_path + "/quantities", dict(
+            action="correct", key=str(uuid4()), measurement_id=measurement,
+            expected_version=version, quantity=quantity,
+            evidence=["biên bản đối chiếu"], reason=reason))
+
+    def released_quantity(self, member, manager, item_id, day, quantity, unit="m3"):
+        self.approved_day(member, manager, item_id, day)
+        status, receipt = self.record(member, day, quantity, unit)
+        self.assertEqual(201, status, receipt)
+        status, released = self.release(manager, receipt["measurement_id"], 1)
+        self.assertEqual(201, status, released)
+        return released
+
+    def progress(self, caller, query=""):
+        status, result = self.http(caller, "GET",
+                                   self.progress_path + (("?" + query) if query else ""))
+        self.assertEqual(200, status, result)
+        return result
+
+    @staticmethod
+    def by_title(result):
+        return {item["title"]: item for item in result["items"]}
+
+    def build_fixture(self):
+        """Six scheduled items: partial, complete, no-data, milestone, unlinked, future."""
+        manager, member = self.user(self.manager), self.user(self.author)
+        version, ids = self.publish_boq(
+            manager, boq_line("MONG"), boq_line("THEP", unit="kg", quantity="1000"),
+            boq_line("SON", unit="m2", quantity="5.000"))
+        items = [
+            schedule_item("Đổ bê tông móng", boq_id=ids["MONG"],
+                          start="2026-12-01", finish="2026-12-05"),
+            schedule_item("Gia công thép", boq_id=ids["THEP"],
+                          start="2026-12-01", finish="2026-12-05"),
+            schedule_item("Sơn hoàn thiện", boq_id=ids["SON"],
+                          start="2026-12-01", finish="2026-12-05"),
+            schedule_item("Mốc bàn giao móng", kind="milestone",
+                          start="2026-12-04", finish="2026-12-04"),
+            schedule_item("Thi công tường", start="2026-12-01", finish="2026-12-02"),
+            schedule_item("Công tác mái", start="2026-12-15", finish="2026-12-20"),
+        ]
+        self.publish_schedule(manager, version, *items)
+        self.released_quantity(member, manager, items[0]["id"], "2026-12-02", "4.00")
+        self.released_quantity(member, manager, items[1]["id"], "2026-12-03", "1000", unit="kg")
+        return manager, member, version, items
+
+    # --- row 10 fixture --------------------------------------------------
+    def test_planned_versus_actual_fixture_reasons_and_explicit_no_data(self):
+        manager, member, version, items = self.build_fixture()
+        result = self.progress(member, "as_of=2026-12-10&limit=100")
+        self.assertEqual(6, len(result["items"]))
+        self.assertEqual({"quantity": "% khối lượng BoQ line",
+                          "activity": "Ngày có nhật ký được duyệt"}, result["labels"])
+        self.assertEqual(("2026-12-10", 1, version),
+                         (result["as_of"], result["schedule_revision"], result["boq_version"]))
+        # Quantity progress must never be labelled as a work-item percentage.
+        self.assertNotIn("% công việc", json.dumps(result, ensure_ascii=False))
+
+        rows = self.by_title(result)
+        mong = rows["Đổ bê tông móng"]
+        self.assertEqual(("reported", "10.125", "4.000", "m3", "39.5", "% khối lượng BoQ line"),
+                         (mong["quantity"]["state"], mong["quantity"]["line_quantity"],
+                          mong["quantity"]["installed_quantity"], mong["quantity"]["unit"],
+                          mong["quantity"]["progress_percent"], mong["quantity"]["label"]))
+        self.assertEqual(("unverified", ["insufficient_quantity"], True, 5),
+                         (mong["completion"], mong["delay"]["reasons"], mong["delay"]["delayed"],
+                          mong["delay"]["days_overdue"]))
+        self.assertEqual((1, "2026-12-02", "2026-12-02"),
+                         (mong["activity"]["approved_days"], mong["activity"]["first_on"],
+                          mong["activity"]["last_on"]))
+
+        thep = rows["Gia công thép"]
+        self.assertEqual(("1000.000", "100.0", "quantity", [], False),
+                         (thep["quantity"]["installed_quantity"], thep["quantity"]["progress_percent"],
+                          thep["completion"], thep["delay"]["reasons"], thep["delay"]["delayed"]))
+        self.assertFalse(thep["quantity"]["over_measured"])
+
+        # A measurable line with no released measurement is no_data: installed
+        # quantity and percent are null, never 0 and never 100%.
+        son = rows["Sơn hoàn thiện"]
+        self.assertEqual(("no_data", "5.000", None, None, "% khối lượng BoQ line"),
+                         (son["quantity"]["state"], son["quantity"]["line_quantity"],
+                          son["quantity"]["installed_quantity"], son["quantity"]["progress_percent"],
+                          son["quantity"]["label"]))
+        self.assertNotIn(son["quantity"]["installed_quantity"], ("0.000", "5.000"))
+        self.assertNotIn(son["quantity"]["progress_percent"], ("0.0", "100.0"))
+        self.assertEqual(["no_diary_activity", "insufficient_quantity"], son["delay"]["reasons"])
+        self.assertTrue(son["delay"]["delayed"])
+
+        milestone = rows["Mốc bàn giao móng"]
+        self.assertEqual(("milestone", ["milestone_overdue"], True, "unverified", "unlinked",
+                          None, None),
+                         (milestone["kind"], milestone["delay"]["reasons"],
+                          milestone["delay"]["delayed"], milestone["completion"],
+                          milestone["quantity"]["state"], milestone["quantity"]["label"],
+                          milestone["quantity"]["installed_quantity"]))
+
+        unlinked = rows["Thi công tường"]
+        self.assertEqual(("unlinked", ["no_diary_activity"], True),
+                         (unlinked["quantity"]["state"], unlinked["delay"]["reasons"],
+                          unlinked["delay"]["delayed"]))
+
+        # A planned finish in the future never fires the flag.
+        future = rows["Công tác mái"]
+        self.assertEqual((False, False, None, []),
+                         (future["delay"]["overdue"], future["delay"]["delayed"],
+                          future["delay"]["days_overdue"], future["delay"]["reasons"]))
+        self.assertEqual(["Đổ bê tông móng", "Sơn hoàn thiện", "Mốc bàn giao móng", "Thi công tường"],
+                         [item["title"] for item in result["delays"]])
+
+        # The planned finish date itself is still "due today"; the next day is late.
+        on_finish = self.by_title(self.progress(member, "as_of=2026-12-05&limit=100"))["Đổ bê tông móng"]
+        self.assertEqual((False, False, None),
+                         (on_finish["delay"]["overdue"], on_finish["delay"]["delayed"],
+                          on_finish["delay"]["days_overdue"]))
+        day_late = self.by_title(self.progress(member, "as_of=2026-12-06&limit=100"))["Đổ bê tông móng"]
+        self.assertEqual((True, True, 1),
+                         (day_late["delay"]["overdue"], day_late["delay"]["delayed"],
+                          day_late["delay"]["days_overdue"]))
+
+    def test_corrected_quantity_changes_progress_only_when_released(self):
+        manager, member = self.user(self.manager), self.user(self.author)
+        version, ids = self.publish_boq(manager, boq_line("MONG", quantity="10.125"))
+        item = schedule_item("Đổ bê tông móng", boq_id=ids["MONG"],
+                             start="2026-12-01", finish="2026-12-05")
+        self.publish_schedule(manager, version, item)
+        self.approved_day(member, manager, item["id"], "2026-12-02")
+
+        # A draft measurement is not progress: the row stays no_data, never 0%.
+        status, draft = self.record(member, "2026-12-02", "4.00")
+        self.assertEqual(201, status, draft)
+        row = self.by_title(self.progress(member, "as_of=2026-12-10"))["Đổ bê tông móng"]
+        self.assertEqual(("no_data", None, None),
+                         (row["quantity"]["state"], row["quantity"]["installed_quantity"],
+                          row["quantity"]["progress_percent"]))
+
+        status, released = self.release(manager, draft["measurement_id"], 1)
+        self.assertEqual(201, status, released)
+        row = self.by_title(self.progress(member, "as_of=2026-12-10"))["Đổ bê tông móng"]
+        self.assertEqual(("reported", "4.000", "39.5"),
+                         (row["quantity"]["state"], row["quantity"]["installed_quantity"],
+                          row["quantity"]["progress_percent"]))
+
+        # A pending correction does not change the released total until release.
+        status, corrected = self.correct(manager, draft["measurement_id"], 1, "3.00")
+        self.assertEqual(201, status, corrected)
+        self.assertEqual("4.000", self.by_title(self.progress(
+            member, "as_of=2026-12-10"))["Đổ bê tông móng"]["quantity"]["installed_quantity"])
+
+        status, correction = self.release(manager, draft["measurement_id"],
+                                          corrected["version"])
+        self.assertEqual(201, status, correction)
+        row = self.by_title(self.progress(member, "as_of=2026-12-10"))["Đổ bê tông móng"]
+        self.assertEqual(("3.000", "29.6", False, ["insufficient_quantity"]),
+                         (row["quantity"]["installed_quantity"], row["quantity"]["progress_percent"],
+                          row["quantity"]["over_measured"], row["delay"]["reasons"]))
+
+    def test_project_isolation_and_per_page_authorization(self):
+        manager, member, version, items = self.build_fixture()
+
+        # A second workspace/project has its own schedule; it never leaks across.
+        other_workspace, other_project = uuid4(), uuid4()
+        with self.fixture.owner.transaction():
+            self.fixture.owner.execute("INSERT INTO workspaces (id) VALUES (%s)", (other_workspace,))
+            self.fixture.owner.execute("INSERT INTO projects (workspace_id, id) VALUES (%s, %s)",
+                                       (other_workspace, other_project))
+            self.fixture.owner.execute("INSERT INTO project_members VALUES (%s, %s, %s, 'manager')",
+                                       (other_workspace, other_project, self.manager["account"]))
+        other = f"/api/workspaces/{other_workspace}/projects/{other_project}"
+        status, boq = self.http(manager, "POST", other + "/boq", dict(
+            key=str(uuid4()), base_version=0, rows=[boq_line("RIENG", quantity="2.000")]))
+        self.assertEqual(201, status, boq)
+        status, detail = self.http(manager, "GET", other + f"/boq/{boq['version']}")
+        self.assertEqual(200, status, detail)
+        status, other_schedule = self.http(manager, "POST", other + "/schedule", dict(
+            key=str(uuid4()), base_revision=0, boq_version=boq["version"],
+            items=[schedule_item("Hạng mục dự án khác", boq_id=detail["items"][0]["id"],
+                                 start="2026-12-01", finish="2026-12-05")]))
+        self.assertEqual(201, status, other_schedule)
+
+        status, foreign = self.http(manager, "GET", other + "/progress?as_of=2026-12-10")
+        self.assertEqual(200, status, foreign)
+        self.assertEqual(["Hạng mục dự án khác"], [row["title"] for row in foreign["items"]])
+        own = self.progress(member, "as_of=2026-12-10&limit=100")
+        self.assertEqual(6, len(own["items"]))
+        self.assertNotIn("Hạng mục dự án khác", [row["title"] for row in own["items"]])
+        self.assertNotIn("RIENG", [row["boq_code"] for row in own["items"]])
+
+        # An account outside the project is denied on page one and with a cursor.
+        outsider = self.user(self.outsider)
+        self.assertEqual(404, self.http(outsider, "GET",
+                                        self.progress_path + "?as_of=2026-12-10")[0])
+        first = self.progress(member, "as_of=2026-12-10&limit=2")
+        # The cursor is bound to its account, so the outsider's page is refused
+        # before any row is read (400 invalid cursor or 404 no membership).
+        self.assertIn(self.http(outsider, "GET", self.progress_path +
+                                f"?as_of=2026-12-10&limit=2&after={first['after']}")[0], (400, 404))
+        crossing = Scope(self.author["workspace"], self.author["project"], self.outsider["account"])
+        with self.fixture.runtime() as db:
+            with self.assertRaises(MaterialError) as denied:
+                progress.read(db, crossing, as_of=progress.as_of_date("2026-12-10"))
+            self.assertEqual(404, denied.exception.status, str(denied.exception))
+
+        # Authorization is rechecked on every page: a logout invalidates the next read.
+        self.assertEqual(200, self.http(member, "DELETE", "/api/session")[0])
+        self.assertEqual(401, self.http(member, "GET",
+                                        self.progress_path + "?as_of=2026-12-10")[0])
+
+    def test_bounded_pagination_cursor_integrity_and_validation(self):
+        manager, member, version, items = self.build_fixture()
+        first = self.progress(member, "as_of=2026-12-10&limit=2")
+        self.assertEqual([1, 2], [row["position"] for row in first["items"]])
+        self.assertIsNotNone(first["after"])
+        self.assertEqual(["Đổ bê tông móng"], [row["title"] for row in first["delays"]])
+        second = self.progress(member, f"as_of=2026-12-10&limit=2&after={first['after']}")
+        self.assertEqual([3, 4], [row["position"] for row in second["items"]])
+        self.assertEqual(["Sơn hoàn thiện", "Mốc bàn giao móng"],
+                         [row["title"] for row in second["delays"]])
+        third = self.progress(member, f"as_of=2026-12-10&limit=2&after={second['after']}")
+        self.assertEqual([5, 6], [row["position"] for row in third["items"]])
+        self.assertIsNone(third["after"])
+
+        # A cursor is bound to the project, account, cut-off, page size and selector.
+        for query in (f"as_of=2026-12-09&limit=2&after={first['after']}",
+                      f"as_of=2026-12-10&limit=3&after={first['after']}",
+                      f"as_of=2026-12-10&limit=2&after={first['after']}x"):
+            self.assertEqual(400, self.http(member, "GET", self.progress_path + "?" + query)[0],
+                             query)
+        for query in ("limit=0", "limit=101", "as_of=2026-13-01", "revision=0",
+                      "revision=99", "extra=1", "limit=2&limit=2"):
+            status, _ = self.http(member, "GET", self.progress_path + "?" + query)
+            self.assertIn(status, (400, 404), query)
+
+        # The minimal UI panel is served by the same app.
+        with urlopen(self.primary + "/progress", timeout=10) as response:
+            body = response.read()
+            self.assertEqual(200, response.status)
+        self.assertIn("Tiến độ thực tế".encode(), body)
+        self.assertIn(b"/progress.js", body)
+
+    def test_project_without_schedule_reports_no_rows(self):
+        member = self.user(self.author)
+        result = self.progress(member, "as_of=2026-12-10")
+        self.assertEqual((None, None, []),
+                         (result["schedule_revision"], result["boq_version"], result["items"]))
+        self.assertEqual([], result["delays"])
+        # A revision beyond the current one is unknown even before a plan exists.
+        self.assertEqual(404, self.http(member, "GET",
+                                        self.progress_path + "?revision=1")[0])

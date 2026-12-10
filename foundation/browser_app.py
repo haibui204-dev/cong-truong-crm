@@ -19,7 +19,7 @@ except ImportError:  # pragma: no cover - pool package always present in slice
     PoolTimeout = TooManyRequests = psycopg.OperationalError
 
 from .material_requests import MaterialError, Scope, _membership, _session, command, list_requests
-from . import boq, diary, dossiers, project_files, quantities, schedule, tasks
+from . import boq, diary, dossiers, progress, project_files, quantities, schedule, tasks
 from .runtime_roles import RuntimeRoleError, connect_runtime
 
 STATIC = Path(__file__).with_name("static")
@@ -33,6 +33,7 @@ BOQ = r"/api/workspaces/([^/]+)/projects/([^/]+)/boq(?:/(preview|imports/[^/]+|[
 SCHEDULE = r"/api/workspaces/([^/]+)/projects/([^/]+)/schedule(?:/(commands/[^/]+|[1-9][0-9]{0,9}))?"
 DIARY = r"/api/workspaces/([^/]+)/projects/([^/]+)/diary(?:/(commands/[^/]+|[0-9]{4}-[0-9]{2}-[0-9]{2}))?"
 QUANTITIES = r"/api/workspaces/([^/]+)/projects/([^/]+)/quantities(?:/(commands/[^/]+))?"
+PROGRESS = r"/api/workspaces/([^/]+)/projects/([^/]+)/progress"
 DOSSIERS = r"/api/workspaces/([^/]+)/projects/([^/]+)/dossiers(?:/([^/]+))?"
 DOSSIER_FILES = r"/api/workspaces/([^/]+)/projects/([^/]+)/dossiers/([^/]+)/revisions/([^/]+)/files(?:/([^/]+))?"
 MESSAGES = {
@@ -131,6 +132,7 @@ class App:
             asset = {"/boq":("boq.html","text/html"), "/boq.js":("boq.js","text/javascript"),
                      "/schedule":("schedule.html","text/html"), "/schedule.js":("schedule.js","text/javascript"),
                      "/diary":("diary.html","text/html"), "/diary.js":("diary.js","text/javascript"),
+                     "/progress":("progress.html","text/html"), "/progress.js":("progress.js","text/javascript"),
                      "/tasks":("tasks.html","text/html"), "/tasks.js":("tasks.js","text/javascript"),
                      "/dossiers":("dossiers.html","text/html"), "/dossiers.js":("dossiers.js","text/javascript"),
                      "/":("index.html","text/html"), "/app.js":("app.js","text/javascript"),
@@ -232,8 +234,9 @@ class App:
         schedule_match = re.fullmatch(SCHEDULE, path)
         diary_match = re.fullmatch(DIARY, path)
         quantity_match = re.fullmatch(QUANTITIES, path)
+        progress_match = re.fullmatch(PROGRESS, path)
         file_match = re.fullmatch(DOSSIER_FILES,path)
-        if query and path != "/api/projects" and not re.fullmatch(ROOT + r"(?:/[^/]+)?", path) and not re.fullmatch(TASKS,path) and not dossier_match and not boq_match and not diary_match and not quantity_match:
+        if query and path != "/api/projects" and not re.fullmatch(ROOT + r"(?:/[^/]+)?", path) and not re.fullmatch(TASKS,path) and not dossier_match and not boq_match and not diary_match and not quantity_match and not progress_match:
             raise MaterialError(400,"Unexpected query")
         dossier_record = None
         if dossier_match and method == "POST" and dossier_match[3] is None:
@@ -332,6 +335,10 @@ class App:
                 self.require_account(env, identity)
                 return self.quantity_api(db, identity, method, quantity_match, query,
                                          quantity_record, session_hash=self.token_hash(env))
+            elif progress_match:
+                self.require_account(env, identity)
+                return self.progress_api(db, identity, method, progress_match, query,
+                                         session_hash=self.token_hash(env))
             elif dossier_match or file_match:
                 self.require_account(env, identity)
                 if file_match:
@@ -593,6 +600,40 @@ class App:
                                      after=anchor, session_hash=session_hash)
             result["after"] = (self.cursor(binding, anchor=result["after"].to_bytes(4, "big"))
                                if result["after"] else None)
+        result.update(account_id=identity["id"], account_name=identity["display_name"])
+        return 200, result, []
+
+    def progress_api(self, db, identity, method, match, query, session_hash=None):
+        scope = Scope(uuid(match[1]), uuid(match[2]), identity["id"])
+        if method != "GET":
+            raise MaterialError(405, "Unsupported")
+        try:
+            fields = parse_qs(query, keep_blank_values=True, strict_parsing=True, max_num_fields=4)
+            size = fields.get("limit", ["50"])[0]
+            revision = fields.get("revision", [None])[0]
+            if (set(fields) - {"limit", "after", "as_of", "revision"}
+                    or any(len(value) != 1 for value in fields.values())
+                    or not re.fullmatch(r"[0-9]{1,3}", size) or not 1 <= int(size) <= progress.MAX_LIMIT
+                    or (revision is not None and not re.fullmatch(r"[1-9][0-9]{0,9}", revision))
+                    or ("as_of" in fields and not re.fullmatch(
+                        r"[0-9]{4}-[0-9]{2}-[0-9]{2}", fields["as_of"][0]))):
+                raise ValueError
+        except ValueError as error:
+            raise MaterialError(400, "Invalid progress page") from error
+        limit = int(size)
+        as_of = progress.as_of_date(fields["as_of"][0]) if "as_of" in fields else progress.business_today()
+        selected = int(revision) if revision is not None else None
+        # The cursor binds the exact project, account, revision, cut-off and page
+        # size; a cursor minted for another projection is refused.
+        binding = (f"progress/{scope.workspace}/{scope.project}/{scope.actor}/"
+                   f"{selected if selected is not None else 'current'}/{as_of}/{limit}/")
+        anchor = None
+        if "after" in fields:
+            anchor = int.from_bytes(self.cursor(binding, token=fields["after"][0], size=4), "big")
+        result = progress.read(db, scope, revision=selected, as_of=as_of, limit=limit,
+                               after=anchor, session_hash=session_hash)
+        result["after"] = (self.cursor(binding, anchor=result["after"].to_bytes(4, "big"))
+                           if result["after"] else None)
         result.update(account_id=identity["id"], account_name=identity["display_name"])
         return 200, result, []
 
