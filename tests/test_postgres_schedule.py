@@ -19,8 +19,9 @@ from psycopg import errors
 from foundation.browser_app import App, password_verifier
 from foundation.migrate import MIGRATIONS
 from foundation.runtime_roles import validate_runtime
-from postgres_fixture import (PostgresFixture, SplitBodyPost, held_membership, historical_material,
-                              historical_snapshot, wait_until_blocked, wait_until_expired)
+from postgres_fixture import (PostgresFixture, SplitBodyPost, app_body_read_post, held_membership,
+                              historical_material, historical_snapshot, session_token,
+                              wait_until_blocked, wait_until_expired)
 from test_postgres_browser_app import BrowserFixture
 from test_postgres_processes import LoopbackProcessFixture
 
@@ -362,6 +363,113 @@ class ScheduleTests(LoopbackProcessFixture, BrowserFixture):
                                                 f"{self.path}/commands/{payload['key']}")[0])
                 self.assertEqual(0, self.db.execute(
                     "SELECT count(*) AS n FROM schedule_revisions").fetchone()["n"])
+
+    def app(self):
+        return App(self.fixture.runtime_dsn, self.fixture.schema, "http://127.0.0.1:8765", token_bytes(32))
+
+    def test_app_body_read_logout_rotation_expiry_deny_before_publish(self):
+        manager = self.user(self.manager)
+        version, _ = self.publish_boq(manager, boq_line("APPBODY"))
+        app = self.app()
+        before = self.db.execute("SELECT count(*) AS n FROM schedule_revisions").fetchone()["n"]
+        for mode in ("logout", "rotation", "expiry"):
+            with self.subTest(mode=mode):
+                payload = baseline(version, item())
+                with session_token(self.fixture, self.manager["account"]) as token:
+                    def invalidate(mode=mode):
+                        if mode == "logout":
+                            self.db.execute("DELETE FROM sandbox_sessions WHERE account_id=%s",
+                                            (self.manager["account"],))
+                        elif mode == "rotation":
+                            self.db.execute("UPDATE sandbox_sessions SET token_hash=%s WHERE account_id=%s",
+                                            (sha256(token_bytes(32)).digest(), self.manager["account"]))
+                        else:
+                            self.db.execute("UPDATE sandbox_sessions SET expires_at=now()"
+                                            " WHERE account_id=%s", (self.manager["account"],))
+
+                    status, body, gate = app_body_read_post(app, self.path, payload, token, invalidate)
+                self.assertTrue(gate, "application never read the body; body-before-identity gate not exercised")
+                self.assertEqual(401, status, body)
+                self.assertEqual({"message": "Vui lòng đăng nhập bằng tài khoản thử nghiệm."}, body)
+                self.assertEqual(before, self.db.execute(
+                    "SELECT count(*) AS n FROM schedule_revisions").fetchone()["n"])
+                fresh = self.user(self.manager)
+                self.assertEqual(404, self.http(
+                    fresh, "GET", f"{self.path}/commands/{payload['key']}")[0])
+
+    def test_historical_and_receipt_reads_wait_then_deny_without_private_content(self):
+        manager = self.user(self.manager)
+        version, _ = self.publish_boq(manager, boq_line("WAITREAD"))
+        first = item(title="Công việc riêng tư")
+        self.save(manager, baseline(version, first))
+        second = dict(key=str(uuid4()), base_revision=1,
+                      items=[move(first, "2026-12-01", "2026-12-05")])
+        self.save(manager, second)
+        workspace, project, account = (self.manager[field] for field in
+                                       ("workspace", "project", "account"))
+        for suffix in ("/1", f"/commands/{second['key']}"):
+            with self.subTest(suffix=suffix):
+                self.restore_membership()
+                manager = self.user(self.manager)
+                outcome = {}
+
+                def run():
+                    try:
+                        outcome["status"], outcome["body"] = self.http(
+                            manager, "GET", self.path + suffix)
+                    except Exception as error:  # noqa: BLE001 - captured for assertion
+                        outcome["error"] = error
+
+                with held_membership(self.fixture, workspace, project, account) as blocker:
+                    worker = Thread(target=run, daemon=True)
+                    worker.start()
+                    wait_until_blocked(self.db, blocker.info.backend_pid,
+                                       "schedule read never blocked on the held membership lock")
+                    blocker.execute("""DELETE FROM project_members
+                        WHERE workspace_id=%s AND project_id=%s AND account_id=%s""",
+                                    (workspace, project, account))
+                    blocker.execute("COMMIT")
+                    worker.join(timeout=8)
+                self.assertNotIn("error", outcome, str(outcome.get("error")))
+                self.assertEqual(404, outcome["status"], outcome.get("body"))
+                self.assertEqual({"message": "Không tìm thấy hồ sơ hoặc dự án."}, outcome.get("body"))
+                rendered = json.dumps(outcome.get("body"), ensure_ascii=False)
+                for private in ("Công việc riêng tư", "items", "revision", "boq_version"):
+                    self.assertNotIn(private, rendered)
+        self.assertEqual(2, self.db.execute(
+            "SELECT count(*) AS n FROM schedule_revisions").fetchone()["n"])
+
+    def test_committed_replay_waits_for_current_access(self):
+        manager = self.user(self.manager)
+        version, _ = self.publish_boq(manager, boq_line("REPLAY"))
+        command = baseline(version, item())
+        receipt = self.save(manager, command)
+        workspace, project, account = (self.manager[field] for field in
+                                       ("workspace", "project", "account"))
+        outcome = {}
+
+        def run():
+            try:
+                outcome["status"], outcome["body"] = self.send(manager, command)
+            except Exception as error:  # noqa: BLE001 - captured for assertion
+                outcome["error"] = error
+
+        with held_membership(self.fixture, workspace, project, account) as blocker:
+            worker = Thread(target=run, daemon=True)
+            worker.start()
+            wait_until_blocked(self.db, blocker.info.backend_pid,
+                               "schedule replay never blocked on the held membership lock")
+            blocker.execute("""UPDATE project_members SET role='member'
+                WHERE workspace_id=%s AND project_id=%s AND account_id=%s""",
+                            (workspace, project, account))
+            blocker.execute("COMMIT")
+            worker.join(timeout=8)
+        self.assertNotIn("error", outcome, str(outcome.get("error")))
+        self.assertEqual(403, outcome["status"], outcome.get("body"))
+        self.assertEqual({"message": "Bạn không có quyền thực hiện thao tác này."}, outcome.get("body"))
+        self.assertEqual(1, self.db.execute("SELECT count(*) AS n FROM schedule_revisions").fetchone()["n"])
+        self.restore_membership()
+        self.assertEqual(receipt, self.read(self.user(self.manager), f"/commands/{command['key']}"))
 
     def test_duplicate_and_competing_writes_across_replicas_produce_single_committed_revisions(self):
         manager = self.user(self.manager)

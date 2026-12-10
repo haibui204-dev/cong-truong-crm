@@ -170,11 +170,38 @@ def _known_items(db, project, rows):
         WHERE workspace_id=%s AND project_id=%s AND code=ANY(%s)""",
                           (*project, [row.code for row in rows])).fetchall()
     by_code = {row["code"]: row for row in existing}
+    _check_known_units(by_code, rows)
+    return by_code
+
+
+def _check_known_units(by_code, rows):
     errors = [(row.position, "unit", "unit_changed") for row in rows
               if row.code in by_code and by_code[row.code]["unit"] != row.unit]
     if errors:
         raise RowErrors(errors)
-    return by_code
+
+
+def _preview_inputs(db, project, rows):
+    """Read the accepted base version and known item units from one snapshot.
+
+    A preview reads two domain inputs: the latest baseline version and the
+    units already fixed for known item codes. In READ COMMITTED each statement
+    takes a fresh snapshot, so two separate reads could straddle a concurrent
+    same-project import and validate units of items absent from the base
+    version the preview accepted (a spurious unit_changed). One statement
+    returns both inputs; callers still compare the base version before
+    reporting unit errors.
+    """
+    latest = db.execute("""WITH latest AS (
+            SELECT version FROM boq_baselines
+            WHERE workspace_id=%s AND project_id=%s ORDER BY version DESC LIMIT 1)
+        SELECT COALESCE(l.version, 0) AS latest, w.code, w.id, w.unit
+        FROM (VALUES (1)) AS one(x)
+        LEFT JOIN latest l ON true
+        LEFT JOIN boq_work_items w
+          ON w.workspace_id=%s AND w.project_id=%s AND w.code=ANY(%s)""",
+                        (*project, *project, [row.code for row in rows])).fetchall()
+    return latest[0]["latest"], {row["code"]: row for row in latest if row["code"] is not None}
 
 
 def _store(db, scope, project, key, fingerprint, base_version, rows, known, total):
@@ -238,9 +265,10 @@ def change(db, scope, record, *, preview=False, session_hash=None):
                 _session(db, scope, session_hash)
             if errors:
                 raise RowErrors(errors)
-            if _latest(db, project) != base_version or base_version == MAX_VERSION:
+            latest, known = _preview_inputs(db, project, rows)
+            if latest != base_version or base_version == MAX_VERSION:
                 raise MaterialError(409, "BoQ baseline changed")
-            known = _known_items(db, project, rows)
+            _check_known_units(known, rows)
             total = sum(row.amount_vnd for row in rows)
             return {"base_version": base_version, "row_count": len(rows), "total_vnd": str(total)}
         if key is not None:

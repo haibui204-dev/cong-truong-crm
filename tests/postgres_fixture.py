@@ -2,6 +2,7 @@
 from contextlib import ExitStack, closing, contextmanager
 from hashlib import sha256
 from http.client import HTTPConnection
+import io
 import json
 import os
 from secrets import token_urlsafe
@@ -81,14 +82,14 @@ class PostgresFixture:
         return connection
 
 
-def wait_until_blocked(admin, blocker_pid, message="request never blocked on the held lock"):
+def wait_until_blocked(admin, blocker_pid, message="request never blocked on the held lock", count=1):
     """Poll PostgreSQL's real wait graph instead of guessing with a sleep."""
     deadline = monotonic() + 5
     while True:
         waiting = admin.execute(
             "SELECT pid FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid))",
             (blocker_pid,)).fetchall()
-        if waiting:
+        if len(waiting) >= count:
             return waiting
         if monotonic() > deadline:
             raise AssertionError(message)
@@ -106,6 +107,62 @@ def wait_until_expired(admin, account, message="session did not reach its expiry
         if monotonic() > deadline:
             raise AssertionError(message)
         sleep(0.01)
+
+
+@contextmanager
+def session_token(fixture, account):
+    """Create the account's only valid session and yield its raw cookie token."""
+    token = token_urlsafe(32)
+    fixture.owner.execute(
+        "INSERT INTO sandbox_sessions VALUES (%s,%s,clock_timestamp()+make_interval(secs=>3600))"
+        " ON CONFLICT (account_id) DO UPDATE SET token_hash=EXCLUDED.token_hash,"
+        " expires_at=EXCLUDED.expires_at",
+        (account, sha256(token.encode()).digest()))
+    yield token
+
+
+def app_body_read_post(app, path, payload, token, invalidate):
+    """POST straight into the WSGI app and invalidate on the body read.
+
+    Waitress buffers the whole request body before dispatching WSGI, so a TCP
+    split-body request only proves invalidation during network buffering. This
+    gate proves the application itself read the body (the documented
+    body-before-identity ordering) before the independent invalidation commits.
+    Returns (status, decoded JSON, gate_reached).
+    """
+    raw = json.dumps(payload).encode()
+    inner = io.BytesIO(raw)
+    armed = {"done": False}
+
+    class InvalidatingReader:
+        def read(self, size=-1):
+            if not armed["done"]:
+                armed["done"] = True
+                invalidate()
+            return inner.read(size)
+
+    env = {
+        "REQUEST_METHOD": "POST",
+        "PATH_INFO": path,
+        "QUERY_STRING": "",
+        "HTTP_HOST": app.host,
+        "HTTP_ORIGIN": app.origin,
+        "CONTENT_TYPE": "application/json",
+        "CONTENT_LENGTH": str(len(raw)),
+        "HTTP_COOKIE": f"crm_sandbox={token}",
+        "wsgi.input": InvalidatingReader(),
+    }
+    captured = {}
+
+    def respond(status, headers):
+        captured["status"] = status
+
+    body = b"".join(app(env, respond))
+    try:
+        data = json.loads(body.decode())
+    except ValueError:
+        data = None
+    return int(captured["status"].split()[0]), data, armed["done"]
 
 
 @contextmanager

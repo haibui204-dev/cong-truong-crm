@@ -22,8 +22,9 @@ from foundation.diary import business_date
 from foundation.migrate import MIGRATIONS
 from foundation.runtime_roles import validate_runtime
 from foundation import schedule
-from postgres_fixture import (PostgresFixture, SplitBodyPost, held_membership, historical_material,
-                              historical_snapshot, wait_until_blocked, wait_until_expired)
+from postgres_fixture import (PostgresFixture, SplitBodyPost, app_body_read_post, held_membership,
+                              historical_material, historical_snapshot, session_token,
+                              wait_until_blocked, wait_until_expired)
 from test_postgres_browser_app import BrowserFixture
 from test_postgres_processes import LoopbackProcessFixture
 
@@ -570,6 +571,133 @@ class DiaryTests(LoopbackProcessFixture, BrowserFixture):
                     fresh, "GET", self.path + "/commands/" + payload["key"])[0])
                 self.assertEqual(0, self.db.execute(
                     "SELECT count(*) AS n FROM diary_days").fetchone()["n"])
+
+    def app(self):
+        return App(self.fixture.runtime_dsn, self.fixture.schema, "http://127.0.0.1:8765", token_bytes(32))
+
+    def test_app_body_read_logout_rotation_expiry_deny_before_save_or_decision(self):
+        manager, item_id = self.setup_work()
+        member = self.user(self.author)
+        self.save(member, diary_save(item_id, day="2026-12-02"))
+        self.save(member, decision("submit", "2026-12-02", 1, 1))
+        app = self.app()
+        before_events = self.db.execute("SELECT count(*) AS n FROM diary_events").fetchone()["n"]
+        for kind, account in (("save", self.author), ("decision", self.manager)):
+            for mode in ("logout", "rotation", "expiry"):
+                with self.subTest(kind=kind, mode=mode):
+                    payload = (diary_save(item_id, day="2026-12-03") if kind == "save" else
+                               decision("approve", "2026-12-02", 1, 2, note="Đọc thân yêu cầu"))
+                    with session_token(self.fixture, account["account"]) as token:
+                        def invalidate(mode=mode, account=account):
+                            if mode == "logout":
+                                self.db.execute("DELETE FROM sandbox_sessions WHERE account_id=%s",
+                                                (account["account"],))
+                            elif mode == "rotation":
+                                self.db.execute("UPDATE sandbox_sessions SET token_hash=%s WHERE account_id=%s",
+                                                (sha256(token_bytes(32)).digest(), account["account"]))
+                            else:
+                                self.db.execute("UPDATE sandbox_sessions SET expires_at=now()"
+                                                " WHERE account_id=%s", (account["account"],))
+
+                        status, body, gate = app_body_read_post(app, self.path, payload, token, invalidate)
+                    self.assertTrue(gate, "application never read the body; body-before-identity gate not exercised")
+                    self.assertEqual(401, status, body)
+                    self.assertEqual({"message": "Vui lòng đăng nhập bằng tài khoản thử nghiệm."}, body)
+                    self.assertEqual(before_events, self.db.execute(
+                        "SELECT count(*) AS n FROM diary_events").fetchone()["n"])
+                    self.assertEqual(("submitted", 2, 1), tuple(self.db.execute(
+                        """SELECT state, version, revision FROM diary_days
+                           WHERE diary_date='2026-12-02'""").fetchone()[field]
+                        for field in ("state", "version", "revision")))
+        self.assertEqual(0, self.db.execute(
+            "SELECT count(*) AS n FROM diary_days WHERE diary_date='2026-12-03'").fetchone()["n"])
+
+    def test_list_historical_and_receipt_reads_wait_then_deny_without_content(self):
+        manager, item_id = self.setup_work()
+        member = self.user(self.author)
+        self.save(member, diary_save(item_id, day="2026-12-02", work_done="Nội dung riêng tư"))
+        self.save(member, decision("submit", "2026-12-02", 1, 1))
+        self.save(manager, decision("approve", "2026-12-02", 1, 2))
+        self.save(manager, decision("reopen", "2026-12-02", 1, 3, reason="Bổ sung"))
+        second = diary_save(item_id, day="2026-12-02", base_revision=1,
+                            work_done="Nội dung riêng tư bản hai")
+        self.save(member, second)
+        workspace, project, account = (self.author[field] for field in
+                                       ("workspace", "project", "account"))
+        for suffix in ("", "/2026-12-02?revision=1", f"/commands/{second['key']}"):
+            with self.subTest(suffix=suffix):
+                self.db.execute("""INSERT INTO project_members VALUES (%s,%s,%s,'member')
+                    ON CONFLICT (workspace_id,project_id,account_id) DO UPDATE SET role='member'""",
+                                (workspace, project, account))
+                member = self.user(self.author)
+                outcome = {}
+
+                def run():
+                    try:
+                        outcome["status"], outcome["body"] = self.http(
+                            member, "GET", self.path + suffix)
+                    except Exception as error:  # noqa: BLE001 - captured for assertion
+                        outcome["error"] = error
+
+                with held_membership(self.fixture, workspace, project, account) as blocker:
+                    worker = Thread(target=run, daemon=True)
+                    worker.start()
+                    try:
+                        wait_until_blocked(self.db, blocker.info.backend_pid,
+                                           "diary read never blocked on the held membership lock")
+                    except AssertionError as error:
+                        worker.join(timeout=3)
+                        raise AssertionError(f"{error}; alive={worker.is_alive()} outcome={outcome}") from error
+                    blocker.execute("""DELETE FROM project_members
+                        WHERE workspace_id=%s AND project_id=%s AND account_id=%s""",
+                                    (workspace, project, account))
+                    blocker.execute("COMMIT")
+                    worker.join(timeout=8)
+                self.assertNotIn("error", outcome, str(outcome.get("error")))
+                self.assertEqual(404, outcome["status"], outcome.get("body"))
+                self.assertEqual({"message": "Không tìm thấy hồ sơ hoặc dự án."}, outcome.get("body"))
+                rendered = json.dumps(outcome.get("body"), ensure_ascii=False)
+                for private in ("Nội dung riêng tư", "items", "revision_detail", "crew"):
+                    self.assertNotIn(private, rendered)
+        self.assertEqual(1, self.db.execute("SELECT count(*) AS n FROM diary_days").fetchone()["n"])
+        self.assertEqual(5, self.db.execute("SELECT count(*) AS n FROM diary_events").fetchone()["n"])
+
+    def test_committed_decision_replay_waits_for_current_access(self):
+        manager, item_id = self.setup_work()
+        member = self.user(self.author)
+        self.save(member, diary_save(item_id, day="2026-12-02"))
+        self.save(member, decision("submit", "2026-12-02", 1, 1))
+        approved = decision("approve", "2026-12-02", 1, 2, note="Đã đối chiếu")
+        receipt = self.save(manager, approved)
+        workspace, project, account = (self.manager[field] for field in
+                                       ("workspace", "project", "account"))
+        events = self.db.execute("SELECT count(*) AS n FROM diary_events").fetchone()["n"]
+        outcome = {}
+
+        def run():
+            try:
+                outcome["status"], outcome["body"] = self.send(manager, approved)
+            except Exception as error:  # noqa: BLE001 - captured for assertion
+                outcome["error"] = error
+
+        with held_membership(self.fixture, workspace, project, account) as blocker:
+            worker = Thread(target=run, daemon=True)
+            worker.start()
+            wait_until_blocked(self.db, blocker.info.backend_pid,
+                               "diary replay never blocked on the held membership lock")
+            blocker.execute("""DELETE FROM project_members
+                WHERE workspace_id=%s AND project_id=%s AND account_id=%s""",
+                            (workspace, project, account))
+            blocker.execute("COMMIT")
+            worker.join(timeout=8)
+        self.assertNotIn("error", outcome, str(outcome.get("error")))
+        self.assertEqual(404, outcome["status"], outcome.get("body"))
+        self.assertEqual({"message": "Không tìm thấy hồ sơ hoặc dự án."}, outcome.get("body"))
+        self.assertEqual(events, self.db.execute("SELECT count(*) AS n FROM diary_events").fetchone()["n"])
+        self.db.execute("""INSERT INTO project_members VALUES (%s,%s,%s,'manager')
+            ON CONFLICT (workspace_id,project_id,account_id) DO UPDATE SET role='manager'""",
+                        (workspace, project, account))
+        self.assertEqual(receipt, self.read(self.user(self.manager), f"/commands/{approved['key']}"))
 
     def test_read_membership_wait_expiry_and_revocation_deny_without_content(self):
         _, item_id = self.setup_work()

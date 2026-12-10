@@ -22,12 +22,14 @@ from psycopg import errors
 
 from foundation.browser_app import App, password_verifier
 from foundation.dossiers import change as change_dossier
-from foundation.material_requests import command
+from foundation import boq
+from foundation.material_requests import Scope, command
 from foundation.migrate import MIGRATIONS
 from foundation.project_files import ObjectStore
 from foundation.runtime_roles import validate_runtime
-from postgres_fixture import (PostgresFixture, SplitBodyPost, held_membership, historical_material,
-                              historical_snapshot, wait_until_blocked, wait_until_expired)
+from postgres_fixture import (PostgresFixture, SplitBodyPost, app_body_read_post, held_membership,
+                              historical_material, historical_snapshot, session_token,
+                              wait_until_blocked, wait_until_expired)
 from test_postgres_browser_app import BrowserFixture, VIEWPORTS
 
 
@@ -487,6 +489,234 @@ class BoqTests(BrowserFixture):
                 self.assertEqual(404, outcome["status"], outcome.get("body"))
                 self.assertEqual({"message": "Không tìm thấy hồ sơ hoặc dự án."}, outcome["body"])
                 self.assertNotIn("total_vnd", json.dumps(outcome["body"], ensure_ascii=False))
+
+    def app(self):
+        return App(self.fixture.runtime_dsn, self.fixture.schema, "http://127.0.0.1:8765", token_bytes(32))
+
+    def test_app_body_read_logout_rotation_expiry_deny_before_import_or_preview(self):
+        app = self.app()
+        for kind in ("import", "preview"):
+            for mode in ("logout", "rotation", "expiry"):
+                with self.subTest(kind=kind, mode=mode):
+                    payload = batch(line("APPBODY")) if kind == "import" else dict(
+                        base_version=0, rows=[line("APPBODY")])
+                    url = self.path if kind == "import" else self.path + "/preview"
+                    with session_token(self.fixture, self.manager["account"]) as token:
+                        def invalidate(mode=mode):
+                            if mode == "logout":
+                                self.db.execute("DELETE FROM sandbox_sessions WHERE account_id=%s",
+                                                (self.manager["account"],))
+                            elif mode == "rotation":
+                                self.db.execute("UPDATE sandbox_sessions SET token_hash=%s WHERE account_id=%s",
+                                                (sha256(token_bytes(32)).digest(), self.manager["account"]))
+                            else:
+                                self.db.execute("UPDATE sandbox_sessions SET expires_at=now()"
+                                                " WHERE account_id=%s", (self.manager["account"],))
+
+                        status, body, gate = app_body_read_post(app, url, payload, token, invalidate)
+                    self.assertTrue(gate, "application never read the body; body-before-identity gate not exercised")
+                    self.assertEqual(401, status, body)
+                    self.assertEqual({"message": "Vui lòng đăng nhập bằng tài khoản thử nghiệm."}, body)
+                    self.assertEqual(0, self.db.execute(
+                        "SELECT count(*) AS n FROM boq_baselines").fetchone()["n"])
+                    if kind == "import":
+                        fresh = self.user(self.manager)
+                        self.assertEqual(404, self.http(
+                            fresh, "GET", f"{self.path}/imports/{payload['key']}")[0])
+
+    def test_import_wait_on_project_lock_denies_after_expiry_or_credential_disable(self):
+        manager = self.user(self.manager)
+        workspace, project, account = (self.manager[field] for field in
+                                       ("workspace", "project", "account"))
+        for scenario in ("expiry", "disabled"):
+            with self.subTest(scenario=scenario):
+                self.restore_manager_membership()
+                manager = self.user(self.manager)
+                payload = batch(line("LOCKED"))
+                if scenario == "expiry":
+                    self.db.execute("""UPDATE sandbox_sessions
+                        SET expires_at=clock_timestamp()+make_interval(secs=>2)
+                        WHERE account_id=%s""", (account,))
+                outcome = {}
+
+                def run():
+                    try:
+                        outcome["status"], outcome["body"] = self.send(manager, payload)
+                    except Exception as error:  # noqa: BLE001 - captured for assertion
+                        outcome["error"] = error
+
+                blocker = self.fixture.migration()
+                blocker.execute("BEGIN")
+                try:
+                    blocker.execute(
+                        "SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || '/' || %s, 4707))",
+                        (f"{workspace}/{project}",))
+                    worker = Thread(target=run, daemon=True)
+                    worker.start()
+                    wait_until_blocked(self.db, blocker.info.backend_pid,
+                                       "BoQ import never blocked on the held project lock")
+                    if scenario == "expiry":
+                        wait_until_expired(self.db, account)
+                    else:
+                        blocker.execute("UPDATE sandbox_credentials SET enabled=false WHERE account_id=%s",
+                                        (account,))
+                    blocker.execute("COMMIT")
+                    worker.join(timeout=8)
+                finally:
+                    try:
+                        blocker.execute("ROLLBACK")
+                    except Exception:
+                        pass
+                self.assertNotIn("error", outcome, str(outcome.get("error")))
+                self.assertEqual(401, outcome["status"], outcome.get("body"))
+                self.assertEqual({"message": "Vui lòng đăng nhập bằng tài khoản thử nghiệm."},
+                                 outcome.get("body"))
+                self.restore_manager_membership()
+                self.assertEqual(404, self.http(self.user(self.manager), "GET",
+                                                f"{self.path}/imports/{payload['key']}")[0])
+                self.assertEqual(0, self.db.execute(
+                    "SELECT count(*) AS n FROM boq_baselines").fetchone()["n"])
+
+    def test_detail_and_continuation_reads_wait_then_deny_without_private_rows(self):
+        manager = self.user(self.manager)
+        command = batch(line("PRIV-1", quantity="2", rate="500"),
+                        line("PRIV-2", quantity="3", rate="700"))
+        self.save(manager, command)
+        cursor = self.read(manager, "/1?limit=1")["after"]
+        continuation = "/1?" + urlencode(dict(limit=1, after=cursor))
+        workspace, project, account = (self.manager[field] for field in
+                                       ("workspace", "project", "account"))
+        for suffix in ("/1", continuation):
+            with self.subTest(suffix=suffix):
+                self.restore_manager_membership()
+                manager = self.user(self.manager)
+                outcome = {}
+
+                def run():
+                    try:
+                        outcome["status"], outcome["body"] = self.http(
+                            manager, "GET", self.path + suffix)
+                    except Exception as error:  # noqa: BLE001 - captured for assertion
+                        outcome["error"] = error
+
+                with held_membership(self.fixture, workspace, project, account) as blocker:
+                    worker = Thread(target=run, daemon=True)
+                    worker.start()
+                    wait_until_blocked(self.db, blocker.info.backend_pid,
+                                       "BoQ detail read never blocked on the held membership lock")
+                    blocker.execute("""DELETE FROM project_members
+                        WHERE workspace_id=%s AND project_id=%s AND account_id=%s""",
+                                    (workspace, project, account))
+                    blocker.execute("COMMIT")
+                    worker.join(timeout=8)
+                self.assertNotIn("error", outcome, str(outcome.get("error")))
+                self.assertEqual(404, outcome["status"], outcome.get("body"))
+                rendered = json.dumps(outcome.get("body"), ensure_ascii=False)
+                self.assertEqual({"message": "Không tìm thấy hồ sơ hoặc dự án."}, outcome.get("body"))
+                for private in ("PRIV-1", "PRIV-2", "items", "baseline"):
+                    self.assertNotIn(private, rendered)
+
+    def test_committed_import_replay_waits_for_current_access(self):
+        manager = self.user(self.manager)
+        command = batch(line("REPLAY", quantity="2", rate="500"))
+        receipt = self.save(manager, command)
+        workspace, project, account = (self.manager[field] for field in
+                                       ("workspace", "project", "account"))
+        outcome = {}
+
+        def run():
+            try:
+                outcome["status"], outcome["body"] = self.send(manager, command)
+            except Exception as error:  # noqa: BLE001 - captured for assertion
+                outcome["error"] = error
+
+        with held_membership(self.fixture, workspace, project, account) as blocker:
+            worker = Thread(target=run, daemon=True)
+            worker.start()
+            wait_until_blocked(self.db, blocker.info.backend_pid,
+                               "BoQ replay never blocked on the held membership lock")
+            blocker.execute("""DELETE FROM project_members
+                WHERE workspace_id=%s AND project_id=%s AND account_id=%s""",
+                            (workspace, project, account))
+            blocker.execute("COMMIT")
+            worker.join(timeout=8)
+        self.assertNotIn("error", outcome, str(outcome.get("error")))
+        self.assertEqual(404, outcome["status"], outcome.get("body"))
+        self.assertEqual({"message": "Không tìm thấy hồ sơ hoặc dự án."}, outcome.get("body"))
+        self.assertEqual(1, self.db.execute("SELECT count(*) AS n FROM boq_baselines").fetchone()["n"])
+        self.restore_manager_membership()
+        self.assertEqual(receipt, self.read(self.user(self.manager), f"/imports/{command['key']}"))
+
+    def test_preview_reads_one_domain_snapshot(self):
+        # A preview must read the accepted version and the known unit map from
+        # one statement snapshot. Recording the runtime connection proves the
+        # domain read cannot be split by a same-project import commit.
+        manager = self.user(self.manager)
+        self.save(manager, batch(line("KEEP", unit="m3")))
+        runtime = self.fixture.runtime()
+
+        class RecordingConnection:
+            def __init__(self, inner):
+                self.inner, self.statements = inner, []
+
+            def execute(self, sql, params=None):
+                self.statements.append(sql)
+                return self.inner.execute(sql) if params is None else self.inner.execute(sql, params)
+
+            def transaction(self):
+                return self.inner.transaction()
+
+        recorder = RecordingConnection(runtime)
+        result = boq.change(recorder, Scope(self.manager["workspace"], self.manager["project"],
+                                            self.manager["account"]),
+                            dict(base_version=1, rows=[line("KEEP", unit="m3"),
+                                                       line("RACE", unit="m2", quantity="1", rate="1000")]),
+                            preview=True)
+        self.assertEqual({"base_version": 1, "row_count": 2, "total_vnd": "100126000"}, result)
+        domain = [sql for sql in recorder.statements
+                  if "boq_baselines" in sql or "boq_work_items" in sql]
+        self.assertEqual(1, len(domain), domain)
+        self.assertIn("boq_baselines", domain[0])
+        self.assertIn("boq_work_items", domain[0])
+
+    def test_preview_consistency_with_concurrent_publication(self):
+        # Bounded consistency: a preview accepted for version N runs beside a
+        # publication of N+1 that fixes a different unit for a new code. The
+        # preview may succeed coherently against N or report baseline-changed,
+        # but must never report unit_changed from N+1 items it never accepted.
+        manager = self.user(self.manager)
+        self.save(manager, batch(line("BASE", unit="m3")))
+        version = 1
+        for index in range(8):
+            code = f"R{index}"
+            preview = dict(base_version=version, rows=[
+                line("BASE", unit="m3"),
+                line(code, unit="m2", quantity="1", rate="1000")])
+            publication = batch(line("BASE", unit="m3"),
+                                line(code, unit="m3", quantity="2", rate="500"), base=version)
+            start = Barrier(2)
+
+            def preview_call():
+                start.wait(timeout=5)
+                return self.http(manager, "POST", self.path + "/preview", preview)
+
+            def publish_call():
+                start.wait(timeout=5)
+                return self.send(manager, publication)
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                preview_future = pool.submit(preview_call)
+                publish_future = pool.submit(publish_call)
+                status, body = preview_future.result(timeout=10)
+                published, receipt = publish_future.result(timeout=10)
+            self.assertEqual(201, published, receipt)
+            self.assertIn(status, (200, 409), body)
+            if status == 200:
+                self.assertEqual({"base_version": version, "row_count": 2, "total_vnd": "100126000"}, body)
+            else:
+                self.assertEqual({"message": "Hồ sơ đã thay đổi hoặc mã gửi đã được dùng. Hãy tải lại."}, body)
+                self.assertNotIn("errors", body)
+            version = receipt["version"]
 
     def open_boq(self, page, account, **options):
         self.browser_login(page, account, **options)
