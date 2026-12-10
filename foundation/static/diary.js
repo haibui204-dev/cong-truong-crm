@@ -215,7 +215,16 @@ function renderQuantities() {
   }
 }
 async function loadQuantities() {
-  const result=await api(quantityBase+"?diary_date="+day.diary_date+"&revision="+day.selected_revision);
+  let result;
+  try {
+    result=await api(quantityBase+"?diary_date="+day.diary_date+"&revision="+day.selected_revision);
+  } catch (error) {
+    // The panel is secondary to the diary read: an unknown/removed pin hides it
+    // rather than clearing an already-authorized day. Auth failures still surface.
+    if (error.status!==404) throw error;
+    quantityContext=null; quantityItems=[]; $("quantities").hidden=true; $("quantity-form").hidden=true;
+    return;
+  }
   if (result.account_id!==accountId) throw Object.assign(new Error("Phiên đăng nhập đã thay đổi."),{status:403});
   quantityContext=result; quantityItems=result.items||[];
   renderQuantities();
