@@ -3,10 +3,10 @@
 Date: 2026-12-10
 Branch: `feat/sliceA-foundation-tasks` (PR #33, base `main` @ `0682560`)
 Code head: `a632d04a6910c5335abda5dc58381ece3501520b` (runtime and test target)
-Docs head: `72a4bbd` plus the 2026-12-10 docs review commit (documentation only)
-CI: GREEN / CLEAN on `a632d04` and `72a4bbd` — `material-requests` pass 3m14s,
-`restore-clean-cluster` pass 31s. Docs-only commits do not match the workflow path
-filters, so they do not start a new run.
+Docs head: `72a4bbd` plus the 2026-12-10 docs review commits (documentation only)
+CI: GREEN / CLEAN on `a632d04`, `72a4bbd` and docs head `b7e7ce0` — `material-requests`
+pass 3m20s, `restore-clean-cluster` pass 31s. The workflow path filter evaluates the
+full PR diff, so a docs-only push still re-runs both jobs.
 Diff through `a632d04`: 45 files, +11012, 0 deletions, no `site/` changes.
 
 ## What is done (≈60% of plan)
