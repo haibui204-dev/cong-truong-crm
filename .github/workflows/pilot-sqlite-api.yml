@@ -1,0 +1,25 @@
+name: CRM pilot SQLite API
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'pilot/**'
+      - 'tests/test_payment_flow.py'
+      - 'tests/test_pilot_server.py'
+      - 'tests/test_pilot_reads.py'
+      - '.github/workflows/pilot-sqlite-api.yml'
+permissions:
+  contents: read
+jobs:
+  sqlite-api:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Show interpreter
+        run: python3 --version
+      - name: Exercise payment policy, loopback SQLite HTTP API and bounded reads
+        run: |
+          python3 -B -m unittest discover -s tests -p test_payment_flow.py -v
+          python3 -B -m unittest discover -s tests -p test_pilot_server.py -v
+          python3 -B -m unittest discover -s tests -p test_pilot_reads.py -v
