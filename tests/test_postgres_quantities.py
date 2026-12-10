@@ -1,14 +1,18 @@
 """Row 9 installed quantities: released measurement versions on exact diary and BoQ pins."""
 from concurrent.futures import ThreadPoolExecutor
-from secrets import token_bytes
+from secrets import token_bytes, token_urlsafe
 from threading import Barrier
 from uuid import uuid4
 
 from foundation import quantities
+from foundation.browser_app import password_verifier
 from foundation.material_requests import MaterialError, Scope
 from postgres_fixture import PostgresFixture
 from test_postgres_browser_app import BrowserFixture
 from test_postgres_processes import LoopbackProcessFixture
+
+
+DIARY_DAY = "2026-12-02"
 
 
 def boq_line(code, *, unit="m3", quantity="10.125"):
@@ -70,7 +74,26 @@ class QuantityTests(LoopbackProcessFixture, BrowserFixture):
         return receipt
 
     def approved_day(self, member, manager, item_id, day):
-        return self.approve_day(manager, day, self.diary_day(member, item_id, day))
+        receipt = self.approve_day(manager, day, self.diary_day(member, item_id, day))
+        # The approval event version is the day version after the approve command.
+        self.assertEqual(3, receipt["version"])
+        return receipt
+
+    def second_manager(self, login="manager-b"):
+        """Another eligible manager so the correction writer can never release."""
+        account, password, salt = uuid4(), token_urlsafe(18), token_bytes(16)
+        login = f"{login}-{uuid4().hex[:8]}"
+        with self.fixture.owner.transaction():
+            self.fixture.owner.execute("INSERT INTO accounts VALUES (%s)", (account,))
+            self.fixture.owner.execute(
+                "INSERT INTO project_members VALUES (%s,%s,%s,'manager')",
+                (self.author["workspace"], self.author["project"], account))
+            self.fixture.owner.execute(
+                """INSERT INTO sandbox_credentials
+                   (account_id,login,display_name,salt,verifier) VALUES (%s,%s,%s,%s,%s)""",
+                (account, login, "Quản lý B", salt, password_verifier(password, salt)))
+        return {"workspace": self.author["workspace"], "project": self.author["project"],
+                "account": account, "login": login, "password": password}
 
     def record_payload(self, day, revision, quantity, unit="m3", evidence=None):
         return dict(action="record", key=str(uuid4()), diary_date=day, diary_revision=revision,
@@ -80,13 +103,14 @@ class QuantityTests(LoopbackProcessFixture, BrowserFixture):
     def record(self, caller, payload):
         return self.http(caller, "POST", self.quantities_path, payload)
 
-    def release_payload(self, measurement, version, diary_revision=1, note=None):
+    def release_payload(self, measurement, version, diary_revision=1, note=None, approval=3):
         return dict(action="release", key=str(uuid4()), measurement_id=measurement,
-                    expected_version=version, diary_revision=diary_revision, note=note)
+                    expected_version=version, diary_revision=diary_revision,
+                    diary_approval_version=approval, note=note)
 
-    def release(self, caller, measurement, version, diary_revision=1, note=None):
+    def release(self, caller, measurement, version, diary_revision=1, note=None, approval=3):
         return self.http(caller, "POST", self.quantities_path,
-                         self.release_payload(measurement, version, diary_revision, note))
+                         self.release_payload(measurement, version, diary_revision, note, approval))
 
     def correct_payload(self, measurement, expected_version, quantity, reason="Sửa khối lượng"):
         return dict(action="correct", key=str(uuid4()), measurement_id=measurement,
@@ -140,26 +164,61 @@ class QuantityTests(LoopbackProcessFixture, BrowserFixture):
         self.assertEqual([("4.000", "released", "Quản lý A")],
                          [(row["quantity"], row["state"], row["released_by_name"])
                           for row in day_view["items"]])
+        # The stable diary entry UUID derives from the immutable day identity,
+        # is shared by every measurement on that day and differs across days.
+        first_entry = day_view["items"][0]["diary_entry_id"]
+        self.assertEqual(str(quantities.diary_entry_id(
+            self.author["workspace"], self.author["project"],
+            quantities._date("2026-12-02"))), first_entry)
+        second_view = self.day_quantities(member, "2026-12-03")
+        second_entry = second_view["items"][0]["diary_entry_id"]
+        self.assertEqual(str(quantities.diary_entry_id(
+            self.author["workspace"], self.author["project"],
+            quantities._date("2026-12-03"))), second_entry)
+        self.assertNotEqual(first_entry, second_entry)
+        # The release recorded the exact approving diary event version (save=1,
+        # submit=2, approve=3) rather than only the date/revision pair.
+        self.assertEqual(3, day_view["items"][0]["diary_approval_version"])
+        self.assertEqual(3, second_view["items"][0]["diary_approval_version"])
 
-        # Manager corrects M1 to 3.00 with a reason; the 4.00 version still counts until release.
+        # Manager corrects M1 to 3.00 with a reason; the 4.00 version still counts
+        # until release. The correction writer is recorded_by of version 2.
         status, corrected = self.correct(manager, first["measurement_id"], 1, "3.00",
                                          reason="Đo lại cao độ móng trục A")
         self.assertEqual(201, status, corrected)
         self.assertEqual((2, "draft"), (corrected["version"], corrected["state"]))
+        self.assertEqual(("wrote-v2", str(self.manager["account"])),
+                         ("wrote-v2", str(self.db.execute(
+                             "SELECT recorded_by FROM quantity_measurements WHERE id=%s AND version=2",
+                             (first["measurement_id"],)).fetchone()["recorded_by"])))
         self.assertEqual({"MONG": "7.500"}, self.totals(member)[0])
 
-        # Release the correction with an explicit payload so the exact replay is testable.
+        # S3-R9-01: the manager who wrote version 2 cannot release version 2.
+        # Denial happens before any write: totals, state and receipts are unchanged.
+        before = self.event_count()
+        denied_payload = self.release_payload(first["measurement_id"], 2)
+        status, denied = self.http(manager, "POST", self.quantities_path, denied_payload)
+        self.assertEqual(403, status, denied)
+        self.assertEqual({"MONG": "7.500"}, self.totals(member)[0])
+        self.assertEqual(before, self.event_count())
+        self.assertEqual("draft", self.day_quantities(member, "2026-12-02")["items"][1]["state"])
+        self.assertEqual(404, self.http(manager, "GET",
+                                        self.quantities_path + "/commands/" + denied_payload["key"])[0])
+
+        # A different eligible manager can release the same version.
+        manager_b = self.user(self.second_manager())
         payload = self.release_payload(first["measurement_id"], 2)
-        status, released_correction = self.http(manager, "POST", self.quantities_path, payload)
+        status, released_correction = self.http(manager_b, "POST", self.quantities_path, payload)
         self.assertEqual(201, status, released_correction)
         self.assertEqual({"MONG": "6.500"}, self.totals(member)[0])
 
         # Old 4.00, its author, approver and decision remain visible after supersession.
         history = self.day_quantities(member, "2026-12-02")["items"]
         self.assertEqual([(1, "superseded", "4.000", "Quản lý A"),
-                          (2, "released", "3.000", "Quản lý A")],
+                          (2, "released", "3.000", "Quản lý B")],
                          [(row["version"], row["state"], row["quantity"], row["released_by_name"])
                           for row in history])
+        self.assertEqual(first_entry, history[1]["diary_entry_id"])
         self.assertTrue(all(row["released_at"] for row in history))
         self.assertEqual(["biên bản đối chiếu"], history[1]["evidence"])
         self.assertEqual(["ảnh hiện trường"], history[0]["evidence"])
@@ -174,7 +233,7 @@ class QuantityTests(LoopbackProcessFixture, BrowserFixture):
 
         # Exact same key and payload replays the original receipt without a new event.
         before = self.event_count()
-        status, again = self.http(manager, "POST", self.quantities_path, payload)
+        status, again = self.http(manager_b, "POST", self.quantities_path, payload)
         self.assertEqual(201, status, again)
         self.assertEqual({key: released_correction[key] for key in
                           ("measurement_id", "version", "event_version", "action", "state",
@@ -187,7 +246,7 @@ class QuantityTests(LoopbackProcessFixture, BrowserFixture):
 
         # A different payload under the same key is a 409, with no new event.
         changed = {**payload, "note": "payload khác"}
-        self.assertEqual(409, self.http(manager, "POST", self.quantities_path, changed)[0])
+        self.assertEqual(409, self.http(manager_b, "POST", self.quantities_path, changed)[0])
         self.assertEqual(before, self.event_count())
 
         # A stale correction/release prepared against version 1 is 409 with no event.
@@ -228,8 +287,20 @@ class QuantityTests(LoopbackProcessFixture, BrowserFixture):
         # A plain draft cannot be corrected before release.
         self.assertEqual(409, self.correct(manager, receipt["measurement_id"], 1, "3.00")[0])
         self.approve_day(manager, "2026-12-02", version_after_submit)
+        # S3-R9-02: the release must pin the exact approving event. Version 2 is
+        # the submit event, not an approval; 999 does not exist. Both are 409
+        # without an event, and a payload without the pin is rejected before write.
+        before_pin = self.event_count()
+        self.assertEqual(409, self.release(manager, receipt["measurement_id"], 1, approval=2)[0])
+        self.assertEqual(409, self.release(manager, receipt["measurement_id"], 1, approval=999)[0])
+        unpinned = self.release_payload(receipt["measurement_id"], 1)
+        unpinned.pop("diary_approval_version")
+        self.assertEqual(400, self.http(manager, "POST", self.quantities_path, unpinned)[0])
+        self.assertEqual(before_pin, self.event_count())
+        self.assertEqual("draft", self.day_quantities(member, "2026-12-02")["items"][0]["state"])
         status, released = self.release(manager, receipt["measurement_id"], 1)
         self.assertEqual(201, status, released)
+        self.assertEqual(3, self.day_quantities(member, "2026-12-02")["items"][0]["diary_approval_version"])
 
         # Quantity grammar: positive for the first version, at most three decimals.
         for bad in ("0", "-1", "1.0001", "01", "abc"):
@@ -251,8 +322,20 @@ class QuantityTests(LoopbackProcessFixture, BrowserFixture):
         corrected = self.correct(manager, receipt["measurement_id"], 1, "3.00")[1]
         self.assertEqual(409, self.release(manager, receipt["measurement_id"],
                                            corrected["version"], diary_revision=2)[0])
+        # The correcting manager wrote version 2, so it cannot release it; another
+        # manager can. (S3-R9-01 denial precedes every write.)
+        correction_events = self.event_count()
+        self.assertEqual(403, self.release(manager, receipt["measurement_id"],
+                                           corrected["version"])[0])
+        self.assertEqual(correction_events, self.event_count())
+        correction_row = next(row for row in self.day_quantities(
+            member, "2026-12-02")["items"]
+            if row["measurement_id"] == receipt["measurement_id"]
+            and row["version"] == corrected["version"])
+        self.assertEqual("draft", correction_row["state"])
+        manager_b = self.user(self.second_manager("manager-b2"))
         # Zero is allowed as a correction, and negative netting is refused.
-        status, released_correction = self.release(manager, receipt["measurement_id"],
+        status, released_correction = self.release(manager_b, receipt["measurement_id"],
                                                    corrected["version"])
         self.assertEqual(201, status, released_correction)
         status, zeroed = self.correct(manager, receipt["measurement_id"],
@@ -261,7 +344,8 @@ class QuantityTests(LoopbackProcessFixture, BrowserFixture):
         self.assertEqual(201, status, zeroed)
         self.assertEqual(400, self.correct(manager, receipt["measurement_id"],
                                            zeroed["version"], "-1.00")[0])
-        self.assertEqual(201, self.release(manager, receipt["measurement_id"], zeroed["version"])[0])
+        self.assertEqual(403, self.release(manager, receipt["measurement_id"], zeroed["version"])[0])
+        self.assertEqual(201, self.release(manager_b, receipt["measurement_id"], zeroed["version"])[0])
         self.assertEqual({"MONG": "0.000"}, self.totals(member)[0])
 
         # Command status is bounded to the authenticated actor's own receipt.
@@ -341,11 +425,13 @@ class QuantityTests(LoopbackProcessFixture, BrowserFixture):
                 quantities.read(db, foreign, version=1)
             self.assertEqual(404, denied.exception.status, str(denied.exception))
 
-        # Manager corrects M1, then two independent connections race to release version 2.
+        # Manager corrects M1, then two independent connections race to release
+        # version 2. The correction writer cannot release; another manager races.
         status, corrected = self.correct(manager, receipt["measurement_id"], 1, "3.00")
         self.assertEqual(201, status, corrected)
+        manager_b = self.second_manager("manager-race")
         payloads = [self.release_payload(receipt["measurement_id"], 2) for _ in range(2)]
-        scope = Scope(self.author["workspace"], self.author["project"], self.manager["account"])
+        scope = Scope(self.author["workspace"], self.author["project"], manager_b["account"])
         barrier, results = Barrier(2), []
 
         def attempt(payload):

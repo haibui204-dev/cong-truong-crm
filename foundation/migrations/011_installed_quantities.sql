@@ -27,15 +27,39 @@ CREATE TABLE quantity_measurements (
     supersedes_version integer,
     released_by uuid REFERENCES accounts,
     released_at timestamptz,
+    -- Stable diary entry identity: the 010 day row is keyed by (workspace, project, date),
+    -- so its UUID is derived deterministically from that immutable identity rather than
+    -- reassigned per measurement or renumbered like a revision. The expression is a
+    -- UUIDv3-style value (MD5 of a fixed domain prefix plus the immutable key, version
+    -- and RFC-4122 variant bits set) made only of immutable built-ins, so it is stable
+    -- for the life of the diary day and cannot be supplied or rewritten by the client.
+    diary_entry_id uuid GENERATED ALWAYS AS ((
+        substr(md5('c59-diary-entry/v1/' || workspace_id::text || '/' || project_id::text
+                   || '/' || ((diary_date - DATE '0001-01-01')::text)), 1, 12) || '3'
+        || substr(md5('c59-diary-entry/v1/' || workspace_id::text || '/' || project_id::text
+                      || '/' || ((diary_date - DATE '0001-01-01')::text)), 14, 3)
+        || substr(translate(substr(md5('c59-diary-entry/v1/' || workspace_id::text || '/'
+                      || project_id::text || '/'
+                      || ((diary_date - DATE '0001-01-01')::text)), 17, 1),
+                            '0123456789abcdef', '89ab89ab89ab89ab'), 1, 1)
+        || substr(md5('c59-diary-entry/v1/' || workspace_id::text || '/' || project_id::text
+                      || '/' || ((diary_date - DATE '0001-01-01')::text)), 18, 15)
+    )::uuid) STORED,
+    -- The exact approving diary event version the release relies on (null while draft).
+    diary_approval_version integer,
     PRIMARY KEY (workspace_id, project_id, id, version),
     FOREIGN KEY (workspace_id, project_id, diary_date, diary_revision)
         REFERENCES diary_revisions (workspace_id, project_id, diary_date, revision),
     FOREIGN KEY (workspace_id, project_id, boq_version, boq_item_id)
         REFERENCES boq_lines (workspace_id, project_id, version, work_item_id),
+    FOREIGN KEY (workspace_id, project_id, diary_date, diary_approval_version)
+        REFERENCES diary_events (workspace_id, project_id, diary_date, version),
     CHECK ((version = 1 AND supersedes_version IS NULL AND reason IS NULL AND quantity > 0)
            OR (version > 1 AND supersedes_version = version - 1 AND reason IS NOT NULL)),
-    CHECK ((state = 'draft' AND released_by IS NULL AND released_at IS NULL)
-           OR (state IN ('released', 'superseded') AND released_by IS NOT NULL AND released_at IS NOT NULL))
+    CHECK ((state = 'draft' AND released_by IS NULL AND released_at IS NULL
+            AND diary_approval_version IS NULL)
+           OR (state IN ('released', 'superseded') AND released_by IS NOT NULL
+               AND released_at IS NOT NULL AND diary_approval_version IS NOT NULL))
 );
 CREATE UNIQUE INDEX quantity_measurements_one_draft
     ON quantity_measurements (workspace_id, project_id, id) WHERE state = 'draft';
@@ -158,8 +182,12 @@ CREATE FUNCTION quantity_protect_version() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     entry_author uuid;
-    approved boolean;
+    approval_revision integer;
+    approval_action text;
+    day_version integer;
+    day_state text;
     manager boolean;
+    approved boolean;
 BEGIN
     IF TG_OP = 'DELETE' THEN
         RAISE EXCEPTION 'Measurement history is append-only' USING ERRCODE = '23514';
@@ -180,9 +208,16 @@ BEGIN
         IF NEW.released_by IS NULL OR NEW.released_at IS NULL THEN
             RAISE EXCEPTION 'Release decision requires actor and time' USING ERRCODE = '23514';
         END IF;
-        -- The author of the measurement and of its diary entry cannot release it.
+        IF OLD.diary_approval_version IS NOT NULL OR NEW.diary_approval_version IS NULL THEN
+            RAISE EXCEPTION 'Release must pin exactly one diary approval' USING ERRCODE = '23514';
+        END IF;
+        -- Neither the original author nor the writer of this exact measurement
+        -- version may release it (a correction version was written by recorded_by).
         IF NEW.released_by = NEW.author_id THEN
             RAISE EXCEPTION 'The measurement author cannot release it' USING ERRCODE = '23514';
+        END IF;
+        IF NEW.released_by = NEW.recorded_by THEN
+            RAISE EXCEPTION 'The writer of this measurement version cannot release it' USING ERRCODE = '23514';
         END IF;
         EXECUTE format($query$
             SELECT author_id FROM %1$I.diary_days
@@ -206,22 +241,53 @@ BEGIN
         IF cardinality(NEW.evidence) = 0 THEN
             RAISE EXCEPTION 'Release requires evidence references' USING ERRCODE = '23514';
         END IF;
-        -- The decision applies to the exact pinned diary revision, which must be approved.
+        -- Pin the exact approving event of the exact pinned diary revision, and
+        -- require that this decision is still the day's current decision (a later
+        -- reopen has withdrawn it). Generated columns are not yet populated in
+        -- NEW by BEFORE triggers, so verify the stored OLD identity value.
+        IF OLD.diary_entry_id IS DISTINCT FROM ((
+                substr(md5('c59-diary-entry/v1/' || NEW.workspace_id::text || '/'
+                           || NEW.project_id::text || '/'
+                           || ((NEW.diary_date - DATE '0001-01-01')::text)), 1, 12) || '3'
+                || substr(md5('c59-diary-entry/v1/' || NEW.workspace_id::text || '/'
+                              || NEW.project_id::text || '/'
+                              || ((NEW.diary_date - DATE '0001-01-01')::text)), 14, 3)
+                || substr(translate(substr(md5('c59-diary-entry/v1/' || NEW.workspace_id::text || '/'
+                              || NEW.project_id::text || '/'
+                              || ((NEW.diary_date - DATE '0001-01-01')::text)), 17, 1),
+                                    '0123456789abcdef', '89ab89ab89ab89ab'), 1, 1)
+                || substr(md5('c59-diary-entry/v1/' || NEW.workspace_id::text || '/'
+                              || NEW.project_id::text || '/'
+                              || ((NEW.diary_date - DATE '0001-01-01')::text)), 18, 15)
+            )::uuid) THEN
+            RAISE EXCEPTION 'Measurement diary entry identity is inconsistent' USING ERRCODE = '23514';
+        END IF;
         EXECUTE format($query$
-            SELECT EXISTS (SELECT 1 FROM %1$I.diary_events e
-                WHERE e.workspace_id=$1 AND e.project_id=$2 AND e.diary_date=$3
-                  AND e.revision=$4 AND e.action='approve')
-        $query$, TG_TABLE_SCHEMA) INTO approved
-            USING NEW.workspace_id, NEW.project_id, NEW.diary_date, NEW.diary_revision;
-        IF NOT approved THEN
-            RAISE EXCEPTION 'Pinned diary revision is not approved' USING ERRCODE = '23514';
+            SELECT revision, action FROM %1$I.diary_events e
+            WHERE e.workspace_id=$1 AND e.project_id=$2 AND e.diary_date=$3
+              AND e.version=$4
+        $query$, TG_TABLE_SCHEMA) INTO approval_revision, approval_action
+            USING NEW.workspace_id, NEW.project_id, NEW.diary_date, NEW.diary_approval_version;
+        IF approval_action IS DISTINCT FROM 'approve'
+           OR approval_revision IS DISTINCT FROM NEW.diary_revision THEN
+            RAISE EXCEPTION 'Release requires the exact approved diary revision' USING ERRCODE = '23514';
+        END IF;
+        EXECUTE format($query$
+            SELECT version, state FROM %1$I.diary_days
+            WHERE workspace_id=$1 AND project_id=$2 AND diary_date=$3
+        $query$, TG_TABLE_SCHEMA) INTO day_version, day_state
+            USING NEW.workspace_id, NEW.project_id, NEW.diary_date;
+        IF day_state IS DISTINCT FROM 'approved'
+           OR day_version IS DISTINCT FROM NEW.diary_approval_version THEN
+            RAISE EXCEPTION 'Pinned diary approval is no longer current' USING ERRCODE = '23514';
         END IF;
         RETURN NEW;
     END IF;
 
     IF OLD.state = 'released' AND NEW.state = 'superseded' THEN
         IF NEW.released_by IS DISTINCT FROM OLD.released_by
-           OR NEW.released_at IS DISTINCT FROM OLD.released_at THEN
+           OR NEW.released_at IS DISTINCT FROM OLD.released_at
+           OR NEW.diary_approval_version IS DISTINCT FROM OLD.diary_approval_version THEN
             RAISE EXCEPTION 'Supersession keeps the original release decision' USING ERRCODE = '23514';
         END IF;
         -- The successor correction must exist and be about to become the released version.
@@ -310,7 +376,8 @@ BEGIN
         RAISE EXCEPTION 'Measurement event does not continue its history' USING ERRCODE = '23514';
     END IF;
     EXECUTE format($query$
-        SELECT version, state, author_id, recorded_by, released_by FROM %1$I.quantity_measurements
+        SELECT version, state, author_id, recorded_by, released_by, diary_approval_version
+        FROM %1$I.quantity_measurements
         WHERE workspace_id=$1 AND project_id=$2 AND id=$3 AND version=$4
     $query$, TG_TABLE_SCHEMA) INTO measured
         USING NEW.workspace_id, NEW.project_id, NEW.measurement_id, NEW.measurement_version;
@@ -340,7 +407,8 @@ BEGIN
         END IF;
     ELSIF NEW.action = 'release' THEN
         IF NEW.previous_state <> 'draft' OR NEW.state <> 'released'
-           OR measured.state <> 'released' OR measured.released_by IS DISTINCT FROM NEW.actor_id THEN
+           OR measured.state <> 'released' OR measured.released_by IS DISTINCT FROM NEW.actor_id
+           OR measured.diary_approval_version IS NULL THEN
             RAISE EXCEPTION 'Invalid measurement release event' USING ERRCODE = '23514';
         END IF;
     END IF;

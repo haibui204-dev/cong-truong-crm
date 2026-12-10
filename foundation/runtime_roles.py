@@ -69,7 +69,7 @@ INSERT_COLUMNS = {
 UPDATE_COLUMNS = {"project_tasks": ("status","version"), "material_requests": ("state", "version", "revision"),
                   "technical_dossiers": ("state", "version", "revision"),
                   "diary_days": ("state", "version", "revision"),
-                  "quantity_measurements": ("state", "released_by", "released_at"),
+                  "quantity_measurements": ("state", "released_by", "released_at", "diary_approval_version"),
                   "sandbox_sessions": ("token_hash", "expires_at")}
 EXPECTED_COLUMNS = {
     "workspaces": ("id",),
@@ -126,7 +126,8 @@ EXPECTED_COLUMNS = {
                               "diary_revision", "boq_version", "boq_item_id", "unit", "quantity",
                               "direction", "crew", "location", "evidence", "state", "uom_matches",
                               "author_id", "recorded_by", "created_at", "reason", "supersedes_version",
-                              "released_by", "released_at"),
+                              "released_by", "released_at", "diary_entry_id",
+                              "diary_approval_version"),
     "quantity_events": ("workspace_id", "project_id", "measurement_id", "event_version",
                         "measurement_version", "action", "previous_state", "state", "actor_id",
                         "reason", "command_key", "fingerprint", "occurred_at"),

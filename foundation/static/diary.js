@@ -189,11 +189,12 @@ function renderQuantities() {
     if (item.reason) lines.append(el("p","Lý do sửa: "+item.reason));
     if (item.released_by_name) lines.append(el("p",`Duyệt: ${item.released_by_name} · ${timeText(item.released_at)}`));
     if (item.evidence && item.evidence.length) lines.append(el("p","Minh chứng: "+item.evidence.join(", ")));
-    if (dayRole==="manager" && item.state==="draft") {
+    if (dayRole==="manager" && item.state==="draft"
+        && day.state==="approved" && day.selected_revision===day.revision) {
       const release=el("button","Duyệt khối lượng"); release.type="button";
       release.onclick=()=>run(()=>quantityCommand({action:"release",key:crypto.randomUUID(),
         measurement_id:item.measurement_id,expected_version:item.version,
-        diary_revision:item.diary_revision,note:null}));
+        diary_revision:item.diary_revision,diary_approval_version:day.version,note:null}));
       lines.append(release);
     }
     if (dayRole==="manager" && item.state==="released") {

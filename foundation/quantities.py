@@ -8,7 +8,7 @@ contributes to the cumulative quantity of its exact BoQ line.
 """
 from datetime import date
 from decimal import Decimal, InvalidOperation
-from hashlib import sha256
+from hashlib import md5, sha256
 import json
 import re
 from uuid import UUID, uuid4
@@ -22,9 +22,11 @@ MAX_VERSION = 2**31 - 1
 MAX_EVIDENCE = 20
 UNITS = ("m", "m2", "m3", "kg", "t", "cai", "bo", "cong", "ls")
 QUANTITY = re.compile(r"(?:0|[1-9][0-9]{0,8})(?:\.[0-9]{1,3})?")
+DIARY_ENTRY_NAMESPACE = "c59-diary-entry/v1/"
 RECEIPT = "measurement_id, measurement_version AS version, event_version, action, state, occurred_at"
 SELECT = ("q.id AS measurement_id, q.version, q.state, q.quantity::text AS quantity, q.unit,"
-          " q.uom_matches, q.diary_date, q.diary_revision, q.boq_version, q.boq_item_id,"
+          " q.uom_matches, q.diary_date, q.diary_revision, q.diary_entry_id,"
+          " q.diary_approval_version, q.boq_version, q.boq_item_id,"
           " w.code AS boq_code, b.name AS boq_name, b.unit AS boq_unit, q.crew, q.location,"
           " q.evidence, q.author_id, COALESCE(a.display_name, 'Tài khoản cũ') AS author,"
           " q.created_at, q.reason, q.supersedes_version, q.released_by,"
@@ -46,6 +48,18 @@ def _date(value):
     except (TypeError, ValueError):
         pass
     raise MaterialError(400, "Use YYYY-MM-DD dates")
+
+
+def diary_entry_id(workspace, project, diary_date):
+    """The stable UUID of one diary day in migration 010's immutable day identity.
+
+    Migration 011 derives the same value in its generated ``diary_entry_id``
+    column; this Python mirror lets callers verify the pin without trusting the
+    row. ``UUID(..., version=3)`` sets the RFC-4122 version and variant bits,
+    exactly like the SQL expression's ``'3'`` and ``89ab...`` translation.
+    """
+    name = f"{DIARY_ENTRY_NAMESPACE}{workspace}/{project}/{(diary_date - date(1, 1, 1)).days}"
+    return UUID(bytes=md5(name.encode("utf-8")).digest(), version=3)
 
 
 def _revision(value):
@@ -112,16 +126,20 @@ def _parse_correct(record):
 
 def _parse_release(record):
     _expect(record, {"action", "key", "measurement_id", "expected_version", "diary_revision",
-                     "note"}, "Invalid release fields")
+                     "diary_approval_version", "note"}, "Invalid release fields")
     measurement = identifier(record["measurement_id"])
     version = record["expected_version"]
     if type(version) is not int or not 1 <= version <= MAX_VERSION:
         raise MaterialError(400, "Invalid measurement version")
+    approval = record["diary_approval_version"]
+    if type(approval) is not int or not 1 <= approval <= MAX_VERSION:
+        raise MaterialError(400, "Invalid diary approval version")
     note = record["note"]
     return {
         "measurement_id": measurement,
         "expected_version": version,
         "diary_revision": _revision(record["diary_revision"]),
+        "diary_approval_version": approval,
         "reason": None if note is None else _short(note, 1000),
     }
 
@@ -166,7 +184,8 @@ def _event(db, scope, project, measurement, version, event_version, action, prev
 
 
 def _head(db, project, measurement):
-    return db.execute("""SELECT id, version, state, author_id, diary_date, diary_revision,
+    return db.execute("""SELECT id, version, state, author_id, recorded_by, diary_date,
+        diary_revision, diary_entry_id, diary_approval_version,
         boq_version, boq_item_id, unit, quantity::text AS quantity, direction, crew, location,
         evidence, uom_matches, released_by FROM quantity_measurements
         WHERE workspace_id=%s AND project_id=%s AND id=%s
@@ -231,14 +250,23 @@ def _revise(db, scope, project, data, key, fingerprint, *, release):
         raise MaterialError(409, "Measurement unit does not match the pinned BoQ line; held")
     if not head["evidence"]:
         raise MaterialError(400, "Release requires evidence references")
-    if head["author_id"] == scope.actor:
-        raise MaterialError(403, "The measurement author cannot release it")
-    approved = db.execute("""SELECT 1 FROM diary_events
-        WHERE workspace_id=%s AND project_id=%s AND diary_date=%s AND revision=%s
-          AND action='approve' LIMIT 1""",
-                          (*project, head["diary_date"], head["diary_revision"])).fetchone()
+    # A correction version (version > 1) is written by recorded_by: that writer is
+    # as ineligible as the original author, not just the identity author.
+    if scope.actor in (head["author_id"], head["recorded_by"]):
+        raise MaterialError(403, "The author or writer of this measurement version cannot release it")
+    # Pin the exact approving diary event of the exact pinned revision. Existence
+    # of *some* approval for the date/revision is not enough: the decision must be
+    # an approve event at the stated version and must still be the current one.
+    approved = db.execute("""SELECT 1 FROM diary_events e
+        JOIN diary_days d ON (d.workspace_id, d.project_id, d.diary_date)
+                           = (e.workspace_id, e.project_id, e.diary_date)
+        WHERE e.workspace_id=%s AND e.project_id=%s AND e.diary_date=%s
+          AND e.version=%s AND e.revision=%s AND e.action='approve'
+          AND d.state='approved' AND d.version=e.version""",
+                          (*project, head["diary_date"], data["diary_approval_version"],
+                           head["diary_revision"])).fetchone()
     if approved is None:
-        raise MaterialError(409, "Pinned diary revision is not approved")
+        raise MaterialError(409, "Pinned diary approval is not current for this revision")
     if head["version"] > 1:
         updated = db.execute("""UPDATE quantity_measurements SET state='superseded'
             WHERE workspace_id=%s AND project_id=%s AND id=%s AND version=%s AND state='released'""",
@@ -246,9 +274,11 @@ def _revise(db, scope, project, data, key, fingerprint, *, release):
         if updated != 1:
             raise MaterialError(409, "Measurement changed; reload before retry")
     updated = db.execute("""UPDATE quantity_measurements
-        SET state='released', released_by=%s, released_at=clock_timestamp()
+        SET state='released', released_by=%s, released_at=clock_timestamp(),
+            diary_approval_version=%s
         WHERE workspace_id=%s AND project_id=%s AND id=%s AND version=%s AND state='draft'""",
-                         (scope.actor, *project, head["id"], head["version"])).rowcount
+                         (scope.actor, data["diary_approval_version"], *project, head["id"],
+                          head["version"])).rowcount
     if updated != 1:
         raise MaterialError(409, "Measurement changed; reload before retry")
     return _event(db, scope, project, head["id"], head["version"],

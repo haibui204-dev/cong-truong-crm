@@ -37,7 +37,7 @@ function row(item) {
 }
 function render(data) {
   page=data; $("context").textContent=data.project_name; $("account").textContent=data.account_name;
-  $("summary").textContent=`Kế hoạch phiên bản ${data.schedule_revision ?? "—"} · BoQ ${data.boq_version ?? "—"} · Tính đến ${data.as_of}`;
+  $("summary").textContent=`Kế hoạch phiên bản ${data.schedule_revision ?? "—"} · BoQ ${data.boq_version ?? "—"} · Tính đến hết ngày ${data.as_of}`;
   $("empty").hidden=Boolean(data.items.length);
   $("empty").textContent=data.schedule_revision
     ? "Trang này chưa có hạng mục; dùng Tải thêm để xem tiếp."
@@ -54,7 +54,13 @@ async function load(more=false) {
     throw Object.assign(new Error("Phiên đăng nhập đã thay đổi. Hãy chọn lại dự án."),{status:403});
   }
   accountId=result.account_id;
-  if (!more) { $("items").replaceChildren(); $("delay-list").replaceChildren(); render(result); return; }
+  if (!more) {
+    // First load and reload replace the whole list: the response's own page must
+    // be rendered, not only its continuation appended later.
+    $("items").replaceChildren(...result.items.map(item=>row(item)));
+    render(result);
+    return;
+  }
   page.items.push(...result.items); page.delays.push(...result.delays);
   for (const item of result.items) $("items").append(row(item));
   render({...page, after:result.after});

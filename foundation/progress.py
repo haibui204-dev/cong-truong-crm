@@ -27,8 +27,18 @@ Semantics, applied per schedule item of one schedule revision:
   released quantity) and ``milestone_overdue`` (milestone date passed without
   positive completion evidence). An unmeasured task that has approved activity
   but no quantity basis reports ``unverified_completion``.
+
+``as_of`` is also a real upper bound on the actuals, not only delay arithmetic.
+The projection uses the whole Vietnam business day ``as_of``: only measurements
+whose release committed before the start of the next Vietnam day and diary
+approval decisions that had occurred by then are counted. A later release or
+approval therefore cannot clear an earlier warning, and an ``as_of`` page never
+reports activity dated after it. Reconstructed diary state comes from the latest
+event before the cut-off, so a day reopened or re-approved later reads as it
+stood at the cut-off. Busy timelines stay reproducible because every contributing
+row is immutable and carries its own commit time.
 """
-from datetime import date, datetime
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from zoneinfo import ZoneInfo
 
@@ -62,6 +72,15 @@ def as_of_date(value):
     raise MaterialError(400, "Use YYYY-MM-DD dates")
 
 
+def cutoff_at(as_of):
+    """The first instant after the Vietnam business day ``as_of``.
+
+    Actuals committed strictly before this UTC instant belong to the cut-off;
+    anything committed later does not, so the same ``as_of`` is reproducible.
+    """
+    return datetime.combine(as_of + timedelta(days=1), time.min, tzinfo=VIETNAM)
+
+
 def _authorize(db, scope, *, session_hash=None):
     # Same lock order as the other slices: session row, then membership row,
     # then a fresh-clock session recheck after any blocking wait.
@@ -88,25 +107,31 @@ def _selected(db, project, revision):
                       (*project, revision)).fetchone()
 
 
-def _rows(db, project, selected, limit, after):
+def _rows(db, project, selected, limit, after, cutoff):
     # One page of schedule items ordered by position; the quantity aggregate is
-    # bounded to the exact BoQ line pinned by each item. LEFT JOINs keep items
-    # without a line visible (their quantity is unlinked/unmeasured, not zero).
+    # bounded to the exact BoQ line pinned by each item and to releases committed
+    # before the cut-off. For each measurement identity only the latest version
+    # released by then counts, so a correction committed after ``as_of`` cannot
+    # change the earlier projection. LEFT JOINs keep items without a line visible
+    # (their quantity is unlinked/unmeasured, not zero).
     return db.execute("""
         SELECT i.position, i.id AS schedule_item_id, i.title, i.kind, i.boq_item_id,
                d.start_on, d.finish_on,
                w.code AS boq_code, l.name AS boq_name, nullif(l.unit, '') AS boq_unit,
                l.quantity::text AS line_quantity,
-               (SELECT count(*) FROM quantity_measurements q
+               (SELECT count(DISTINCT q.id) FROM quantity_measurements q
                  WHERE q.workspace_id=i.workspace_id AND q.project_id=i.project_id
                    AND q.boq_version=i.boq_version AND q.boq_item_id=i.boq_item_id
-                   AND q.direction='installed' AND q.state='released'
-                   AND q.unit=l.unit) AS released_versions,
+                   AND q.direction='installed' AND q.unit=l.unit
+                   AND q.released_at < %s) AS released_versions,
                (SELECT sum(q.quantity) FROM quantity_measurements q
                  WHERE q.workspace_id=i.workspace_id AND q.project_id=i.project_id
                    AND q.boq_version=i.boq_version AND q.boq_item_id=i.boq_item_id
-                   AND q.direction='installed' AND q.state='released'
-                   AND q.unit=l.unit)::text AS installed_quantity
+                   AND q.direction='installed' AND q.unit=l.unit
+                   AND q.released_at < %s
+                   AND q.version = (SELECT max(q2.version) FROM quantity_measurements q2
+                        WHERE q2.workspace_id=q.workspace_id AND q2.project_id=q.project_id
+                          AND q2.id=q.id AND q2.released_at < %s))::text AS installed_quantity
         FROM schedule_items i
         JOIN schedule_dates d
           ON (d.workspace_id,d.project_id,d.item_id,d.revision)
@@ -118,22 +143,33 @@ def _rows(db, project, selected, limit, after):
           ON (w.workspace_id,w.project_id,w.id)=(i.workspace_id,i.project_id,i.boq_item_id)
         WHERE i.workspace_id=%s AND i.project_id=%s AND i.position>%s
         ORDER BY i.position LIMIT %s""",
-                      (selected["revision"], *project, after or 0, limit + 1)).fetchall()
+                      (cutoff, cutoff, cutoff, selected["revision"], *project, after or 0,
+                       limit + 1)).fetchall()
 
 
-def _activity(db, project, item_ids):
+def _activity(db, project, item_ids, cutoff):
+    # Reconstruct each day's state at the cut-off from its immutable event log:
+    # a day counts only when its latest event before the cut-off is an approval,
+    # and the counted revision is the one that approval covered.
     if not item_ids:
         return {}
-    rows = db.execute("""SELECT dr.schedule_item_id,
+    rows = db.execute("""
+        WITH latest AS (
+            SELECT DISTINCT ON (e.workspace_id, e.project_id, e.diary_date)
+                   e.workspace_id, e.project_id, e.diary_date, e.revision, e.state
+            FROM diary_events e
+            WHERE e.workspace_id=%s AND e.project_id=%s AND e.occurred_at < %s
+            ORDER BY e.workspace_id, e.project_id, e.diary_date, e.version DESC
+        )
+        SELECT dr.schedule_item_id,
                count(*) AS approved_days, min(dr.diary_date) AS first_on,
                max(dr.diary_date) AS last_on
-        FROM diary_days dy
+        FROM latest l
         JOIN diary_revisions dr
           ON (dr.workspace_id,dr.project_id,dr.diary_date,dr.revision)
-           = (dy.workspace_id,dy.project_id,dy.diary_date,dy.revision)
-        WHERE dy.workspace_id=%s AND dy.project_id=%s AND dy.state='approved'
-          AND dr.schedule_item_id=ANY(%s)
-        GROUP BY dr.schedule_item_id""", (*project, item_ids)).fetchall()
+           = (l.workspace_id,l.project_id,l.diary_date,l.revision)
+        WHERE l.state='approved' AND dr.schedule_item_id=ANY(%s)
+        GROUP BY dr.schedule_item_id""", (*project, cutoff, item_ids)).fetchall()
     return {row["schedule_item_id"]: row for row in rows}
 
 
@@ -220,6 +256,7 @@ def read(db, scope, *, revision=None, as_of=None, limit=50, after=None, session_
         as_of = business_today()
     elif type(as_of) is not date:
         as_of = as_of_date(as_of)
+    cutoff = cutoff_at(as_of)
     project = (scope.workspace, scope.project)
     with db.transaction():
         role = _authorize(db, scope, session_hash=session_hash)
@@ -231,6 +268,7 @@ def read(db, scope, *, revision=None, as_of=None, limit=50, after=None, session_
             raise MaterialError(404, "Unknown schedule revision")
         selected = current if revision is None else _selected(db, project, revision)
         result = {"role": role, "project_name": project_name, "as_of": as_of,
+                  "as_of_cutoff": cutoff.isoformat(),
                   "current_revision": current_revision,
                   "schedule_revision": selected["revision"] if selected else None,
                   "boq_version": selected["boq_version"] if selected else None,
@@ -238,9 +276,9 @@ def read(db, scope, *, revision=None, as_of=None, limit=50, after=None, session_
                   "items": [], "delays": [], "after": None}
         if selected is None:
             return result
-        rows = _rows(db, project, selected, limit, after)
+        rows = _rows(db, project, selected, limit, after, cutoff)
         page = rows[:limit]
-        activity = _activity(db, project, [row["schedule_item_id"] for row in page])
+        activity = _activity(db, project, [row["schedule_item_id"] for row in page], cutoff)
         items = [_progress_row(row, activity, as_of) for row in page]
         result["items"] = items
         # The delay list is the delayed subset of this page; every row carries
