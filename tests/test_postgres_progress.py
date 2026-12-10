@@ -1,11 +1,16 @@
 """Row 10 progress and delay warnings: planned versus actual, explicit no-data."""
 import json
+from datetime import timedelta
+from secrets import token_bytes, token_urlsafe
 from urllib.request import urlopen
 from uuid import uuid4
 
+from playwright.sync_api import expect
+
 from foundation import progress
+from foundation.browser_app import password_verifier
 from foundation.material_requests import MaterialError, Scope
-from test_postgres_browser_app import BrowserFixture
+from test_postgres_browser_app import BrowserFixture, VIEWPORTS
 
 
 def boq_line(code, *, unit="m3", quantity="10.125"):
@@ -68,7 +73,23 @@ class ProgressTests(BrowserFixture):
     def release(self, manager, measurement, version):
         return self.http(manager, "POST", self.project_path + "/quantities", dict(
             action="release", key=str(uuid4()), measurement_id=measurement,
-            expected_version=version, diary_revision=1, note=None))
+            expected_version=version, diary_revision=1, diary_approval_version=3, note=None))
+
+    def second_manager(self):
+        """A manager who did not write the correction, eligible to release it."""
+        account, password, salt = uuid4(), token_urlsafe(18), token_bytes(16)
+        login = "progress-manager-b-" + uuid4().hex[:8]
+        with self.fixture.owner.transaction():
+            self.fixture.owner.execute("INSERT INTO accounts VALUES (%s)", (account,))
+            self.fixture.owner.execute(
+                "INSERT INTO project_members VALUES (%s,%s,%s,'manager')",
+                (self.author["workspace"], self.author["project"], account))
+            self.fixture.owner.execute(
+                """INSERT INTO sandbox_credentials
+                   (account_id,login,display_name,salt,verifier) VALUES (%s,%s,%s,%s,%s)""",
+                (account, login, "Quản lý B", salt, password_verifier(password, salt)))
+        return {"workspace": self.author["workspace"], "project": self.author["project"],
+                "account": account, "login": login, "password": password}
 
     def correct(self, manager, measurement, version, quantity, reason="Sửa khối lượng"):
         return self.http(manager, "POST", self.project_path + "/quantities", dict(
@@ -219,8 +240,11 @@ class ProgressTests(BrowserFixture):
         self.assertEqual(201, status, corrected)
         self.assertEqual("4.000", self.by_title(self.progress(
             member, "as_of=2026-12-10"))["Đổ bê tông móng"]["quantity"]["installed_quantity"])
-
-        status, correction = self.release(manager, draft["measurement_id"],
+        # The correcting manager wrote version 2 and cannot release it.
+        self.assertEqual(403, self.release(manager, draft["measurement_id"],
+                                           corrected["version"])[0])
+        manager_b = self.user(self.second_manager())
+        status, correction = self.release(manager_b, draft["measurement_id"],
                                           corrected["version"])
         self.assertEqual(201, status, correction)
         row = self.by_title(self.progress(member, "as_of=2026-12-10"))["Đổ bê tông móng"]
@@ -320,3 +344,98 @@ class ProgressTests(BrowserFixture):
         # A revision beyond the current one is unknown even before a plan exists.
         self.assertEqual(404, self.http(member, "GET",
                                         self.progress_path + "?revision=1")[0])
+
+    def test_as_of_cutoff_bounds_quantities_and_activity_to_commit_time(self):
+        manager, member = self.user(self.manager), self.user(self.author)
+        version, ids = self.publish_boq(manager, boq_line("MONG", quantity="4.000"))
+        item = schedule_item("Đổ bê tông móng", boq_id=ids["MONG"],
+                             start="2026-12-01", finish="2026-12-05")
+        self.publish_schedule(manager, version, item)
+        # Approved and released today against a diary dated 2026-12-03; the
+        # quantity would be 100.0% and the activity 2026-12-03 if time were ignored.
+        self.released_quantity(member, manager, item["id"], "2026-12-03", "4.00")
+
+        # The cut-off is the end of the as_of Vietnam business day.
+        self.assertEqual("2026-12-02T00:00:00+07:00",
+                         progress.cutoff_at(progress.as_of_date("2026-12-01")).isoformat())
+
+        # S3-R10-02: as_of 2026-12-01 must not report later activity or 100.0%.
+        early = self.by_title(self.progress(member, "as_of=2026-12-01"))["Đổ bê tông móng"]
+        self.assertEqual(("no_data", None, None, 0),
+                         (early["quantity"]["state"], early["quantity"]["installed_quantity"],
+                          early["quantity"]["progress_percent"], early["activity"]["approved_days"]))
+        self.assertNotIn("100.0", json.dumps(early, ensure_ascii=False))
+        self.assertNotIn("2026-12-03", json.dumps(early["activity"], ensure_ascii=False))
+
+        # After the planned finish but before the commit, the item is still
+        # delayed: a later release cannot clear the earlier warning.
+        late = self.by_title(self.progress(member, "as_of=2026-12-06"))["Đổ bê tông móng"]
+        self.assertEqual((True, True, 1, "no_data"),
+                         (late["delay"]["overdue"], late["delay"]["delayed"],
+                          late["delay"]["days_overdue"], late["quantity"]["state"]))
+        self.assertEqual(["no_diary_activity", "insufficient_quantity"], late["delay"]["reasons"])
+
+        # Boundary: the commit's own business day includes it; the day before
+        # excludes it. Derived from the stored release time, not the wall clock.
+        committed = self.db.execute("""SELECT (min(q.released_at) AT TIME ZONE 'Asia/Ho_Chi_Minh')::date
+            AS day FROM quantity_measurements q WHERE q.state IN ('released','superseded')"""
+                                    ).fetchone()["day"]
+        included = self.by_title(self.progress(member, f"as_of={committed}"))["Đổ bê tông móng"]
+        self.assertEqual(("reported", "4.000", "100.0", 1),
+                         (included["quantity"]["state"], included["quantity"]["installed_quantity"],
+                          included["quantity"]["progress_percent"],
+                          included["activity"]["approved_days"]))
+        before = self.by_title(self.progress(
+            member, f"as_of={committed - timedelta(days=1)}"))["Đổ bê tông móng"]
+        self.assertEqual(("no_data", None, 0),
+                         (before["quantity"]["state"], before["quantity"]["installed_quantity"],
+                          before["activity"]["approved_days"]))
+
+    def test_browser_renders_first_page_no_data_warnings_and_continuation(self):
+        manager, member = self.user(self.manager), self.user(self.author)
+        version, ids = self.publish_boq(
+            manager, boq_line("MONG"), boq_line("THEP", unit="kg", quantity="1000"),
+            boq_line("SON", unit="m2", quantity="5.000"))
+        fixtures = [
+            schedule_item("Đổ bê tông móng", boq_id=ids["MONG"],
+                          start="2026-12-01", finish="2026-12-05"),
+            schedule_item("Gia công thép", boq_id=ids["THEP"],
+                          start="2026-12-01", finish="2026-12-05"),
+            schedule_item("Sơn hoàn thiện", boq_id=ids["SON"],
+                          start="2026-12-01", finish="2026-12-05"),
+        ]
+        filler = [schedule_item(f"Hạng mục {n:02d}", start="2026-12-01", finish="2026-12-20")
+                  for n in range(48)]
+        self.publish_schedule(manager, version, *fixtures, *filler)
+        self.released_quantity(member, manager, fixtures[0]["id"], "2026-12-02", "4.00")
+        self.released_quantity(member, manager, fixtures[1]["id"], "2026-12-03", "1000", unit="kg")
+
+        url = self.primary + "/progress?project=" + self.path
+        with self.chromium() as browser:
+            for viewport in VIEWPORTS:
+                with self.subTest(viewport=viewport), browser.new_context(viewport=viewport) as context:
+                    page = context.new_page()
+                    errors = []
+                    page.on("pageerror", lambda error: errors.append(error.message))
+                    self.browser_login(page, self.author)
+                    page.goto(url)
+                    expect(page.locator("#workspace")).to_be_visible()
+                    # S3-R10-01: the first page itself must render its rows.
+                    expect(page.locator("#items article.progress-item")).to_have_count(50)
+                    expect(page.locator("#items")).to_contain_text("Đổ bê tông móng")
+                    expect(page.locator("#items")).to_contain_text("4.000 / 10.125 m3")
+                    expect(page.locator("#items")).to_contain_text(
+                        "Chưa có dữ liệu khối lượng đã duyệt (không phải 0%, không phải 100%)")
+                    expect(page.locator("#items")).to_contain_text("Thiếu khối lượng")
+                    expect(page.locator("#delay-list li")).not_to_have_count(0)
+                    self.assertTrue(page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
+                    # Continuation appends the final row and hides its button.
+                    expect(page.locator("#more")).to_be_visible()
+                    page.locator("#more").click()
+                    expect(page.locator("#items article.progress-item")).to_have_count(51)
+                    expect(page.locator("#more")).to_be_hidden()
+                    # Reload renders the first page again instead of clearing it.
+                    page.locator("#reload").click()
+                    expect(page.locator("#items article.progress-item")).to_have_count(50)
+                    expect(page.locator("#more")).to_be_visible()
+                    self.assertEqual([], errors)
