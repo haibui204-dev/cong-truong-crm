@@ -4,6 +4,8 @@ from secrets import token_bytes, token_urlsafe
 from threading import Barrier
 from uuid import uuid4
 
+from psycopg import errors
+
 from foundation import quantities
 from foundation.browser_app import password_verifier
 from foundation.material_requests import MaterialError, Scope
@@ -448,3 +450,42 @@ class QuantityTests(LoopbackProcessFixture, BrowserFixture):
         self.assertEqual([409], [value for kind, value in results if kind == "error"])
         self.assertEqual({"MONG": "3.000"}, self.totals(member)[0])
         self.assertEqual(4, self.event_count())
+
+    def test_schema_triggers_refuse_writer_release_and_unpinned_approval(self):
+        # Schema boundary of S3-R9-01/02: even a direct UPDATE that bypasses
+        # foundation.quantities must keep the exact-version writer out of the
+        # release decision and must require the exact approving event version.
+        manager, item_id, version = self.setup_work()
+        member = self.user(self.author)
+        self.approved_day(member, manager, item_id, "2026-12-02")
+        status, first = self.record(member, self.record_payload("2026-12-02", 1, "4.00"))
+        self.assertEqual(201, status, first)
+        self.assertEqual(201, self.release(manager, first["measurement_id"], 1)[0])
+        status, corrected = self.correct(manager, first["measurement_id"], 1, "3.00")
+        self.assertEqual(201, status, corrected)
+        self.assertEqual(2, corrected["version"])
+        manager_b = self.second_manager("manager-trigger")
+        release_sql = """UPDATE quantity_measurements SET state='released', released_by=%s,
+            released_at=clock_timestamp(), diary_approval_version=%s
+            WHERE workspace_id=%s AND project_id=%s AND id=%s AND version=%s"""
+
+        def direct_release(account, approval):
+            # Each probe needs its own connection: a failed statement aborts the
+            # transaction, so a shared connection could not run the next probe.
+            with self.fixture.runtime() as db:
+                with self.assertRaises(errors.CheckViolation):
+                    db.execute(release_sql, (account, approval,
+                                             self.author["workspace"], self.author["project"],
+                                             first["measurement_id"], 2))
+
+        before_events = self.event_count()
+        # The manager who wrote v2 cannot release v2 even with a valid approval pin.
+        direct_release(self.manager["account"], 3)
+        # A non-approval event version (2 = submit) cannot satisfy the exact pin.
+        direct_release(manager_b["account"], 2)
+        # Denial leaves released totals, draft state and event receipts untouched.
+        self.assertEqual({"MONG": "4.000"}, self.totals(member)[0])
+        self.assertEqual("draft", next(row for row in self.day_quantities(
+            member, "2026-12-02")["items"]
+            if row["version"] == 2)["state"])
+        self.assertEqual(before_events, self.event_count())
