@@ -5,6 +5,10 @@ Ported to API-only current main from legacy PRs:
 - #2 b2c8a9f: proposal return/revision/approval snapshots, scoped duties, whole-dong VND and version rules.
 - #3 c45a801: finance approval vs booking, reconcile/reopen, project/supplier authorization, overpayment.
 - #4 6d621a1: travel privacy/non-financial behavior, correspondence/personal inbox scope.
+- #5 bac76b1: synthetic backup/recovery (sessions cleared, independent copy) and allowlisted intake fixture.
+- #6 20489fa: multi-role payment case steps, actor duties, version race, history, no ledger side effects.
+- #7 c69645f: versioned technical dossier return/resubmit, competing decisions, retention and backup checks.
+- #8 941d2d4: commercial contract basis, finance-neutral advance/completion, approved-revision settlement.
 - #9 2a0ede5: Unicode input handling, returned-proposal inbox ownership, incomplete-body writer independence.
 
 The workflow assertions use the paginated read contract (limit/cursor) introduced
@@ -16,6 +20,7 @@ from contextlib import closing
 import sqlite3
 import http.client
 import json
+import os
 from pathlib import Path
 import socket
 import sys
@@ -30,6 +35,7 @@ import unittest
 from urllib.parse import urlencode
 
 import server as P
+import backup as B
 
 class PilotTests(unittest.TestCase):
     @classmethod
@@ -512,6 +518,311 @@ class PilotTests(unittest.TestCase):
             finally:
                 other.shutdown()
                 thread.join(timeout=3)
+
+    # --- Ported legacy #5 bac76b1: synthetic backup/recovery and intake fixture ---
+    def test_backup_rehydrates_independent_database_and_clears_old_sessions(self):
+        pm,worker,item,supplier=self.finance_setup("Phục hồi thử")
+        approved=self.finance_approve(pm,worker,item)
+        _,o,_=self.obligation(pm,approved,supplier)
+        self.assertEqual(self.payment(pm,o["id"],"RECOVERY-01",400000)[0],201)
+        _,task,_=self.assign(pm,task_title="Việc phục hồi thử")
+        with tempfile.TemporaryDirectory() as directory:
+            directory=Path(directory)
+            copy,restore=directory/"snapshot.db",directory/"restored.db"
+            B.copy_database(self.path,copy)
+            with self.assertRaises(FileExistsError):
+                B.copy_database(self.path,copy)
+            # os.open honours 0o600 on POSIX; native Windows reports 0o666.
+            if os.name=="posix":
+                self.assertEqual(copy.stat().st_mode & 0o777,0o600)
+            B.copy_database(copy,restore)
+            # Simulate subsequent writes in source: the restored copy stays independent.
+            self.assertEqual(self.payment(pm,o["id"],"RECOVERY-02",500000)[0],201)
+            with P.Sandbox(restore) as restored:
+                t=threading.Thread(target=restored.serve_forever,daemon=True)
+                t.start()
+                try:
+                    port=restored.server_port
+                    self.assertEqual(self.request("GET","/api/me",cookie=pm,port=port)[0],401)
+                    restored_pm=self.login("pm-a",port)
+                    restored_other=self.login("site-b",port)
+                    self.assertEqual(self.request("GET","/api/projects/A/finance",cookie=restored_other,port=port)[0],404)
+                    book=self.finance_book(restored_pm,port)
+                    row=next(x for x in book["obligations"] if x["id"]==o["id"])
+                    self.assertEqual((row["amount_vnd"],row["paid_vnd"],row["balance_vnd"]),(900000,400000,500000))
+                    self.assertEqual([x["voucher"] for x in book["vouchers"] if x["obligation"]==o["id"]],["RECOVERY-01"])
+                    events=self.collection("/api/projects/A/audit",restored_pm,port)
+                    self.assertEqual(next(x for x in events if x["task"]==task["id"])["actor"],"pm-a")
+                finally:
+                    restored.shutdown()
+                    t.join(timeout=3)
+
+    def test_intake_accepts_enums_only_and_never_populates_live_workflow(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp=Path(tmp)
+            source=tmp/"fixture.csv"
+            target=tmp/"fixture.db"
+            path=Path(__file__).resolve().parents[1]/"pilot"/"intake_fixture.py"
+            def run():
+                return subprocess.run([sys.executable,"-B",str(path),str(source),str(target)],
+                                      check=False,capture_output=True)
+            for invalid in (
+                "kind,observed_state,name\ntechnical,completed,person\n",
+                "kind,observed_state\ntechnical,free-text\n",
+                "kind,observed_state\n"+"contract,approved\n"*51,
+            ):
+                source.write_text(invalid)
+                self.assertEqual(run().returncode,1)
+                self.assertFalse(target.exists())
+            source.write_text("kind,observed_state\npayment,approved\ntechnical,completed\n")
+            built=run()
+            self.assertEqual(built.returncode,0,built.stderr)
+            self.assertNotIn(b"pm-a:",built.stdout)
+            self.assertEqual(run().returncode,1)
+            with closing(P.db(target)) as con, con:
+                # Bind an existing test session to the fixture to check the HTTP sharing boundary.
+                cookie=self.login("pm-a")
+                with closing(P.db(self.path)) as source_db:
+                    hashed=P.hashlib.sha256(cookie.split("=",1)[1].encode()).digest()
+                    saved=source_db.execute("SELECT * FROM sessions WHERE token=?",(hashed,)).fetchone()
+                    con.execute("INSERT INTO sessions VALUES(?,?,?)",tuple(saved))
+                for table in ("tasks","proposals","obligations","payment_records"):
+                    self.assertEqual(con.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0],0)
+            with P.Sandbox(target) as service:
+                t=threading.Thread(target=service.serve_forever,daemon=True)
+                t.start()
+                try:
+                    port=service.server_port
+                    rows=self.collection("/api/projects/C/intake-samples",cookie,port)
+                    self.assertEqual([r["observed_state"] for r in rows],["approved","completed"])
+                    self.assertEqual(self.request("GET","/api/projects/C/intake-samples",port=port)[0],401)
+                    self.assertEqual(self.collection("/api/projects/A/intake-samples",cookie,port),[])
+                finally:
+                    service.shutdown()
+                    t.join(timeout=3)
+
+    # --- Ported legacy #6 20489fa: multi-role payment case over HTTP ---
+    def test_payment_case_steps_handoff_and_no_finance_side_effect(self):
+        author,technical,finance,director,archive,outside=[self.login(u) for u in
+            ("site-a","pm-a","finance-a","director-a","archive-a","site-b")]
+        endpoint="/api/projects/A/payment-cases"
+        fields={"title":"Thanh toán mẫu","invoice_ref":"MAU-HD-01","period_ref":"MAU-KY-01","due":"2027-03-01"}
+        self.assertEqual(self.request("POST",endpoint,{**fields,"invoice_ref":"thông tin thật"},author)[0],400)
+        status,data,_=self.request("POST",endpoint,fields,author)
+        self.assertEqual((status,data["state"]),(201,"technical_review"))
+        claim=data["id"]
+        url="/api/payment-cases/"+claim
+        def advance(user,version):
+            return self.request("PATCH",url,{"action":"advance","version":version,"reason":"Có căn cứ thử"},user)
+        def visible(user):
+            return claim in {x["id"] for x in self.collection("/api/inbox",user)}
+        self.assertEqual(self.request("GET",url,cookie=outside)[0],404)
+        self.assertEqual(advance(outside,1)[0],404)
+        self.assertEqual(advance(author,1)[0],403)
+        self.assertEqual(advance(director,1)[0],403)
+        self.assertTrue(visible(technical))
+        self.assertFalse(visible(finance))
+        self.assertEqual(advance(technical,1)[1]["state"],"finance_review")
+        self.assertFalse(visible(technical))
+        self.assertTrue(visible(finance))
+        self.assertEqual(advance(finance,1)[0],409)
+        self.assertEqual(advance(finance,2)[1]["state"],"approval")
+        self.assertEqual(advance(director,3)[1]["state"],"approved")
+        self.assertTrue(visible(archive))
+        book=self.finance_book(technical)
+        self.assertFalse(any(x["proposal"]==claim for x in book["obligations"]))
+        self.assertFalse(any(x["id"]==claim for x in book["eligible"]))
+        self.assertEqual(advance(director,4)[0],403)
+        race=threading.Barrier(2)
+        def finish(_):
+            race.wait(timeout=3)
+            return advance(archive,4)[0]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertEqual(sorted(pool.map(finish,range(2))),[200,409])
+        done=self.request("GET",url,cookie=author)[1]
+        self.assertEqual((done["state"],done["version"]),("completed",5))
+        self.assertFalse(visible(archive))
+        self.assertEqual([x["actor"] for x in done["history"]],
+                         ["site-a","pm-a","finance-a","director-a","archive-a"])
+        with closing(P.db(self.path)) as con,con:
+            with self.assertRaises(sqlite3.IntegrityError):
+                con.execute("DELETE FROM payment_case_events WHERE claim=?",(claim,))
+
+    # --- Ported legacy #7 c69645f: versioned technical dossier review ---
+    def test_technical_return_resubmit_preserves_history_and_does_not_book(self):
+        author,pm,outside=[self.login(u) for u in ("site-a","pm-a","site-b")]
+        listing="/api/projects/A/technical"
+        fields={"title":"Nghiệm thu giả","category":"acceptance","due":"2027-03-11",
+                "reference":"MAU-KT-01","scope":"Hạng mục thử","evidence":"Bằng chứng mẫu A"}
+        self.assertEqual(self.request("POST",listing,{**fields,"reference":"chứng từ thật"},author)[0],400)
+        self.assertNotIn(fields["title"],[x["title"] for x in self.collection(listing,author)])
+        status,item,_=self.request("POST",listing,fields,author)
+        self.assertEqual((status,item["state"],item["version"]),(201,"submitted",1))
+        key=item["id"]
+        path="/api/technical/"+key
+        def change(c,action,version,**extra):
+            return self.request("PATCH",path,dict(action=action,version=version,**extra),c)
+        def queued(c):
+            return key in {x["id"] for x in self.collection("/api/inbox",c)}
+        self.assertEqual(self.request("GET",path,cookie=outside)[0],404)
+        self.assertEqual(change(outside,"approve",1,reason="Sai quyền")[0],404)
+        self.assertEqual(change(author,"approve",1,reason="Tự duyệt")[0],403)
+        self.assertEqual(change(pm,"resubmit",1,**fields)[0],403)
+        self.assertTrue(queued(pm))
+        self.assertEqual(change(pm,"return",1,reason="  ")[0],400)
+        returned=change(pm,"return",1,reason="Bổ sung mẫu")[1]
+        self.assertEqual(returned["state"],"returned")
+        self.assertTrue(queued(author))
+        self.assertFalse(queued(pm))
+        revised={**fields,"reference":"MAU-KT-02","evidence":"Bằng chứng mẫu B"}
+        self.assertEqual(change(author,"resubmit",1,**revised)[0],409)
+        self.assertEqual(change(author,"resubmit",2,**revised)[1]["revision"],2)
+        self.assertFalse(queued(author))
+        self.assertTrue(queued(pm))
+        self.assertEqual(change(pm,"approve",2,reason="Bản cũ")[0],409)
+        approved=change(pm,"approve",3,reason="Đủ tiêu chí")[1]
+        self.assertEqual((approved["state"],approved["version"]),("approved",4))
+        self.assertEqual([(x["reference"],x["outcome"],x["evidence"]) for x in approved["history"]],
+                         [("MAU-KT-02","approved","Bằng chứng mẫu B"),("MAU-KT-01","returned","Bằng chứng mẫu A")])
+        self.assertFalse(queued(pm))
+        self.assertEqual(change(author,"resubmit",4,**revised)[0],409)
+        finance=self.finance_book(pm)
+        self.assertFalse(any(x.get("proposal",x["id"])==key for x in finance["eligible"]+finance["obligations"]))
+        with closing(P.db(self.path)) as con,con:
+            for name in ("technical_revisions","technical_decisions"):
+                with self.assertRaises(sqlite3.IntegrityError):
+                    con.execute(f"DELETE FROM {name} WHERE dossier=?",(key,))
+
+    def test_technical_concurrent_decisions_and_author_manager_cannot_self_approve(self):
+        author,manager=self.login("site-a"),self.login("pm-a")
+        path="/api/projects/A/technical"
+        fields={"title":"Bản vẽ thử","category":"drawing","due":"2027-03-12",
+                "reference":"MAU-KT-C2","scope":"Mô tả","evidence":"Bằng chứng giả"}
+        _,own,_=self.request("POST",path,fields,manager)
+        data={"action":"approve","version":1,"reason":"Kiểm tra"}
+        self.assertEqual(self.request("PATCH","/api/technical/"+own["id"],data,manager)[0],403)
+        _,row,_=self.request("POST",path,fields,author)
+        direct="/api/technical/"+row["id"]
+        race=threading.Barrier(2)
+        def decide(action):
+            race.wait(timeout=3)
+            return self.request("PATCH",direct,{**data,"action":action},manager)[0]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertEqual(sorted(pool.map(decide,["approve","return"])),[200,409])
+        latest=self.request("GET",direct,cookie=manager)[1]
+        self.assertEqual(latest["version"],2)
+        self.assertEqual(len(latest["history"]),1)
+        self.assertIn(latest["history"][0]["outcome"],("approved","returned"))
+
+    # --- Ported legacy #8 941d2d4: commercial contract/advance/settlement checks ---
+    def commercial_change(self,cookie,row,action,**extra):
+        return self.request("PATCH","/api/commercial/"+row["id"],
+                            {"action":action,"reason":"Ý kiến mẫu","version":row["version"],**extra},cookie)
+
+    def test_contract_revision_approval_does_not_change_basis_or_finance(self):
+        pm,a,b=[self.login(u) for u in ("pm-a","site-a","site-b")]
+        path="/api/projects/A/commercial"
+        before=self.finance_book(pm)
+        fields=self.commercial_fields("contract")
+        code,row,_=self.request("POST",path,fields,a)
+        self.assertEqual(code,201)
+        self.assertEqual(self.request("GET","/api/commercial/"+row["id"],cookie=b)[0],404)
+        self.assertEqual(self.commercial_change(a,row,"approve")[0],403)
+        code,returned,_=self.commercial_change(pm,row,"return",reason="Thiếu hạng mục")
+        self.assertEqual(code,200)
+        self.assertIn(row["id"],[r["id"] for r in self.collection("/api/inbox",a)])
+        self.assertEqual(self.commercial_change(a,returned,"resubmit",basis="MAU-HD-KHAC")[0],400)
+        code,revised,_=self.commercial_change(a,returned,"resubmit",reference="MAU-BAN-B",content="Đủ hạng mục")
+        self.assertEqual(code,200)
+        self.assertEqual(self.commercial_change(pm,row,"approve")[0],409)
+        gate=threading.Barrier(2)
+        def approve(_):
+            gate.wait(timeout=3)
+            return self.commercial_change(pm,revised,"approve")[0]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertEqual(sorted(pool.map(approve,range(2))),[200,409])
+        _,readback,_=self.request("GET","/api/commercial/"+row["id"],cookie=a)
+        self.assertEqual((readback["basis"],readback["state"]),("MAU-HD-GOC","approved"))
+        self.assertEqual([v["reference"] for v in readback["history"]],["MAU-BAN-B","MAU-BAN-A"])
+        self.assertEqual([(e["revision"],e["action"],e["reason"]) for e in readback["events"] if e["action"] in ("return","approve")],
+                         [(2,"approve","Ý kiến mẫu"),(1,"return","Thiếu hạng mục")])
+        self.assertEqual(self.finance_book(pm),before)
+
+    def test_advance_approval_and_completion_leave_financial_totals_unchanged(self):
+        pm,a,fin,dir_,archive,b=[self.login(u) for u in ("pm-a","site-a","finance-a","director-a","archive-a","site-b")]
+        before=self.finance_book(pm)
+        fields=self.commercial_fields("advance")
+        url="/api/projects/A/commercial"
+        self.assertEqual(self.request("POST",url,{**fields,"amount_vnd":True},a)[0],400)
+        _,row,_=self.request("POST",url,fields,a)
+        self.assertEqual(self.request("GET","/api/commercial/"+row["id"],cookie=pm)[0],404)
+        self.assertEqual(self.commercial_change(b,row,"review")[0],404)
+        self.assertEqual(self.commercial_change(dir_,row,"approve")[0],403)
+        self.assertEqual(self.commercial_change(archive,row,"complete")[0],403)
+        _,checked,_=self.commercial_change(fin,row,"review")
+        self.assertEqual(checked["state"],"approval")
+        self.assertEqual(self.commercial_change(fin,checked,"approve")[0],403)
+        _,approved,_=self.commercial_change(dir_,checked,"approve")
+        self.assertEqual(approved["state"],"approved")
+        self.assertEqual(self.finance_book(pm),before)
+        _,done,_=self.commercial_change(archive,approved,"complete")
+        self.assertEqual(done["state"],"completed")
+        self.assertEqual(self.finance_book(pm),before)
+
+    def test_settlement_links_only_approved_acceptance_revision_and_keeps_replacement(self):
+        pm,a,fin,dir_,archive,b=[self.login(u) for u in ("pm-a","site-a","finance-a","director-a","archive-a","site-b")]
+        fields={"title":"Nghiệm thu quyết toán mẫu","category":"acceptance","due":"2027-04-10",
+                "reference":"MAU-NT-V1","scope":"Phạm vi mẫu","evidence":"Bằng chứng A"}
+        url="/api/projects/A/technical"
+        _,v1,_=self.request("POST",url,fields,a)
+        tech="/api/technical/"+v1["id"]
+        _,ret,_=self.request("PATCH",tech,{"version":1,"action":"return","reason":"Bổ sung"},pm)
+        _,v2,_=self.request("PATCH",tech,{**fields,"version":ret["version"],"action":"resubmit",
+                                                   "reference":"MAU-NT-V2"},a)
+        options="/api/projects/A/acceptance-options"
+        self.assertNotIn(v1["id"],[v["id"] for v in self.collection(options,a)])
+        self.assertEqual(self.request("PATCH",tech,{"version":v2["version"],"action":"approve","reason":"Đủ"},pm)[0],200)
+        self.assertIn((v1["id"],2),[(v["id"],v["revision"]) for v in self.collection(options,a)])
+        self.assertEqual(self.request("GET",options,cookie=b)[0],404)
+        # Create approved evidence for the other project with synthetic membership in the test database.
+        with closing(P.db(self.path)) as c,c:
+            c.execute("INSERT INTO technical_cases VALUES(?,?,?,?,?,?,1,2,'approved')",
+                      ("b"*24,"B","site-b","B mẫu","acceptance","2027-04-08"))
+            c.execute("INSERT INTO technical_revisions VALUES(?,1,?,?,?,0)",("b"*24,"MAU-NGOAI","Mẫu","Mẫu"))
+            c.execute("INSERT INTO technical_decisions VALUES(?,1,?,'approved',?,0)",("b"*24,"pm-a","Mẫu"))
+        before=self.finance_book(pm)
+        fields={**self.commercial_fields("settlement"),"technical_id":v1["id"],"technical_revision":2,
+                "invoice_ref":"MAU-INV-01","amount_vnd":1000,"replacement_ref":"MAU-INV-02","replacement_amount":900}
+        route="/api/projects/A/commercial"
+        for changes in ({"technical_revision":1},{"technical_id":"b"*24,"technical_revision":1},
+                        {"replacement_ref":"MAU-INV-01"},{"replacement_amount":0}):
+            self.assertEqual(self.request("POST",route,{**fields,**changes},a)[0],400)
+        code,row,_=self.request("POST",route,fields,a)
+        self.assertEqual(code,201)
+        self.assertEqual(self.request("GET","/api/commercial/"+row["id"],cookie=b)[0],404)
+        _,checked,_=self.commercial_change(fin,row,"review")
+        _,approved,_=self.commercial_change(dir_,checked,"approve")
+        _,done,_=self.commercial_change(archive,approved,"complete")
+        self.assertEqual(done["state"],"completed")
+        _,readback,_=self.request("GET","/api/commercial/"+row["id"],cookie=a)
+        saved=readback["history"][0]
+        self.assertEqual((saved["acceptance"]["id"],saved["acceptance"]["revision"],saved["period"]),
+                         (v1["id"],2,"MAU-KY-01"))
+        self.assertEqual((saved["invoice_ref"],saved["replacement_ref"],saved["review_amount_vnd"]),
+                         ("MAU-INV-01","MAU-INV-02",900))
+        self.assertEqual([v["revision"] for v in self.request("GET",tech,cookie=a)[1]["history"]],[2,1])
+        self.assertEqual(self.finance_book(pm),before)
+        with closing(P.db(self.path)) as c,c:
+            for table in ("commercial_events","commercial_revisions"):
+                with self.assertRaises(sqlite3.IntegrityError):
+                    c.execute(f"DELETE FROM {table} WHERE dossier=?",(row["id"],))
+        restored=Path(self.temp.name)/"s10-restore.db"
+        B.copy_database(self.path,restored)
+        with closing(P.db(restored)) as c:
+            saved=P.commercial.dossier(c,row["id"],"site-a",None)
+            self.assertEqual(saved["history"][0]["review_amount_vnd"],900)
+            self.assertEqual(saved["events"][0]["action"],"complete")
 
     def test_input_validation_and_api_only_entry_point(self):
         # Current main serves the pilot API-only: the legacy static entry point

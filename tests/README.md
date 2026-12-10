@@ -58,14 +58,26 @@ server loopback trong `pilot/`. Workflow `pilot-sqlite-api.yml` chạy chúng ch
 pull request vào `main`:
 
 ```sh
+python3 -B -m unittest discover -s tests -p test_payment_flow.py -v
 python3 -B -m unittest discover -s tests -p test_pilot_server.py -v
 python3 -B -m unittest discover -s tests -p test_pilot_reads.py -v
 ```
 
+- `test_payment_flow.py`: chính sách thuần cho hồ sơ thanh toán nhiều vai trò —
+  duyệt và hoàn thành là hai bước khác nhau, đúng vai trò, không tự duyệt/tái dùng
+  người xử lý, trạng thái cuối cùng là kết thúc.
 - `test_pilot_server.py`: đăng nhập/phiên, phạm vi thành viên và nhật ký, đề xuất
-  vật tư, tài chính, công tác/công văn và hộp việc qua HTTP.
+  vật tư, tài chính, công tác/công văn, hộp việc, hồ sơ thanh toán, hồ sơ kỹ thuật
+  theo phiên bản, hồ sơ thương mại (hợp đồng/tạm ứng/quyết toán), sao lưu SQLite
+  tổng hợp và fixture intake chỉ nhận dữ liệu mẫu qua HTTP.
 - `test_pilot_reads.py`: phân trang/cursor, tìm kiếm Unicode và số lượng truy vấn
   có giới hạn trên các trang đọc.
+
+`pilot/backup.py` (sao lưu tổng hợp: `verify`, `copy_database`, xóa phiên cũ) và
+`pilot/intake_fixture.py` (fixture mới chỉ nhận hai cột mã mẫu) chỉ dùng dữ liệu
+giả; đây không phải công cụ sao lưu vận hành. Trên native Windows `os.open`
+không giữ quyền `0600` (báo `0666`); kiểm tra quyền tệp chỉ chạy trên POSIX và
+CI Ubuntu là bằng chứng cho phần đó.
 
 ## M0 cũ
 
