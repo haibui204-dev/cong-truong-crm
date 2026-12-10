@@ -51,6 +51,6 @@ Use the disposable PostgreSQL fixture and the pinned Chromium setup in the [test
 .venv/bin/python -B -m unittest discover -s tests -p test_postgres_processes.py -v
 ```
 
-The [isolated recovery workflow](../.github/workflows/postgres-recovery.yml) and its [`test_postgres_recovery.py`](../tests/test_postgres_recovery.py) restore the attachment alongside its revision and verify access before serving it. The draft PR records the exact base, head and tested merge with the legacy pilot, PostgreSQL foundation and clean-cluster recovery results.
+The [isolated recovery workflow](../.github/workflows/postgres-recovery.yml) and its [`test_postgres_recovery.py`](../tests/test_postgres_recovery.py) restore the attachment alongside its revision and verify access before serving it. The draft PR records the exact base, head and tested merge with the PostgreSQL foundation, clean-cluster recovery and pilot API-only smoke results.
 
 Passing the combined gate gives synthetic PostgreSQL evidence for rows 1–5 of the [30-workflow register](feature-audit-and-delivery-plan-2026-11-30.md), or **5/30 (16.7%)**. Production business acceptance is **0/30**. The browser checks use Chromium desktop and mobile viewport sizes. Field acceptance requires a physical device and business-owner sign-off.
