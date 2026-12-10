@@ -51,6 +51,22 @@ các kiểm thử quyền tệp dùng POSIX `0600`, nên native Windows chưa đ
 dùng WSL2 với dữ liệu trong filesystem Linux cho bộ hiện tại. Khi thiếu database,
 dùng bằng chứng CI của đúng commit và ghi rõ môi trường đã kiểm chứng.
 
+## Pilot SQLite API (loopback, dữ liệu giả)
+
+Hai bộ dưới đây không cần PostgreSQL: mỗi kiểm thử tự tạo database SQLite tạm và
+server loopback trong `pilot/`. Workflow `pilot-sqlite-api.yml` chạy chúng cho
+pull request vào `main`:
+
+```sh
+python3 -B -m unittest discover -s tests -p test_pilot_server.py -v
+python3 -B -m unittest discover -s tests -p test_pilot_reads.py -v
+```
+
+- `test_pilot_server.py`: đăng nhập/phiên, phạm vi thành viên và nhật ký, đề xuất
+  vật tư, tài chính, công tác/công văn và hộp việc qua HTTP.
+- `test_pilot_reads.py`: phân trang/cursor, tìm kiếm Unicode và số lượng truy vấn
+  có giới hạn trên các trang đọc.
+
 ## M0 cũ
 
 - `node --test tests/model.test.js`: 6 nhóm kiểm thử logic không cần thư viện bên ngoài.
