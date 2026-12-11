@@ -7,7 +7,10 @@ const claimsBase=base ? base.replace(/materials$/, "claims") : null;
 const advancesBase=base ? base.replace(/materials$/, "advances") : null;
 const settlementsBase=base ? base.replace(/materials$/, "settlements") : null;
 const UUID=/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+const CLAIM_PAGE_SIZE=50;
+const PARTY_TYPE_LABEL={owner:"Chủ đầu tư",subcontract:"Nhà thầu phụ"};
 let accountId=null, busy=false;
+let claimsPage={filter:null, cursor:null, history:[], after:null, loaded:false, stale:false};
 const pendingWrites=new Map();
 const money=value=>Number(value||0).toLocaleString("vi-VN");
 const LABEL={draft:"nháp", submitted:"đã gửi", returned:"bị trả lại", approved:"đã duyệt"};
@@ -22,12 +25,23 @@ async function api(url,method="GET",payload=null) {
   if (!response.ok) throw Object.assign(new Error(result.message || "Không thực hiện được."),{status:response.status});
   return result;
 }
+function hideIfAccessLost(error) {
+  if ([401,403,404].includes(error.status)) $("workspace").hidden=true;
+}
+function syncClaimControls() {
+  const disabled=busy || claimsPage.stale || !claimsPage.loaded;
+  $("claim-prev").disabled=disabled || claimsPage.history.length===0;
+  $("claim-next").disabled=disabled || claimsPage.after===null;
+  $("claim-filter-apply").disabled=busy;
+  $("claim-filter-clear").disabled=busy;
+}
 async function run(fn) {
-  if (busy) return; busy=true; notice();
+  if (busy) return;
+  busy=true; syncClaimControls(); notice();
   try { await fn(); } catch (error) {
-    if ([401,403,404].includes(error.status)) { $("workspace").hidden=true; }
+    hideIfAccessLost(error);
     notice(error.message || "Không kết nối được. Vui lòng thử lại.");
-  } finally { busy=false; }
+  } finally { busy=false; syncClaimControls(); }
 }
 function claimCard(row) {
   const li=el("li","");
@@ -47,12 +61,63 @@ function renderClaim(result) {
   const list=$("claim-revisions"); list.replaceChildren();
   for (const row of result.revisions) list.append(claimCard(row));
 }
-function renderClaims(result) {
-  const list=$("claim-list"); list.replaceChildren();
-  if (!result.claims.length) list.append(el("li","Chưa có đề nghị thanh toán nào."));
-  for (const row of result.claims) {
-    list.append(el("li",`${row.claim_id} · ${row.party_name} · bản ${row.revision} · ${money(row.amount_vnd)} VND · ${LABEL[row.state]||row.state}`));
+function renderClaims(rows, filter, history, cursor, after) {
+  const nodes=rows.map(row=>el("li",`${row.claim_id} · ${row.party_name} · bản ${row.revision} · ${money(row.amount_vnd)} VND · ${LABEL[row.state]||row.state}`));
+  if (!nodes.length) nodes.push(el("li",history.length ? "Không còn đề nghị trên trang này." : "Không tìm thấy đề nghị thanh toán."));
+  const scope=filter ? `${PARTY_TYPE_LABEL[filter.type]} · ${filter.id}` : "Tất cả đối tác";
+  $("claim-list").replaceChildren(...nodes);
+  $("claim-page-info").textContent=`Trang ${history.length+1} · ${rows.length} đề nghị · ${scope}`;
+  claimsPage={filter, history, cursor, after, loaded:true, stale:false};
+}
+async function showClaimsPage(filter=claimsPage.filter, history=[], cursor=null) {
+  const query=new URLSearchParams({limit:String(CLAIM_PAGE_SIZE)});
+  if (filter) {
+    query.set("party_type",filter.type); query.set("party_id",filter.id);
   }
+  if (cursor!==null) query.set("after",cursor);
+  const list=$("claim-list");
+  list.setAttribute("aria-busy","true");
+  try {
+    const result=await api(`${claimsBase}?${query}`);
+    if (!Array.isArray(result.claims) || result.claims.length>CLAIM_PAGE_SIZE ||
+        (result.after!==null && (typeof result.after!=="string" || !result.after ||
+           result.after===cursor || history.includes(result.after)))) {
+      throw new Error("Danh sách trả về không hợp lệ. Vui lòng thử lại.");
+    }
+    renderClaims(result.claims,filter,history,cursor,result.after);
+  } finally {
+    list.removeAttribute("aria-busy");
+  }
+}
+async function applyClaimsFilter(event) {
+  event.preventDefault();
+  if (busy) return;
+  const type=$("claim-party-type").value,id=$("claim-party-id").value.trim();
+  if ((type || id) && (!Object.hasOwn(PARTY_TYPE_LABEL,type) || !UUID.test(id))) {
+    notice("Chọn loại đối tác và nhập mã đối tác hợp lệ."); return;
+  }
+  await run(()=>showClaimsPage(type ? {type,id} : null));
+}
+async function clearClaimsFilter() {
+  await run(async()=>{
+    await showClaimsPage(null);
+    $("claim-party-type").value=""; $("claim-party-id").value="";
+  });
+}
+async function stepClaims(direction) {
+  if (busy || claimsPage.stale || !claimsPage.loaded) return;
+  const {filter,history,cursor,after}=claimsPage;
+  if ((direction==="next" && after===null) || (direction==="prev" && !history.length)) return;
+  await run(async()=>{
+    if (direction==="next") await showClaimsPage(filter,[...history,cursor],after);
+    else await showClaimsPage(filter,history.slice(0,-1),history.at(-1));
+    $("claim-list").focus({preventScroll:true});
+  });
+}
+function invalidateClaimsPage() {
+  claimsPage={...claimsPage,history:[],cursor:null,after:null,stale:true};
+  if (claimsPage.loaded) $("claim-page-info").textContent="Danh sách chưa cập nhật sau khi ghi. Bấm Tải bản mới nhất để về trang đầu.";
+  syncClaimControls();
 }
 function renderAdvances(result) {
   const list=$("advance-list"); list.replaceChildren();
@@ -75,11 +140,20 @@ async function loadClaim() {
   await run(async()=>{ renderClaim(await api(`${claimsBase}/${encodeURIComponent(id)}`)); });
 }
 async function refreshLists() {
-  renderClaims(await api(claimsBase));
+  await showClaimsPage();
   renderAdvances(await api(advancesBase));
   renderSettlements(await api(settlementsBase));
 }
-async function loadAll() { await run(refreshLists); }
+async function loadAll() {
+  await run(async()=>{
+    if (!$("context").textContent) {
+      const context=await api(base);
+      $("context").textContent=context.project_name || "Dự án";
+      $("account").textContent=context.account_name || "";
+    }
+    await refreshLists();
+  });
+}
 async function saveWrite(url, payload, clearIds, success) {
   const fingerprint=JSON.stringify(payload);
   const prior=pendingWrites.get(url);
@@ -101,11 +175,13 @@ async function saveWrite(url, payload, clearIds, success) {
     return;
   }
   pendingWrites.delete(url);
+  invalidateClaimsPage();
   for (const id of clearIds) $(id).value="";
   try {
     await refreshLists();
     notice(success);
-  } catch (_) {
+  } catch (error) {
+    hideIfAccessLost(error);
     notice(success+" Chưa tải lại được danh sách. Bấm Tải bản mới nhất, không ghi lại.");
   }
 }
@@ -141,13 +217,12 @@ document.addEventListener("DOMContentLoaded",()=>{
   if (!claimsBase) { notice("Thiếu tham số dự án hợp lệ."); return; }
   $("load-claim").addEventListener("click",loadClaim);
   $("reload").addEventListener("click",loadAll);
+  $("claims-filter").addEventListener("submit",applyClaimsFilter);
+  $("claim-filter-clear").addEventListener("click",clearClaimsFilter);
+  $("claim-prev").addEventListener("click",()=>stepClaims("prev"));
+  $("claim-next").addEventListener("click",()=>stepClaims("next"));
   $("record-advance").addEventListener("click",recordAdvance);
   $("record-settlement").addEventListener("click",recordSettlement);
   accountId=new URLSearchParams(location.search).get("account");
-  loadAll();
-  api(base).then(context=>{
-    $("context").textContent=context.project_name || "Dự án";
-    $("account").textContent=context.account_name || "";
-    $("workspace").hidden=false;
-  }).catch(error=>notice(error.message || "Không tải được dự án."));
+  return loadAll();
 });

@@ -19,8 +19,30 @@
   <ul id="claim-revisions" aria-label="Các bản đề nghị"></ul>
 </section>
 <section class="card">
-  <h2>Danh sách đề nghị</h2>
-  <ul id="claim-list" aria-label="Đề nghị thanh toán"></ul>
+  <h2 id="claim-list-title">Danh sách đề nghị</h2>
+  <form id="claims-filter" aria-label="Lọc danh sách đề nghị">
+    <div class="row">
+      <label>Loại đối tác
+        <select id="claim-party-type">
+          <option value="">Tất cả đối tác</option>
+          <option value="owner">Chủ đầu tư</option>
+          <option value="subcontract">Nhà thầu phụ</option>
+        </select>
+      </label>
+      <label>Mã đối tác (UUID)<input id="claim-party-id" maxlength="36" autocomplete="off" aria-describedby="claim-filter-hint"></label>
+    </div>
+    <p class="hint" id="claim-filter-hint">Để lọc, chọn loại và nhập mã đối tác.</p>
+    <div class="row">
+      <button id="claim-filter-apply" type="submit" disabled>Áp dụng bộ lọc</button>
+      <button id="claim-filter-clear" type="button" disabled>Xóa bộ lọc</button>
+    </div>
+  </form>
+  <p id="claim-page-info" role="status" aria-live="polite">Chưa tải danh sách đề nghị.</p>
+  <ul id="claim-list" aria-labelledby="claim-list-title" aria-describedby="claim-page-info" tabindex="-1"></ul>
+  <nav class="row" aria-label="Phân trang danh sách đề nghị">
+    <button id="claim-prev" type="button" aria-controls="claim-list" disabled>Trang trước</button>
+    <button id="claim-next" type="button" aria-controls="claim-list" disabled>Trang sau</button>
+  </nav>
 </section>
 </div>
 <div class="columns">
