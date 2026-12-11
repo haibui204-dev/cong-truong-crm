@@ -35,9 +35,11 @@ LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     role text;
 BEGIN
-    SELECT p.role INTO role FROM project_counterparties p
-    WHERE p.workspace_id = NEW.workspace_id AND p.project_id = NEW.project_id
-      AND p.id = NEW.party_id;
+    EXECUTE format($query$
+        SELECT p.role FROM %1$I.project_counterparties p
+        WHERE p.workspace_id = $1 AND p.project_id = $2 AND p.id = $3
+    $query$, TG_TABLE_SCHEMA) INTO role
+        USING NEW.workspace_id, NEW.project_id, NEW.party_id;
     IF role IS NULL THEN
         RAISE EXCEPTION 'Certification party is missing' USING ERRCODE = '23514';
     END IF;
@@ -101,6 +103,7 @@ CREATE FUNCTION certification_allocation_check() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     previous record;
+    exists_earlier boolean;
 BEGIN
     IF NEW.state <> 'active' OR NEW.retired_at IS NOT NULL THEN
         RAISE EXCEPTION 'New allocation versions must start active' USING ERRCODE = '23514';
@@ -110,9 +113,12 @@ BEGIN
             RAISE EXCEPTION 'First allocation version has no predecessor or reason'
                 USING ERRCODE = '23514';
         END IF;
-        IF EXISTS (SELECT 1 FROM certification_allocations a
-                   WHERE a.workspace_id = NEW.workspace_id AND a.project_id = NEW.project_id
-                     AND a.id = NEW.id) THEN
+        EXECUTE format($query$
+            SELECT EXISTS (SELECT 1 FROM %1$I.certification_allocations a
+                WHERE a.workspace_id = $1 AND a.project_id = $2 AND a.id = $3)
+        $query$, TG_TABLE_SCHEMA) INTO exists_earlier
+            USING NEW.workspace_id, NEW.project_id, NEW.id;
+        IF exists_earlier THEN
             RAISE EXCEPTION 'Allocation version one already exists' USING ERRCODE = '23514';
         END IF;
         RETURN NEW;
@@ -121,10 +127,12 @@ BEGIN
         RAISE EXCEPTION 'Allocation remaps must supersede the exact previous version with a reason'
             USING ERRCODE = '23514';
     END IF;
-    SELECT measurement_id, party_type, party_id, direction, uom, state
-    INTO previous FROM certification_allocations
-    WHERE workspace_id = NEW.workspace_id AND project_id = NEW.project_id
-      AND id = NEW.id AND version = NEW.version - 1;
+    EXECUTE format($query$
+        SELECT measurement_id, party_type, party_id, direction, uom, state
+        FROM %1$I.certification_allocations
+        WHERE workspace_id = $1 AND project_id = $2 AND id = $3 AND version = $4
+    $query$, TG_TABLE_SCHEMA) INTO previous
+        USING NEW.workspace_id, NEW.project_id, NEW.id, NEW.version - 1;
     IF previous IS NULL THEN
         RAISE EXCEPTION 'Previous allocation version is missing' USING ERRCODE = '23514';
     END IF;
@@ -222,10 +230,12 @@ LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 DECLARE
     manager boolean;
 BEGIN
-    SELECT EXISTS (SELECT 1 FROM project_members m
-        WHERE m.workspace_id = NEW.workspace_id AND m.project_id = NEW.project_id
-          AND m.account_id = NEW.actor_id AND m.role = 'manager')
-    INTO manager;
+    EXECUTE format($query$
+        SELECT EXISTS (SELECT 1 FROM %1$I.project_members m
+            WHERE m.workspace_id = $1 AND m.project_id = $2
+              AND m.account_id = $3 AND m.role = 'manager')
+    $query$, TG_TABLE_SCHEMA) INTO manager
+        USING NEW.workspace_id, NEW.project_id, NEW.actor_id;
     IF NOT manager THEN
         RAISE EXCEPTION 'Certificate decision requires a project manager' USING ERRCODE = '23514';
     END IF;
@@ -327,13 +337,15 @@ CREATE TRIGGER certification_exceptions_protect BEFORE UPDATE OR DELETE
 CREATE FUNCTION certification_hold_source() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
 BEGIN
-    UPDATE certification_bases
-    SET held = true,
-        hold_reason = 'released measurement version ' || NEW.version::text || ' awaits QS remap',
-        held_source_version = NEW.version,
-        held_at = clock_timestamp()
-    WHERE workspace_id = NEW.workspace_id AND project_id = NEW.project_id
-      AND measurement_id = NEW.id;
+    EXECUTE format($query$
+        UPDATE %1$I.certification_bases
+        SET held = true,
+            hold_reason = 'released measurement version ' || $3::text || ' awaits QS remap',
+            held_source_version = $3,
+            held_at = clock_timestamp()
+        WHERE workspace_id = $1 AND project_id = $2 AND measurement_id = $4
+    $query$, TG_TABLE_SCHEMA)
+        USING NEW.workspace_id, NEW.project_id, NEW.version, NEW.id;
     RETURN NEW;
 END;
 $$;

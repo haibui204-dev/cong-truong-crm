@@ -137,7 +137,13 @@ class CertificationTests(LoopbackProcessFixture, BrowserFixture):
         self.assertEqual(201, status, draft)
         status, released = self.release(manager, draft["measurement_id"], 1)
         self.assertEqual(201, status, released)
-        return manager, member, draft["measurement_id"], boq_version, item_id
+        pin = self.fixture.owner.execute(
+            """SELECT boq_version, boq_item_id FROM quantity_measurements
+               WHERE workspace_id=%s AND project_id=%s AND id=%s AND version=1""",
+            (self.author["workspace"], self.author["project"],
+             draft["measurement_id"])).fetchone()
+        return (manager, member, draft["measurement_id"], pin["boq_version"],
+                str(pin["boq_item_id"]))
 
     def counterparty(self, manager, role, name, *, code, kind, boq_version, item_id,
                      quantity="32.000", unit="m3"):
@@ -150,6 +156,8 @@ class CertificationTests(LoopbackProcessFixture, BrowserFixture):
             kind=kind, code=code, title="Hợp đồng " + code,
             lines=[dict(boq_version=boq_version, boq_item_id=item_id, quantity=quantity,
                         unit=unit, rate_vnd="100000")]))
+        if status != 201:
+            print("AGREEMENT FAILED", status, agreement)
         self.assertEqual(201, status, agreement)
         return party["counterparty_id"], agreement["agreement_id"], agreement["lines"][0]["line_id"]
 
@@ -315,13 +323,16 @@ class CertificationTests(LoopbackProcessFixture, BrowserFixture):
         self.assertEqual([(1, "retired", "32.000"), (2, "active", "29.000")],
                          [(item["version"], item["state"], item["quantity"])
                           for item in row["allocations"]])
-        self.assertEqual([(1, "accepted", "30.000")],
+        self.assertEqual([("accepted", "30.000")],
                          [(item["decision"], item["quantity"]) for item in row["certificates"]])
         self.assertEqual([("open", "1.000")],
                          [(item["state"], item["excess"]) for item in row["exceptions"]])
-        # The exception is a QS flag only: no claim or payment table exists here.
-        self.assertEqual(0, self.fixture.owner.execute(
-            "SELECT count(*) AS n FROM certification_certificates WHERE quantity > 29").fetchone()["n"])
+        # The exception is a QS flag only: the accepted certificate is not
+        # rewritten or supplemented by any new certification.
+        self.assertEqual(1, self.fixture.owner.execute(
+            "SELECT count(*) AS n FROM certification_certificates").fetchone()["n"])
+        self.assertEqual(1, self.fixture.owner.execute(
+            "SELECT count(*) AS n FROM certification_exceptions WHERE state='open'").fetchone()["n"])
 
     # --- barrier-synchronised competing certification draws --------------
     def test_competing_certifications_one_commits_one_409_no_double_count(self):
@@ -405,13 +416,13 @@ class CertificationTests(LoopbackProcessFixture, BrowserFixture):
         self.assertEqual(400, status, error)
         status, error = self.http(member, "GET", self.certifications_path)
         self.assertEqual(400, status, error)
-        for asset, media in (("/certifications", "text/html"),
-                             ("/certifications.js", "text/javascript")):
+        for asset, media, needle in (("/certifications", "text/html", "Nghiệm thu"),
+                                     ("/certifications.js", "text/javascript", "certBase")):
             with urlopen(self.primary + asset, timeout=10) as response:
                 self.assertEqual(200, response.status)
                 self.assertIn(media, response.headers.get("Content-Type", ""))
                 body = response.read().decode("utf-8")
-                self.assertIn("Nghiệm thu", body)
+                self.assertIn(needle, body)
         # The page file itself is the served Vietnamese UI.
         self.assertIn("certifications.js", (BASE / "certifications.html").read_text("utf-8"))
 

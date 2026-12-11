@@ -421,7 +421,7 @@ def change(db, scope, record, session_hash=None):
         if receipt := _receipt(db, scope, key):
             if receipt.pop("fingerprint") != fingerprint:
                 raise MaterialError(409, "Certification command key reused")
-            return receipt
+            return receipt["result"]
         if action == "allocate":
             return _allocate(db, scope, project, data, key, fingerprint)
         if action == "remap":
@@ -521,5 +521,4 @@ def command_status(db, scope, key, session_hash=None):
         receipt = _receipt(db, scope, _uuid(key))
         if receipt is None:
             raise MaterialError(404, "Unknown certification command")
-        receipt.pop("fingerprint")
-        return receipt
+        return receipt["result"]
