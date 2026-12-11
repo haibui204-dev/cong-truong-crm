@@ -23,7 +23,9 @@ READ_TABLES = frozenset({"projects", "project_members", "material_requests", "ma
                          "quantity_measurements", "quantity_events",
                          "counterparty_organizations", "project_counterparties", "counterparty_contacts",
                          "agreements", "agreement_lines", "agreement_line_versions",
-                         "counterparty_commands"})
+                         "counterparty_commands",
+                         "supply_allowances", "supply_allowance_versions", "purchase_orders",
+                         "purchase_order_lines", "supply_commands"})
 TABLES = READ_TABLES | {"workspaces", "accounts", "schema_migrations"}
 INSERT_COLUMNS = {
     "boq_work_items": ("workspace_id", "project_id", "id", "code", "unit"),
@@ -68,6 +70,18 @@ INSERT_COLUMNS = {
                                 "unit", "quantity", "rate_vnd", "reason", "actor_id"),
     "counterparty_commands": ("workspace_id", "project_id", "actor_id", "command_key", "action",
                               "fingerprint", "result"),
+    "supply_allowances": ("workspace_id", "project_id", "id", "created_by"),
+    "supply_allowance_versions": ("workspace_id", "project_id", "allowance_id", "version",
+                                  "supersedes_version", "boq_version", "boq_item_id", "unit",
+                                  "limit_quantity", "reason", "actor_id"),
+    "purchase_orders": ("workspace_id", "project_id", "id", "supplier_id", "code", "state",
+                        "version", "created_by", "issued_by", "issued_at", "cancelled_by",
+                        "cancelled_at", "cancel_reason"),
+    "purchase_order_lines": ("workspace_id", "project_id", "order_id", "id", "position",
+                             "boq_version", "boq_item_id", "unit", "ordered_quantity",
+                             "unit_price_vnd", "created_by"),
+    "supply_commands": ("workspace_id", "project_id", "actor_id", "command_key", "action",
+                        "fingerprint", "result"),
     "project_tasks": ("workspace_id","project_id","id","assignee","title","scope","acceptance","due"),
     "task_events": ("workspace_id","project_id","task_id","version","actor","command_key","fingerprint","previous_status","status"),
     "material_requests": ("workspace_id", "project_id", "id", "author_id", "state", "version", "revision"),
@@ -86,6 +100,8 @@ UPDATE_COLUMNS = {"project_tasks": ("status","version"), "material_requests": ("
                   "technical_dossiers": ("state", "version", "revision"),
                   "diary_days": ("state", "version", "revision"),
                   "quantity_measurements": ("state", "released_by", "released_at", "diary_approval_version"),
+                  "purchase_orders": ("state", "version", "issued_by", "issued_at", "cancelled_by",
+                                      "cancelled_at", "cancel_reason"),
                   "sandbox_sessions": ("token_hash", "expires_at")}
 EXPECTED_COLUMNS = {
     "workspaces": ("id",),
@@ -163,6 +179,19 @@ EXPECTED_COLUMNS = {
                                 "actor_id", "created_at"),
     "counterparty_commands": ("workspace_id", "project_id", "actor_id", "command_key", "action",
                               "fingerprint", "result", "created_at"),
+    "supply_allowances": ("workspace_id", "project_id", "id", "created_by", "created_at"),
+    "supply_allowance_versions": ("workspace_id", "project_id", "allowance_id", "version",
+                                  "supersedes_version", "boq_version", "boq_item_id", "unit",
+                                  "limit_quantity", "reason", "actor_id", "created_at"),
+    "purchase_orders": ("workspace_id", "project_id", "id", "supplier_id", "code", "state",
+                        "version", "created_by", "created_at", "issued_by", "issued_at",
+                        "cancelled_by", "cancelled_at", "cancel_reason"),
+    "purchase_order_lines": ("workspace_id", "project_id", "order_id", "id", "position",
+                             "boq_version", "boq_item_id", "unit", "ordered_quantity",
+                             "unit_price_vnd", "amount_vnd", "received_quantity", "created_by",
+                             "created_at"),
+    "supply_commands": ("workspace_id", "project_id", "actor_id", "command_key", "action",
+                        "fingerprint", "result", "created_at"),
     "schema_migrations": ("name", "sha256", "applied_at"),
 }
 TABLE_PRIVILEGES = ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER", "MAINTAIN")
