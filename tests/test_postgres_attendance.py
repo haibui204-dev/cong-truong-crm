@@ -408,8 +408,16 @@ def test_browser_pagination_keeps_the_loaded_attendance_range():
             if len(calls) == 1:
                 result(route, span, "Cũ 1", "8.00", cursor_a)
             elif (span, after) == (applied, None):
-                if not any(call == (applied, None) for call in calls[:-1]):
+                attempt = calls.count((applied, None))
+                if attempt == 1:
                     route.fulfill(status=503, json={"message": "Tạm gián đoạn"})
+                elif attempt == 2:
+                    route.fulfill(json={
+                        "account_id": "55555555-5555-4555-8555-555555555555",
+                        "account_name": "Tài khoản mẫu", "project_name": "Công trường mẫu",
+                        "from": span[0], "to": span[1], "totals": [], "active_entries": 20,
+                        "active_hours_total": "99.00", "after": cursor_b, "items": [None],
+                    })
                 else:
                     pending.append(route)
             elif (span, after) == (calls[0][0], cursor_a):
@@ -446,6 +454,14 @@ def test_browser_pagination_keeps_the_loaded_attendance_range():
         expect(loaded_range).to_have_text("Đang xem: " + " → ".join(initial))
         expect(more).to_be_disabled()
 
+        page.locator("#range-load").click()
+        expect(page.locator("#notice")).to_contain_text("Không đọc được dữ liệu chấm công")
+        expect(entries).to_contain_text("Cũ 1")
+        expect(totals).to_contain_text("8.00")
+        expect(totals).not_to_contain_text("99.00")
+        expect(loaded_range).to_have_text("Đang xem: " + " → ".join(initial))
+        expect(more).to_be_disabled()
+
         set_range(initial)
         more.click()
         expect(entries.locator("li")).to_have_count(2)
@@ -470,5 +486,5 @@ def test_browser_pagination_keeps_the_loaded_attendance_range():
         expect(entries).to_contain_text("Mới 2")
         expect(totals).to_contain_text("12.00")
         expect(more).to_be_hidden()
-        assert calls == [(initial, None), (applied, None), (initial, cursor_a),
+        assert calls == [(initial, None), (applied, None), (applied, None), (initial, cursor_a),
                          (applied, None), (applied, cursor_b)]

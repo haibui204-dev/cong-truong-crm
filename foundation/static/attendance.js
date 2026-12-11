@@ -48,19 +48,13 @@ function entryRow(item) {
   }
   return li;
 }
-function renderTotals(result) {
+function totalRows(result) {
   const items=[];
   for (const total of result.totals) {
     items.push(el("li",`${total.business_date} · ${total.crew}: ${total.hours} giờ · ${total.member_count} người`));
   }
   items.push(el("li",`Tổng đang hiệu lực: ${result.active_hours_total} giờ · ${result.active_entries} dòng`));
-  $("totals").replaceChildren(...items);
-}
-function renderEntries(result,append) {
-  const items=result.items;
-  if (append) for (const item of items) $("entries").append(entryRow(item));
-  else $("entries").replaceChildren(...items.map(entryRow));
-  after=result.after;
+  return items;
 }
 function readRange() {
   return {from:$("range-from").value,to:$("range-to").value};
@@ -83,10 +77,23 @@ async function load(append=false) {
   if (typeof result.account_id!=="string" || (accountId && result.account_id!==accountId)) {
     throw Object.assign(new Error("Phiên đăng nhập đã thay đổi. Hãy chọn lại dự án."),{status:403});
   }
+  const invalidPage="Không đọc được dữ liệu chấm công. Vui lòng thử lại.";
+  if (!Array.isArray(result.items) || (!append && !Array.isArray(result.totals))
+      || (result.after!==null && typeof result.after!=="string")) throw new Error(invalidPage);
+  // Build detached rows before replacing totals, entries or the cursor.
+  let rows, totals;
+  try {
+    rows=result.items.map(entryRow);
+    if (!append) totals=totalRows(result);
+  } catch (_) { throw new Error(invalidPage); }
   accountId=result.account_id; $("context").textContent=result.project_name; $("account").textContent=result.account_name;
   $("workspace").hidden=false;
-  if (!append) renderTotals(result);
-  renderEntries(result,append);
+  if (append) $("entries").append(...rows);
+  else {
+    $("totals").replaceChildren(...totals);
+    $("entries").replaceChildren(...rows);
+  }
+  after=result.after;
   if (!append) {
     loadedRange={from,to};
     $("loaded-range").textContent=`Đang xem: ${from} → ${to}`;
