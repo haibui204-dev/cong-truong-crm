@@ -294,7 +294,7 @@ class App:
         portfolio_match = re.fullmatch(PORTFOLIO, path)
         portfolio_alert_match = re.fullmatch(PORTFOLIO_ALERTS, path)
         file_match = re.fullmatch(DOSSIER_FILES,path)
-        if query and path != "/api/projects" and not re.fullmatch(ROOT + r"(?:/[^/]+)?", path) and not re.fullmatch(TASKS,path) and not dossier_match and not boq_match and not diary_match and not quantity_match and not progress_match and not counterparty_match and not agreement_match and not allowance_match and not purchase_order_match and not stock_site_match and not delivery_match and not stock_match and not attendance_match and not certification_match and not claims_match and not advances_match and not settlements_match and not payables_match and not budget_match and not cashflow_match and not reports_match and not portfolio_match:
+        if query and path != "/api/projects" and not re.fullmatch(ROOT + r"(?:/[^/]+)?", path) and not re.fullmatch(TASKS,path) and not dossier_match and not boq_match and not diary_match and not quantity_match and not progress_match and not counterparty_match and not agreement_match and not allowance_match and not purchase_order_match and not stock_site_match and not delivery_match and not stock_match and not attendance_match and not certification_match and not claims_match and not advances_match and not settlements_match and not payables_match and not budget_match and not cashflow_match and not reports_match and not portfolio_match and not portfolio_alert_match:
             raise MaterialError(400,"Unexpected query")
         dossier_record = None
         if dossier_match and method == "POST" and dossier_match[3] is None:
