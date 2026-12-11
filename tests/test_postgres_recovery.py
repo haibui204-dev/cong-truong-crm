@@ -242,7 +242,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual((1, 2, 4), tuple(len(rows) for rows in dossiers_before.values()))
         before = historical_snapshot(source.owner, include_dossiers=True)
         migration_records = source.owner.execute("SELECT * FROM schema_migrations ORDER BY name").fetchall()
-        self.assertEqual(15, len(migration_records))
+        self.assertEqual(16, len(migration_records))
         self.assertEqual(["001_material_requests.sql", "002_browser_sessions.sql",
                           "003_runtime_membership_lock.sql", "004_project_tasks.sql",
                           "005_task_noop_receipts.sql", "006_technical_dossiers.sql",

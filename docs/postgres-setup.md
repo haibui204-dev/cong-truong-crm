@@ -59,6 +59,22 @@ correction marker changes. The loopback preview serves the forms at
 and the API at `GET/POST .../attendance` (member writes, `from`/`to`
 date-range reads with cursors; future Vietnam business dates are refused).
 
+Row 18 adds `016_certification.sql`: a capacity ledger per `(workspace, project,
+measurement, party_type, party_id, direction, uom)` keeps owner and each
+subcontract party independent, allocation links pin an exact contract-line
+revision and released measurement version and move active → retired only by an
+explicit QS remap, and certificates are immutable accepted snapshots of the
+allocation/measurement versions, contract revision, party, unit, direction,
+quantity, decision, actor/time and evidence. Releasing a measurement version
+holds every affected basis in the release transaction; while held no new
+allocation or certificate can consume stale capacity, accepted certificates and
+old links stay byte-identical, and a remap clears the hold only when active
+allocations fit the released source, recording any accepted excess as an open QS
+exception (never negative headroom). The loopback preview serves the read view at
+`/certifications?project=/api/workspaces/<workspace>/projects/<project>/materials`
+and the API at `GET/POST .../certifications` (manager-only writes,
+`measurement_id`-scoped read). Claims and payments are not created here.
+
 Row 10 progress warnings add no migration: `foundation/progress.py` is a
 read-only projection over those schedule, approved-diary, released-quantity and
 BoQ rows. It reports quantity progress only as `% khối lượng BoQ line`, with an
