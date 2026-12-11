@@ -8,10 +8,11 @@ rejected, return -> amend 28,000,000 -> approve revision 2 with revision 1 still
 readable, and an advance 10,000,000 applied to a settlement 6,000,000 leaving
 4,000,000 outstanding with a replayed receipt and a rejected second application.
 """
+from datetime import datetime, timezone
 from pathlib import Path
 from secrets import token_bytes, token_urlsafe
 from urllib.request import urlopen
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from foundation import claims
 from foundation.browser_app import password_verifier
@@ -255,6 +256,13 @@ class ClaimsTests(LoopbackProcessFixture, BrowserFixture):
         self.assertEqual(30_000_000, revision_two["certificates"][0]["certified_vnd"])
         self.assertEqual(28_000_000, revision_two["certificates"][0]["amount_vnd"])
         self.assertEqual(2_000_000, revision_two["certificates"][0]["remaining_vnd"])
+        status, listing = self.http(member, "GET", self.claims_path + "?limit=1")
+        self.assertEqual(200, status, listing)
+        self.assertIsNone(listing["after"])
+        self.assertEqual([(claim_id, 2, "approved", 28_000_000)], [
+            (row["claim_id"], row["revision"], row["state"], row["amount_vnd"])
+            for row in listing["claims"]
+        ])
         # Approval is an immutable decision with its own actor/time.
         decision = self.fixture.owner.execute(
             """SELECT actor_id, decided_at FROM claim_decisions
@@ -406,6 +414,86 @@ class ClaimsTests(LoopbackProcessFixture, BrowserFixture):
             manager, "GET", f"{self.claims_path}?party_type=subcontract&party_id={other_party_id}")
         self.assertEqual(200, status, listing)
         self.assertEqual([], listing["claims"])
+
+    def test_claim_list_bounds_ties_scopes_and_amounts_over_multiple_pages(self):
+        setup = self.setup_basis()
+        manager, member = setup["manager"], setup["member"]
+        party_id, certificate = setup["party_id"], setup["certificate_id"]
+        # Populate 103 valid synthetic drafts in one transaction (the same
+        # table constraints and deferred balance as API-created drafts).
+        # Deliberate timestamp ties cross both the default and maximum pages.
+        stamp = datetime(2026, 12, 11, 10, 12, 8, 130017, tzinfo=timezone.utc)
+        project = (self.author["workspace"], self.author["project"])
+        claim_ids = [UUID(int=i) for i in range(1, 104)]
+        amounts = [100_000 + i for i in range(1, 104)]
+        db = self.fixture.owner
+        with db.transaction(), db.cursor() as cur:
+            cur.executemany("""INSERT INTO payment_claims
+                (workspace_id, project_id, id, party_type, party_id, created_by, created_at)
+                VALUES (%s,%s,%s,'owner',%s,%s,%s)""",
+                            [(*project, c, party_id, self.manager["account"], stamp)
+                             for c in reversed(claim_ids)])
+            cur.executemany("""INSERT INTO claim_revisions
+                (workspace_id, project_id, claim_id, revision, amount_vnd, actor_id)
+                VALUES (%s,%s,%s,1,%s,%s)""",
+                            [(*project, c, amount, self.manager["account"])
+                             for c, amount in zip(claim_ids, amounts)])
+            cur.executemany("""INSERT INTO claim_certificate_links
+                (workspace_id, project_id, claim_id, revision, certificate_id, amount_vnd)
+                VALUES (%s,%s,%s,1,%s,%s)""",
+                            [(*project, c, certificate, amount)
+                             for c, amount in zip(claim_ids, amounts)])
+
+        status, first = self.http(manager, "GET", self.claims_path)
+        self.assertEqual(200, status, first)
+        self.assertEqual([str(c) for c in claim_ids[:50]],
+                         [r["claim_id"] for r in first["claims"]])
+        token = first["after"]
+        self.assertIsInstance(token, str)
+        status, second = self.http(manager, "GET", f"{self.claims_path}?after={token}")
+        self.assertEqual(200, status, second)
+        self.assertEqual(50, len(second["claims"]))
+        status, third = self.http(manager, "GET",
+                                  f"{self.claims_path}?after={second['after']}")
+        self.assertEqual(200, status, third)
+        self.assertEqual(3, len(third["claims"]))
+        self.assertIsNone(third["after"])
+        records = first["claims"] + second["claims"] + third["claims"]
+        self.assertEqual([str(c) for c in claim_ids], [r["claim_id"] for r in records])
+        self.assertEqual(amounts, [r["amount_vnd"] for r in records])
+        self.assertEqual(sum(amounts), sum(r["amount_vnd"] for r in records))
+        self.assertTrue(all(r["state"] == "draft" and r["revision"] == 1 for r in records))
+
+        filtered = f"{self.claims_path}?limit=100&party_type=owner&party_id={party_id}"
+        status, most = self.http(manager, "GET", filtered)
+        self.assertEqual(200, status, most)
+        self.assertEqual(100, len(most["claims"]))
+        status, tail = self.http(manager, "GET", f"{filtered}&after={most['after']}")
+        self.assertEqual(200, status, tail)
+        self.assertIsNone(tail["after"])
+        self.assertEqual(records, most["claims"] + tail["claims"])
+
+        for query in ("limit=0", "limit=101", "limit=01", "limit=", "limit=50&limit=50",
+                      "after=", "party_type=owner&party_id=not-a-uuid",
+                      f"limit=100&after={token}", f"after={most['after']}"):
+            with self.subTest(query=query):
+                self.assertEqual(400, self.http(manager, "GET", f"{self.claims_path}?{query}")[0])
+        self.assertEqual(400, self.http(member, "GET", f"{self.claims_path}?after={token}")[0])
+        self.assertEqual(404, self.http(self.user(self.outsider), "GET", self.claims_path)[0])
+
+        other_project = uuid4()
+        with db.transaction():
+            db.execute("INSERT INTO projects VALUES (%s,%s,%s)",
+                       (project[0], other_project, "Dự án kiểm thử độc lập"))
+            db.execute("INSERT INTO project_members VALUES (%s,%s,%s,'manager')",
+                       (project[0], other_project, self.manager["account"]))
+        other_path = f"/api/workspaces/{project[0]}/projects/{other_project}/claims"
+        self.assertEqual(400, self.http(manager, "GET", f"{other_path}?after={token}")[0])
+
+        for index_name in ("payment_claims_project_created", "payment_claims_party_created"):
+            index = db.execute("SELECT pg_catalog.to_regclass(%s)::text AS name",
+                               (index_name,)).fetchone()
+            self.assertEqual(index_name, index["name"])
 
     # --- schema backstops ------------------------------------------------
     def test_schema_refuses_rewrite_bad_link_and_non_manager_write(self):
