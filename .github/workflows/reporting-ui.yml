@@ -1,0 +1,33 @@
+name: CRM Reporting UI regression
+on:
+  pull_request:
+    paths:
+      - 'foundation/static/app.js'
+      - 'foundation/static/index.html'
+      - 'foundation/static/portfolio.*'
+      - 'foundation/static/reports.*'
+      - 'tests/reporting-navigation-ui.test.js'
+      - '.github/workflows/reporting-ui.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'foundation/static/app.js'
+      - 'foundation/static/index.html'
+      - 'foundation/static/portfolio.*'
+      - 'foundation/static/reports.*'
+      - 'tests/reporting-navigation-ui.test.js'
+      - '.github/workflows/reporting-ui.yml'
+permissions:
+  contents: read
+jobs:
+  reporting-ui:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Verify project/workspace navigation and Vietnam date defaults
+        env:
+          TZ: America/Los_Angeles
+        run: node --test tests/reporting-navigation-ui.test.js

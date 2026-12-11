@@ -1,7 +1,7 @@
 """Loopback-only WSGI adapter for the synthetic PostgreSQL slice."""
 from base64 import urlsafe_b64encode, urlsafe_b64decode
 from contextlib import closing
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from hashlib import scrypt, sha256
 from hmac import compare_digest, digest
 import json
@@ -26,6 +26,9 @@ STATIC = Path(__file__).with_name("static")
 COOKIE = "crm_sandbox"
 TTL = 3600
 MAX_BODY = 8192
+CLAIM_CURSOR_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+CLAIM_CURSOR_MICROSECOND = timedelta(microseconds=1)
+CLAIM_CURSOR_SIZE = 24  # signed UTC microseconds and UUID bytes
 MAX_DOSSIER_BODY = 65536
 ROOT = r"/api/workspaces/([^/]+)/projects/([^/]+)/materials"
 TASKS = r"/api/workspaces/([^/]+)/projects/([^/]+)/tasks(?:/([^/]+))?"
@@ -997,15 +1000,39 @@ class App:
             return 200, result, []
         try:
             fields = parse_qs(query, keep_blank_values=True, strict_parsing=True,
-                              max_num_fields=2)
-            if fields and (set(fields) != {"party_type", "party_id"}
-                           or any(len(value) != 1 for value in fields.values())):
+                              max_num_fields=4)
+            if (set(fields) - {"party_type", "party_id", "limit", "after"}
+                    or any(len(value) != 1 for value in fields.values())
+                    or ("party_type" in fields) != ("party_id" in fields)):
+                raise ValueError
+            size = fields.get("limit", [str(claims.DEFAULT_LIST_LIMIT)])[0]
+            if not re.fullmatch(r"[1-9][0-9]{0,2}", size):
+                raise ValueError
+            limit = int(size)
+            if limit > claims.MAX_LIST_LIMIT:
                 raise ValueError
         except ValueError as error:
             raise MaterialError(400, "Invalid claim page") from error
-        result = claims.list_claims(
-            db, scope, party_type=fields.get("party_type", [None])[0],
-            party_id=fields.get("party_id", [None])[0], session_hash=session_hash)
+        party_type = fields.get("party_type", [None])[0]
+        if party_type is not None and party_type not in claims.PARTY_TYPES:
+            raise MaterialError(400, "Invalid party filter")
+        party_id = uuid(fields["party_id"][0].lower()) if "party_id" in fields else None
+        binding = (f"claims/v1/{scope.workspace}/{scope.project}/{scope.actor}/"
+                   f"{party_type or '-'}/{party_id or '-'}/{limit}/")
+        anchor = None
+        if "after" in fields:
+            raw = self.cursor(binding, token=fields["after"][0], size=CLAIM_CURSOR_SIZE)
+            ticks = int.from_bytes(raw[:8], "big", signed=True)
+            anchor = (CLAIM_CURSOR_EPOCH + ticks * CLAIM_CURSOR_MICROSECOND,
+                      UUID(bytes=raw[8:]))
+        result = claims.list_claims(db, scope, party_type=party_type, party_id=party_id,
+                                   limit=limit, after=anchor, session_hash=session_hash)
+        next_anchor = result["after"]
+        if next_anchor is not None:
+            created_at, claim_id = next_anchor
+            ticks = (created_at - CLAIM_CURSOR_EPOCH) // CLAIM_CURSOR_MICROSECOND
+            result["after"] = self.cursor(
+                binding, anchor=ticks.to_bytes(8, "big", signed=True) + claim_id.bytes)
         result.update(account_id=identity["id"], account_name=identity["display_name"])
         return 200, result, []
 
