@@ -8,6 +8,7 @@ const advancesBase=base ? base.replace(/materials$/, "advances") : null;
 const settlementsBase=base ? base.replace(/materials$/, "settlements") : null;
 const UUID=/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 let accountId=null, busy=false;
+const pendingWrites=new Map();
 const money=value=>Number(value||0).toLocaleString("vi-VN");
 const LABEL={draft:"nháp", submitted:"đã gửi", returned:"bị trả lại", approved:"đã duyệt"};
 function notice(message="") { $("notice").textContent=message; $("notice").hidden=!message; }
@@ -73,12 +74,40 @@ async function loadClaim() {
   if (!UUID.test(id)) { notice("Mã đề nghị không hợp lệ."); return; }
   await run(async()=>{ renderClaim(await api(`${claimsBase}/${encodeURIComponent(id)}`)); });
 }
-async function loadAll() {
-  await run(async()=>{
-    renderClaims(await api(claimsBase));
-    renderAdvances(await api(advancesBase));
-    renderSettlements(await api(settlementsBase));
-  });
+async function refreshLists() {
+  renderClaims(await api(claimsBase));
+  renderAdvances(await api(advancesBase));
+  renderSettlements(await api(settlementsBase));
+}
+async function loadAll() { await run(refreshLists); }
+async function saveWrite(url, payload, clearIds, success) {
+  const fingerprint=JSON.stringify(payload);
+  const prior=pendingWrites.get(url);
+  if (prior && prior.fingerprint!==fingerprint) {
+    notice("Chưa xác nhận kết quả lệnh trước. Kiểm tra danh sách hoặc thử lại với nội dung cũ trước khi ghi lệnh khác.");
+    return;
+  }
+  const key=prior?.key || crypto.randomUUID();
+  pendingWrites.set(url,{key,fingerprint});
+  try {
+    await api(url,"POST",{...payload,key});
+  } catch (error) {
+    // A timeout or server error may arrive after commit. Retry with the same key.
+    if ([400,401,403,404,409,422].includes(error.status)) {
+      pendingWrites.delete(url);
+      throw error;
+    }
+    notice("Chưa xác nhận lệnh đã được ghi. Giữ nguyên nội dung và thử lại; không nhập lại thành lệnh mới.");
+    return;
+  }
+  pendingWrites.delete(url);
+  for (const id of clearIds) $(id).value="";
+  try {
+    await refreshLists();
+    notice(success);
+  } catch (_) {
+    notice(success+" Chưa tải lại được danh sách. Bấm Tải bản mới nhất, không ghi lại.");
+  }
 }
 async function recordAdvance() {
   const party=$("advance-party").value.trim(), agreement=$("advance-agreement").value.trim();
@@ -87,9 +116,9 @@ async function recordAdvance() {
     notice("Kiểm tra lại đối tác, hợp đồng, số tiền và ngày nhận."); return;
   }
   await run(async()=>{
-    await api(advancesBase,"POST",{action:"advance",key:crypto.randomUUID(),counterparty_id:party,
-      agreement_id:agreement,amount_vnd:amount,received_on:received,note:null});
-    await loadAll();
+    await saveWrite(advancesBase,{action:"advance",counterparty_id:party,
+      agreement_id:agreement,amount_vnd:amount,received_on:received,note:null},
+      ["advance-amount","advance-date"],"Đã ghi tạm ứng.");
   });
 }
 async function recordSettlement() {
@@ -101,10 +130,10 @@ async function recordSettlement() {
     notice("Kiểm tra lại đối tác, hợp đồng, giá trị và tạm ứng cấn trừ."); return;
   }
   await run(async()=>{
-    await api(settlementsBase,"POST",{action:"settlement",key:crypto.randomUUID(),
+    await saveWrite(settlementsBase,{action:"settlement",
       counterparty_id:party,agreement_id:agreement,amount_vnd:amount,settled_on:settled,note:null,
-      applications:[{advance_id:advance,amount_vnd:applied}]});
-    await loadAll();
+      applications:[{advance_id:advance,amount_vnd:applied}]},
+      ["settle-amount","settle-date","settle-advance","settle-apply"],"Đã ghi quyết toán.");
   });
 }
 document.addEventListener("DOMContentLoaded",()=>{
