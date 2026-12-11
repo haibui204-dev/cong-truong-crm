@@ -1,7 +1,7 @@
 name: CRM PostgreSQL foundation
 on:
   pull_request:
-    branches: [dev/production-foundation, feat/postgres-material-purchases, integration/production-foundation-20261129, main, feat/sliceA-foundation-tasks]
+    branches: [dev/production-foundation, feat/postgres-material-purchases, integration/production-foundation-20261129, main, feat/sliceA-foundation-tasks, feat/sliceE-commercial-20261211]
     paths:
       - 'foundation/**'
       - 'tests/test_postgres_*.py'

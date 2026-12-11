@@ -1092,7 +1092,7 @@ class DiaryUpgradeTests(BrowserFixture):
         self.assertEqual(["010_daily_diary.sql", "011_installed_quantities.sql",
                           "012_counterparties_agreements.sql", "013_allowances_purchases.sql",
                           "014_deliveries_stock.sql", "015_site_attendance.sql",
-                          "016_certification.sql", "017_claims_advances.sql"],
+                          "016_certification.sql", "017_claims_advances.sql", "018_claim_list_indexes.sql"],
                          [row["name"] for row in after[9:]])
         validate_runtime(fixture.runtime(), fixture.schema)
         self.primary = self.start(App(fixture.runtime_dsn, fixture.schema, "http://127.0.0.1:8765",

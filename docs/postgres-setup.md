@@ -1,12 +1,13 @@
 # PostgreSQL foundation · local setup (synthetic only)
 
 Run the PostgreSQL browser pilot against a disposable database. This guide covers
-the schema on this branch (migrations `001`–`015`: material requests, browser
+the schema on this branch (migrations `001`–`018`: material requests, browser
 sessions, runtime membership lock, project tasks, task no-op receipts, technical
 dossiers, project files, work breakdown/BoQ, construction schedule, daily diary,
 installed-quantity measurements, project counterparties and revisioned
 owner/subcontract agreements, material allowances and purchase orders, delivery
-receipts and site stock, site attendance). It does
+receipts and site stock, site attendance, measured certification, claims/advances,
+and claim list indexes). It does
 not provision production, import real data or create a restore procedure.
 
 Rows 11–12 add `012_counterparties_agreements.sql`: workspace-scoped
@@ -74,6 +75,21 @@ exception (never negative headroom). The loopback preview serves the read view a
 `/certifications?project=/api/workspaces/<workspace>/projects/<project>/materials`
 and the API at `GET/POST .../certifications` (manager-only writes,
 `measurement_id`-scoped read). Claims and payments are not created here.
+
+Rows 19–20 use `017_claims_advances.sql`. For claim lists,
+`GET .../claims?limit=50` defaults to 50 and accepts limits 1 through 100.
+The response retains `claims` and adds `after` (a signed opaque token or
+`null` at the end); `party_type` and `party_id` are an optional pair.
+Keep the same filter and limit on follow-up calls with `after`. The list keeps
+ascending creation time, then claim UUID for ties. Cursors are scoped to account,
+workspace, project, filters and page size. This is live pagination, not a
+point-in-time export; it does not change claim detail or financial write rules.
+`018_claim_list_indexes.sql` adds chronological indexes for both paths.
+
+Before promoting this backend candidate, connect the claims screen to `after`
+so users can navigate beyond the first page, and retest the combined browser
+flow. This migration creates indexes in the runner's transaction; this
+synthetic scope does not validate build lock durations on a production database.
 
 Row 10 progress warnings add no migration: `foundation/progress.py` is a
 read-only projection over those schedule, approved-diary, released-quantity and

@@ -1,7 +1,7 @@
 name: CRM PostgreSQL recovery rehearsal
 on:
   pull_request:
-    branches: [feat/postgres-runtime-roles, integration/production-foundation-20261129, main, feat/sliceA-foundation-tasks]
+    branches: [feat/postgres-runtime-roles, integration/production-foundation-20261129, main, feat/sliceA-foundation-tasks, feat/sliceE-commercial-20261211]
     paths:
       - 'foundation/**'
       - 'tests/postgres_fixture.py'
