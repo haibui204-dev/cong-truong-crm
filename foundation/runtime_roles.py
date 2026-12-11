@@ -35,7 +35,7 @@ READ_TABLES = frozenset({"projects", "project_members", "material_requests", "ma
                          "claim_certificate_links", "claim_decisions", "advances", "settlements",
                          "settlement_advance_applications", "commercial_commands",
                          "payables", "payment_evidence", "payable_allocations",
-                         "payable_adjustments"})
+                         "payable_adjustments", "budget_lines", "budget_line_versions"})
 TABLES = READ_TABLES | {"workspaces", "accounts", "schema_migrations"}
 INSERT_COLUMNS = {
     "boq_work_items": ("workspace_id", "project_id", "id", "code", "unit"),
@@ -150,6 +150,10 @@ INSERT_COLUMNS = {
                             "amount_vnd", "actor_id"),
     "payable_adjustments": ("workspace_id", "project_id", "id", "payable_id", "delta_vnd",
                             "reason", "actor_id"),
+    "budget_lines": ("workspace_id", "project_id", "id", "work_item_id", "boq_version",
+                     "created_by"),
+    "budget_line_versions": ("workspace_id", "project_id", "budget_line_id", "version",
+                             "supersedes_version", "amount_vnd", "reason", "approved_by"),
     "project_tasks": ("workspace_id","project_id","id","assignee","title","scope","acceptance","due"),
     "task_events": ("workspace_id","project_id","task_id","version","actor","command_key","fingerprint","previous_status","status"),
     "material_requests": ("workspace_id", "project_id", "id", "author_id", "state", "version", "revision"),
@@ -330,6 +334,11 @@ EXPECTED_COLUMNS = {
                             "amount_vnd", "actor_id", "allocated_at"),
     "payable_adjustments": ("workspace_id", "project_id", "id", "payable_id", "delta_vnd",
                             "reason", "actor_id", "adjusted_at"),
+    "budget_lines": ("workspace_id", "project_id", "id", "work_item_id", "boq_version",
+                     "created_by", "created_at"),
+    "budget_line_versions": ("workspace_id", "project_id", "budget_line_id", "version",
+                             "supersedes_version", "amount_vnd", "reason", "approved_by",
+                             "approved_at"),
     "schema_migrations": ("name", "sha256", "applied_at"),
 }
 TABLE_PRIVILEGES = ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER", "MAINTAIN")

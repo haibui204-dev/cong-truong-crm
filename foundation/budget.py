@@ -350,3 +350,12 @@ def read(db, scope, session_hash=None):
                           "committed_purchase_orders_vnd", "actual_vnd", "variance_vnd"):
                 totals[field] += row[field]
         return {"role": role, "lines": result_lines, "totals": totals}
+
+
+def command_status(db, scope, key, session_hash=None):
+    with db.transaction():
+        _authorize(db, scope, session_hash=session_hash)
+        receipt = _receipt(db, scope, _uuid(key, "Invalid command key"))
+        if receipt is None:
+            raise MaterialError(404, "Unknown budget command")
+        return receipt["result"]
