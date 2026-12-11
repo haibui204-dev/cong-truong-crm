@@ -1,0 +1,22 @@
+name: CRM claims UI regression
+on:
+  pull_request:
+    paths:
+      - 'foundation/static/claims.js'
+      - 'tests/claims-ui.test.js'
+      - '.github/workflows/claims-ui.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'foundation/static/claims.js'
+      - 'tests/claims-ui.test.js'
+      - '.github/workflows/claims-ui.yml'
+permissions:
+  contents: read
+jobs:
+  claims-ui:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - run: node --test tests/claims-ui.test.js
