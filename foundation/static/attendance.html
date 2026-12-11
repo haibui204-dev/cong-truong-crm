@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chấm công hiện trường · Công Trường CRM</title><link rel="stylesheet" href="/style.css">
+<script defer src="/attendance.js"></script></head>
+<body class="attendance"><header><strong>Công Trường CRM</strong><span class="tag">Môi trường giả lập</span></header><main>
+<div class="intro"><h1>Chấm công hiện trường</h1><a href="/">Chọn dự án / Đề xuất mua vật tư</a></div>
+<p id="notice" role="status" aria-live="polite" hidden></p>
+<section id="workspace" hidden>
+<div class="card toolbar"><strong id="context"></strong><span id="account"></span><button id="reload" type="button">Tải bản mới nhất</button></div>
+<p class="hint">Mỗi dòng là một thành viên trong tổ của một ngày công. Trùng tổ/ngày/thành viên bị từ chối; sửa công phải ghi lý do và giữ nguyên bản gốc. Tổng ngày công chỉ tính bản đang hiệu lực.</p>
+<div class="columns">
+<section class="card">
+  <h2>Ngày công theo tổ</h2>
+  <div class="row">
+    <label>Từ ngày<input id="range-from" type="date" required></label>
+    <label>Đến ngày<input id="range-to" type="date" required></label>
+    <button id="range-load" type="button">Xem ngày công</button>
+  </div>
+  <ul id="totals" aria-label="Tổng ngày công"></ul>
+  <ul id="entries" aria-label="Danh sách chấm công"></ul>
+  <button id="more" type="button" hidden>Tải thêm</button>
+</section>
+<section class="card">
+  <form id="record-form">
+    <h3>Ghi nhận ngày công</h3>
+    <label>Ngày công<input id="record-date" type="date" required></label>
+    <label>Tổ / đội<input id="record-crew" required maxlength="100"></label>
+    <label>Thành viên<input id="record-member" required maxlength="100"></label>
+    <label>Vai trò / nghề<input id="record-role" required maxlength="50"></label>
+    <label>Số giờ<input id="record-hours" required inputmode="decimal" pattern="(?:[0-9]|1[0-9]|2[0-3])(?:\.[0-9]{1,2})?|24(?:\.0{1,2})?"></label>
+    <button class="primary" type="submit">Lưu ngày công</button>
+  </form>
+  <form id="correct-form" hidden>
+    <h3>Sửa ngày công <span id="correct-target"></span></h3>
+    <p>Bản gốc được giữ nguyên và đánh dấu đã sửa; bản mới là bản đang hiệu lực.</p>
+    <label>Vai trò / nghề<input id="correct-role" required maxlength="50"></label>
+    <label>Số giờ<input id="correct-hours" required inputmode="decimal" pattern="(?:[0-9]|1[0-9]|2[0-3])(?:\.[0-9]{1,2})?|24(?:\.0{1,2})?"></label>
+    <label>Lý do sửa<textarea id="correct-reason" required maxlength="1000"></textarea></label>
+    <div class="row"><button class="primary" type="submit">Lưu bản sửa</button>
+      <button id="correct-dismiss" type="button">Đóng</button></div>
+  </form>
+</section>
+</div>
+</section></main></body></html>

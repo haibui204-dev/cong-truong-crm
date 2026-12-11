@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Định mức vật tư &amp; Đơn mua · Công Trường CRM</title><link rel="stylesheet" href="/style.css">
+<script defer src="/supply.js"></script></head>
+<body class="supply"><header><strong>Công Trường CRM</strong><span class="tag">Môi trường giả lập</span></header><main>
+<div class="intro"><h1>Định mức vật tư &amp; Đơn mua</h1><a href="/">Chọn dự án / Đề xuất mua vật tư</a></div>
+<p id="notice" role="status" aria-live="polite" hidden></p>
+<section id="workspace" hidden>
+<div class="card toolbar"><strong id="context"></strong><span id="account"></span><button id="reload" type="button">Tải bản mới nhất</button></div>
+<div class="columns">
+<section class="card">
+  <h2>Định mức vật tư theo dòng BoQ</h2>
+  <p class="hint">Định mức dùng đúng đơn vị của dòng BoQ, không quy đổi. Tiêu thụ là khối lượng đã thi công được phát hành; vượt định mức sẽ bị gắn cờ, không tự cắt bớt.</p>
+  <ul id="allowances" aria-label="Danh sách định mức"></ul>
+  <button id="more-allowances" type="button" hidden>Tải thêm định mức</button>
+  <form id="allowance-form">
+    <h3>Tạo định mức</h3>
+    <label>Phiên bản BoQ<input id="allowance-boq-version" required inputmode="numeric" pattern="[1-9][0-9]{0,9}"></label>
+    <label>Work item ID (BoQ)<input id="allowance-boq-item" required maxlength="36"></label>
+    <label>Đơn vị<select id="allowance-unit"><option>m</option><option>m2</option><option>m3</option><option>kg</option>
+      <option>t</option><option>cai</option><option>bo</option><option>cong</option><option>ls</option></select></label>
+    <label>Định mức tối đa<input id="allowance-limit" required inputmode="decimal" pattern="(?:0|[1-9][0-9]{0,8})(?:\.[0-9]{1,3})?"></label>
+    <button class="primary" type="submit">Lưu định mức</button>
+  </form>
+  <form id="revise-allowance-form" hidden>
+    <h3>Sửa định mức <span id="revise-allowance-target"></span></h3>
+    <p>Bản cũ vẫn hiển thị trong lịch sử; cần lý do cho phiên bản mới.</p>
+    <label>Định mức mới<input id="revise-allowance-limit" required inputmode="decimal" pattern="(?:0|[1-9][0-9]{0,8})(?:\.[0-9]{1,3})?"></label>
+    <label>Lý do<textarea id="revise-allowance-reason" required maxlength="1000"></textarea></label>
+    <div class="row"><button class="primary" type="submit">Lưu phiên bản mới</button>
+      <button id="revise-allowance-cancel" type="button">Hủy</button></div>
+  </form>
+</section>
+<section class="card">
+  <h2>Đơn mua vật tư</h2>
+  <p class="hint">Đơn ghim dòng BoQ, số lượng đặt và đơn giá VND. Giao nhận đến ở bước sau; còn lại = đã đặt − đã nhận.</p>
+  <ul id="orders" aria-label="Danh sách đơn mua"></ul>
+  <button id="more-orders" type="button" hidden>Tải thêm đơn mua</button>
+  <form id="order-form">
+    <h3>Tạo đơn mua (nháp)</h3>
+    <label>Nhà cung cấp<select id="order-supplier" required></select></label>
+    <label>Mã đơn<input id="order-code" required maxlength="32" pattern="[A-Z0-9][A-Z0-9._/-]{0,31}"></label>
+    <fieldset><legend>Dòng đơn mua</legend>
+      <label>Phiên bản BoQ<input id="order-boq-version" required inputmode="numeric" pattern="[1-9][0-9]{0,9}"></label>
+      <label>Work item ID (BoQ)<input id="order-boq-item" required maxlength="36"></label>
+      <label>Đơn vị<select id="order-unit"><option>m</option><option>m2</option><option>m3</option><option>kg</option>
+        <option>t</option><option>cai</option><option>bo</option><option>cong</option><option>ls</option></select></label>
+      <label>Số lượng đặt<input id="order-quantity" required inputmode="decimal" pattern="(?:0\.[0-9]{1,3}|[1-9][0-9]{0,8}(?:\.[0-9]{1,3})?)"></label>
+      <label>Đơn giá (VND)<input id="order-price" required inputmode="numeric" pattern="0|[1-9][0-9]{0,14}"></label>
+    </fieldset>
+    <button class="primary" type="submit">Lưu đơn nháp</button>
+  </form>
+  <form id="cancel-order-form" hidden>
+    <h3>Hủy đơn <span id="cancel-order-target"></span></h3>
+    <label>Lý do hủy<textarea id="cancel-order-reason" required maxlength="1000"></textarea></label>
+    <div class="row"><button class="primary" type="submit">Xác nhận hủy</button>
+      <button id="cancel-order-dismiss" type="button">Đóng</button></div>
+  </form>
+</section>
+</div>
+</section></main></body></html>

@@ -130,6 +130,10 @@ async function setProject(path) {
   $("open-boq").href = "/boq?project="+encodeURIComponent(path || "")+account;
   $("open-schedule").href = "/schedule?project="+encodeURIComponent(path || "")+account;
   $("open-diary").href = "/diary?project="+encodeURIComponent(path || "")+account;
+  $("open-counterparties").href = "/counterparties?project="+encodeURIComponent(path || "")+account;
+  $("open-supply").href = "/supply?project="+encodeURIComponent(path || "")+account;
+  $("open-stock").href = "/stock?project="+encodeURIComponent(path || "")+account;
+  $("open-attendance").href = "/attendance?project="+encodeURIComponent(path || "")+account;
   $("record-view").value = "all";
   display(null);
   $("records").replaceChildren();

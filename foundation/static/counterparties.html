@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Đối tác &amp; Hợp đồng · Công Trường CRM</title><link rel="stylesheet" href="/style.css">
+<script defer src="/counterparties.js"></script></head>
+<body class="counterparties"><header><strong>Công Trường CRM</strong><span class="tag">Môi trường giả lập</span></header><main>
+<div class="intro"><h1>Đối tác &amp; Hợp đồng</h1><a href="/">Chọn dự án / Đề xuất mua vật tư</a></div>
+<p id="notice" role="status" aria-live="polite" hidden></p>
+<section id="workspace" hidden>
+<div class="card toolbar"><strong id="context"></strong><span id="account"></span><button id="reload" type="button">Tải bản mới nhất</button></div>
+<div class="columns">
+<section class="card">
+  <h2>Đối tác theo dự án</h2>
+  <p class="hint">Một tổ chức có thể giữ vai trò khác nhau ở các dự án khác nhau. Chỉ quản lý dự án được tạo.</p>
+  <ul id="counterparties" aria-label="Danh sách đối tác"></ul>
+  <button id="more-counterparties" type="button" hidden>Tải thêm đối tác</button>
+  <form id="counterparty-form">
+    <h3>Thêm đối tác</h3>
+    <label>Vai trò<select id="counterparty-role"><option value="client">Chủ đầu tư (client)</option>
+      <option value="supplier">Nhà cung cấp</option><option value="subcontractor">Nhà thầu phụ</option></select></label>
+    <label>Tên tổ chức<input id="counterparty-name" required maxlength="150"></label>
+    <label>Mã số thuế (không bắt buộc)<input id="counterparty-tax" maxlength="14" pattern="[0-9]{10}(-[0-9]{3})?"></label>
+    <label>Người liên hệ<input id="contact-name" required maxlength="100"></label>
+    <label>Chức danh<input id="contact-position" maxlength="100"></label>
+    <label>Điện thoại<input id="contact-phone" maxlength="40"></label>
+    <label>Email<input id="contact-email" maxlength="254"></label>
+    <button class="primary" type="submit">Lưu đối tác</button>
+  </form>
+</section>
+<section class="card">
+  <h2>Hợp đồng giao khoán / chủ đầu tư</h2>
+  <p class="hint">Dòng hợp đồng ghim đúng phiên bản BoQ, hạng mục và đơn vị. Sửa dòng sẽ tạo phiên bản mới và giữ bản cũ.</p>
+  <ul id="agreements" aria-label="Danh sách hợp đồng"></ul>
+  <button id="more-agreements" type="button" hidden>Tải thêm hợp đồng</button>
+  <form id="agreement-form">
+    <h3>Thêm hợp đồng</h3>
+    <label>Đối tác<select id="agreement-counterparty" required></select></label>
+    <label>Loại<select id="agreement-kind"><option value="subcontract">Giao khoán / cung cấp</option>
+      <option value="owner">Chủ đầu tư</option></select></label>
+    <label>Mã hợp đồng<input id="agreement-code" required maxlength="32" pattern="[A-Z0-9][A-Z0-9._/-]{0,31}"></label>
+    <label>Tên hợp đồng<input id="agreement-title" required maxlength="150"></label>
+    <fieldset><legend>Dòng hợp đồng</legend>
+      <label>Phiên bản BoQ<input id="line-boq-version" required inputmode="numeric" pattern="[1-9][0-9]{0,9}"></label>
+      <label>Work item ID (BoQ)<input id="line-boq-item" required maxlength="36"></label>
+      <label>Khối lượng<input id="line-quantity" required inputmode="decimal" pattern="(?:0|[1-9][0-9]{0,8})(?:\.[0-9]{1,3})?"></label>
+      <label>Đơn vị<select id="line-unit"><option>m</option><option>m2</option><option>m3</option><option>kg</option>
+        <option>t</option><option>cai</option><option>bo</option><option>cong</option><option>ls</option></select></label>
+      <label>Đơn giá (VND)<input id="line-rate" required inputmode="numeric" pattern="0|[1-9][0-9]{0,14}"></label>
+    </fieldset>
+    <button class="primary" type="submit">Lưu hợp đồng</button>
+  </form>
+  <form id="revise-form" hidden>
+    <h3>Sửa dòng hợp đồng <span id="revise-target"></span></h3>
+    <p>Bản cũ vẫn hiển thị trong lịch sử; cần lý do cho phiên bản mới.</p>
+    <label>Khối lượng mới<input id="revise-quantity" required inputmode="decimal" pattern="(?:0|[1-9][0-9]{0,8})(?:\.[0-9]{1,3})?"></label>
+    <label>Đơn giá mới (VND)<input id="revise-rate" required inputmode="numeric" pattern="0|[1-9][0-9]{0,14}"></label>
+    <label>Lý do<textarea id="revise-reason" required maxlength="1000"></textarea></label>
+    <div class="row"><button class="primary" type="submit">Lưu phiên bản mới</button>
+      <button id="revise-cancel" type="button">Hủy</button></div>
+  </form>
+</section>
+</div>
+</section></main></body></html>

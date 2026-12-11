@@ -1,11 +1,63 @@
 # PostgreSQL foundation · local setup (synthetic only)
 
 Run the PostgreSQL browser pilot against a disposable database. This guide covers
-the schema on this branch (migrations `001`–`011`: material requests, browser
+the schema on this branch (migrations `001`–`015`: material requests, browser
 sessions, runtime membership lock, project tasks, task no-op receipts, technical
-dossiers, project files, work breakdown/BoQ, construction schedule, daily diary
-and installed-quantity measurements). It does not provision production, import
-real data or create a restore procedure.
+dossiers, project files, work breakdown/BoQ, construction schedule, daily diary,
+installed-quantity measurements, project counterparties and revisioned
+owner/subcontract agreements, material allowances and purchase orders, delivery
+receipts and site stock, site attendance). It does
+not provision production, import real data or create a restore procedure.
+
+Rows 11–12 add `012_counterparties_agreements.sql`: workspace-scoped
+organizations whose project roles are client/supplier/subcontractor (the same
+organization may hold a different role on another project), project contacts,
+and owner/subcontract agreements whose lines pin the exact BoQ baseline version,
+work item and published unit. Agreement line revisions append an immutable
+version with a reason, so the previous awarded quantity and rate stay readable.
+The loopback preview serves the bounded list and create/revise forms at
+`/counterparties?project=/api/workspaces/<workspace>/projects/<project>/materials`
+and the API at `GET/POST .../counterparties` and `GET/POST .../agreements`
+(manager-only writes, cursor-bounded reads).
+
+Rows 13–14 add `013_allowances_purchases.sql`: one material allowance per work
+item/BoQ line in the published unit (no conversion), revisioned with a reason so
+previous limits stay readable, and computed consumption from released installed
+quantities (slice C) with an explicit over-limit flag that is never clamped.
+Purchase orders belong to a supplier counterparty, pin BoQ lines with ordered
+quantity and integer VND unit price, and move draft → issued → cancelled with an
+append-only command receipt. Lines start with zero received quantity; the
+delivery receipts arrive in S4-003, while outstanding = ordered − received is
+already shown. The loopback preview serves the forms at
+`/supply?project=/api/workspaces/<workspace>/projects/<project>/materials` and
+the API at `GET/POST .../allowances` and `GET/POST .../purchase-orders`
+(manager-only writes, cursor-bounded reads).
+
+Rows 15–16 add `014_deliveries_stock.sql`: delivery receipts post against an
+issued purchase order, line by line, so two partial deliveries reconcile
+outstanding = ordered − received to zero and an over-receipt is refused before
+any write (the received quantity is raised by the receipt trigger and can never
+negative). The append-only stock ledger records receipt, issue, transfer (two
+linked legs) and reversal movements per site/work item/BoQ line with a signed
+direction and explicit source references; a reversal references its original
+movement and may be partial, so nothing is netted silently. Derived
+`stock_balances` is trigger-maintained: `opening + movements = closing` holds by
+construction for each site and pinned line. The loopback preview serves the
+forms at `/stock?project=/api/workspaces/<workspace>/projects/<project>/materials`
+and the API at `GET/POST .../stock-sites`, `GET/POST .../deliveries` and
+`GET/POST .../stock` (manager-only writes, cursor-bounded reads).
+
+Row 17 adds `015_site_attendance.sql`: one attendance record per project,
+Vietnam business date, crew and member with hours limited to two decimals and
+one member's active total capped at 24 hours per business date across crews. A
+duplicate project/date/crew/member is refused (409; partial unique index plus a
+unique_violation trigger) and a correction appends a new active version with a
+mandatory reason while the superseded row is preserved and marked corrected.
+Records are never updated in place and can never be deleted; only the
+correction marker changes. The loopback preview serves the forms at
+`/attendance?project=/api/workspaces/<workspace>/projects/<project>/materials`
+and the API at `GET/POST .../attendance` (member writes, `from`/`to`
+date-range reads with cursors; future Vietnam business dates are refused).
 
 Row 10 progress warnings add no migration: `foundation/progress.py` is a
 read-only projection over those schedule, approved-diary, released-quantity and
@@ -125,7 +177,7 @@ export CRM_TEST_ADMIN_DSN='postgresql://<admin>:<password>@127.0.0.1:5432/crm_te
 .venv/bin/python -B -m unittest discover -s tests -p test_postgres_dossiers.py -v
 .venv/bin/python -B -m unittest discover -s tests -p test_postgres_project_files.py -v
 .venv/bin/python -B -m unittest discover -s tests -p test_postgres_tasks.py -v
-.venv/bin/python -m pytest -q tests/test_postgres_migrations.py tests/test_postgres_boq.py tests/test_postgres_schedule.py tests/test_postgres_diary.py tests/test_postgres_quantities.py
+.venv/bin/python -m pytest -q tests/test_postgres_migrations.py tests/test_postgres_boq.py tests/test_postgres_schedule.py tests/test_postgres_diary.py tests/test_postgres_quantities.py tests/test_postgres_counterparties.py tests/test_postgres_supply.py tests/test_postgres_stock.py tests/test_postgres_attendance.py
 .venv/bin/python -B -m unittest discover -s tests -p test_postgres_pool_503.py -v
 .venv/bin/python -B -m unittest discover -s tests -p test_pilot_assets.py -v
 ```
