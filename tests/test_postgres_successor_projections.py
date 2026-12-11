@@ -1,0 +1,103 @@
+"""Synthetic fresh-draft A28 physical replacement read controls."""
+from datetime import date, timedelta
+from decimal import Decimal
+from unittest import TestCase
+from unittest.mock import patch
+from urllib.parse import urlencode
+
+from foundation.progress import VIETNAM, business_today
+import test_postgres_certification as fixtures
+
+
+class SuccessorProjectionTests(TestCase):
+    def test_fresh_successor_switches_physical_reads_without_changing_acceptance(self):
+        case = fixtures.CertificationTests()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        manager, task, boq = case.setup_work(fixtures.boq_line(quantity="5.000"))
+        member = case.user(case.author)
+        case.approved_day(member, manager, task, fixtures.DIARY_DAY)
+        status, draft = case.record(member, case.record_payload(fixtures.DIARY_DAY, 1, "4.000"))
+        self.assertEqual(201, status, draft)
+        first = draft["measurement_id"]
+        status, released = case.release(manager, first, 1)
+        self.assertEqual(201, status, released)
+        db = case.fixture.owner
+        row = db.execute("SELECT boq_item_id, released_at FROM quantity_measurements WHERE id=%s",
+                         (first,)).fetchone()
+        party, agreement, line = case.counterparty(manager, "client", "Chủ đầu tư giả lập",
+            code="A28-PROJ", kind="owner", boq_version=boq, item_id=str(row["boq_item_id"]),
+            quantity="5.000")
+        status, allocation = case.allocate(manager, first, "owner", party, agreement, line, "4.000")
+        self.assertEqual(201, status, allocation)
+        status, cert = case.certify(manager, allocation["allocation_id"], 1, "4.000")
+        self.assertEqual(201, status, cert)
+        certificate = db.execute("SELECT * FROM certification_certificates WHERE id=%s",
+                                 (cert["certificate_id"],)).fetchone()
+        physical_before = db.execute("SELECT * FROM quantity_measurements WHERE id=%s",
+                                     (first,)).fetchone()
+        manager, member, second = case.successor_work("3.000")
+        status, pending = case.http(manager, "POST", case.certifications_path,
+                                   case.replacement_payload(first,second))
+        self.assertEqual(201, status, pending)
+        self.assertEqual("pending", pending["state"])
+
+        diary = date.fromisoformat(fixtures.DIARY_DAY)
+        certified_day = certificate["decided_at"].astimezone(VIETNAM).date()
+        query = urlencode({"from":min(diary,certified_day), "to":max(diary,certified_day)})
+        as_of = max(diary,business_today())
+        def report():
+            status, reply = case.http(member, "GET", case.project_path + "/reports?" + query)
+            self.assertEqual(200, status, reply)
+            return reply["sections"]
+        def progress():
+            status, reply = case.http(member, "GET",
+                                      case.project_path + "/progress?" + urlencode({"as_of":as_of}))
+            self.assertEqual(200, status, reply)
+            [item] = reply["items"]
+            self.assertEqual("5.000", item["quantity"]["line_quantity"])
+            return item["quantity"]["installed_quantity"], item["completion"]
+        provisional = report()
+        self.assertEqual({"quantity":"4.000","source_count":1}, provisional["quantities"]["totals"])
+        self.assertEqual([first], provisional["quantities"]["items"][0]["source_ids"])
+        self.assertEqual({"quantity":"4.000","source_count":1}, provisional["acceptance"]["totals"])
+        self.assertEqual([cert["certificate_id"]], provisional["acceptance"]["items"][0]["source_ids"])
+        self.assertEqual(("4.000","unverified"), progress())
+
+        status, released = case.release(manager, second, 1)
+        self.assertEqual(201, status, released)
+        witness = db.execute("""SELECT r.committed_at, q.released_at, r.declared_at
+            FROM measurement_replacements r JOIN quantity_measurements q
+              ON (q.workspace_id,q.project_id,q.id,q.version)
+               = (r.workspace_id,r.project_id,r.successor_measurement_id,1)
+            WHERE r.predecessor_measurement_id=%s AND r.successor_measurement_id=%s""",
+            (first,second)).fetchone()
+        at = witness["released_at"]
+        self.assertLess(row["released_at"], witness["declared_at"])
+        self.assertLess(witness["declared_at"], at)
+        with self.subTest(check="shared persisted boundary"):
+            self.assertEqual(at, witness["committed_at"])
+        eps = timedelta(microseconds=1)
+        with self.subTest(check="BoQ inclusive as-of"):
+            self.assertEqual(Decimal("4.000"), case.installed(member, boq, at-eps))
+            self.assertEqual(Decimal("3.000"), case.installed(member, boq, at))
+            self.assertEqual(Decimal("3.000"), case.installed(member, boq, at+eps))
+            self.assertEqual(Decimal("3.000"), case.installed(member, boq))
+        current = report()
+        with self.subTest(check="current report uses successor only"):
+            self.assertEqual({"quantity":"3.000","source_count":1}, current["quantities"]["totals"])
+            self.assertEqual([second], current["quantities"]["items"][0]["source_ids"])
+        with self.subTest(check="current progress does not falsely complete plan 5"):
+            self.assertEqual(("3.000","unverified"), progress())
+        # Change only the clock parameter in the test. Production takes the
+        # exclusive cutoff from the next Vietnam midnight; no DB timestamps are edited.
+        with self.subTest(check="progress cutoff excludes exact switch, includes one microsecond later"):
+            with patch("foundation.progress.cutoff_at",return_value=at):
+                self.assertEqual(("4.000","unverified"), progress())
+            with patch("foundation.progress.cutoff_at",return_value=at+eps):
+                self.assertEqual(("3.000","unverified"), progress())
+        self.assertEqual(provisional["acceptance"],current["acceptance"])
+        self.assertEqual(certificate, db.execute("SELECT * FROM certification_certificates WHERE id=%s",
+                         (cert["certificate_id"],)).fetchone())
+        self.assertEqual(physical_before, db.execute("SELECT * FROM quantity_measurements WHERE id=%s",
+                         (first,)).fetchone())
