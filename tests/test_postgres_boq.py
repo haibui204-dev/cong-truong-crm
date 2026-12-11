@@ -1063,7 +1063,7 @@ class BoqUpgradeTests(BrowserFixture):
         self.assertEqual(applied, after[:7])
         self.assertEqual(["008_work_breakdown_boq.sql", "009_construction_schedule.sql",
                           "010_daily_diary.sql", "011_installed_quantities.sql",
-                          "012_counterparties_agreements.sql"],
+                          "012_counterparties_agreements.sql", "013_allowances_purchases.sql"],
                          [row["name"] for row in after[7:]])
         fixture.migrate()
         fixture.configure()

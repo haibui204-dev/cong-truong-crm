@@ -1,8 +1,8 @@
 """Real runner proofs for the Slice B/C/D migrations on disposable owned schemas.
 
-Proof A applies 001-012 to a fresh non-superuser-owned schema.
+Proof A applies 001-013 to a fresh non-superuser-owned schema.
 Proof B provisions the exact Slice A set 001-007 with its original ledger and
-then runs the Slice B/C/D runner against the same schema, applying only 008-012
+then runs the Slice B/C/D runner against the same schema, applying only 008-013
 and leaving the 001-007 names and hashes byte-identical.
 """
 from hashlib import sha256
@@ -22,7 +22,7 @@ SLICE_A = ("001_material_requests.sql", "002_browser_sessions.sql",
 SLICE_B = ("008_work_breakdown_boq.sql", "009_construction_schedule.sql",
            "010_daily_diary.sql")
 SLICE_C = ("011_installed_quantities.sql",)
-SLICE_D = ("012_counterparties_agreements.sql",)
+SLICE_D = ("012_counterparties_agreements.sql", "013_allowances_purchases.sql")
 
 
 class MigrationProofTests(unittest.TestCase):
@@ -38,7 +38,7 @@ class MigrationProofTests(unittest.TestCase):
             self.assertEqual(sha256(path.read_bytes()).hexdigest(), row["sha256"],
                              row["name"])
 
-    def test_fresh_owned_schema_applies_001_through_012_and_reruns_idempotently(self):
+    def test_fresh_owned_schema_applies_001_through_013_and_reruns_idempotently(self):
         fixture = PostgresFixture(self)
         fixture.migrate()
         rows = self.ledger(fixture.owner)
@@ -55,10 +55,12 @@ class MigrationProofTests(unittest.TestCase):
             "SELECT count(*) AS n FROM boq_baselines").fetchone()["n"])
         self.assertEqual(0, runtime.execute(
             "SELECT count(*) AS n FROM agreements").fetchone()["n"])
+        self.assertEqual(0, runtime.execute(
+            "SELECT count(*) AS n FROM purchase_orders").fetchone()["n"])
         with self.assertRaises(errors.InsufficientPrivilege):
             runtime.execute("SELECT count(*) FROM schema_migrations").fetchone()
 
-    def test_slice_a_schema_applies_only_008_012_and_preserves_001_007_hashes(self):
+    def test_slice_a_schema_applies_only_008_013_and_preserves_001_007_hashes(self):
         fixture = PostgresFixture(self)
         with TemporaryDirectory(prefix="slice-a-migrations-") as directory:
             for path in sorted(MIGRATIONS.glob("[0-9][0-9][0-9]_*.sql")):

@@ -1,12 +1,12 @@
 # PostgreSQL foundation · local setup (synthetic only)
 
 Run the PostgreSQL browser pilot against a disposable database. This guide covers
-the schema on this branch (migrations `001`–`012`: material requests, browser
+the schema on this branch (migrations `001`–`013`: material requests, browser
 sessions, runtime membership lock, project tasks, task no-op receipts, technical
 dossiers, project files, work breakdown/BoQ, construction schedule, daily diary,
 installed-quantity measurements, project counterparties and revisioned
-owner/subcontract agreements). It does not provision production, import real
-data or create a restore procedure.
+owner/subcontract agreements, material allowances and purchase orders). It does
+not provision production, import real data or create a restore procedure.
 
 Rows 11–12 add `012_counterparties_agreements.sql`: workspace-scoped
 organizations whose project roles are client/supplier/subcontractor (the same
@@ -17,6 +17,19 @@ version with a reason, so the previous awarded quantity and rate stay readable.
 The loopback preview serves the bounded list and create/revise forms at
 `/counterparties?project=/api/workspaces/<workspace>/projects/<project>/materials`
 and the API at `GET/POST .../counterparties` and `GET/POST .../agreements`
+(manager-only writes, cursor-bounded reads).
+
+Rows 13–14 add `013_allowances_purchases.sql`: one material allowance per work
+item/BoQ line in the published unit (no conversion), revisioned with a reason so
+previous limits stay readable, and computed consumption from released installed
+quantities (slice C) with an explicit over-limit flag that is never clamped.
+Purchase orders belong to a supplier counterparty, pin BoQ lines with ordered
+quantity and integer VND unit price, and move draft → issued → cancelled with an
+append-only command receipt. Lines start with zero received quantity; the
+delivery receipts arrive in S4-003, while outstanding = ordered − received is
+already shown. The loopback preview serves the forms at
+`/supply?project=/api/workspaces/<workspace>/projects/<project>/materials` and
+the API at `GET/POST .../allowances` and `GET/POST .../purchase-orders`
 (manager-only writes, cursor-bounded reads).
 
 Row 10 progress warnings add no migration: `foundation/progress.py` is a
@@ -137,7 +150,7 @@ export CRM_TEST_ADMIN_DSN='postgresql://<admin>:<password>@127.0.0.1:5432/crm_te
 .venv/bin/python -B -m unittest discover -s tests -p test_postgres_dossiers.py -v
 .venv/bin/python -B -m unittest discover -s tests -p test_postgres_project_files.py -v
 .venv/bin/python -B -m unittest discover -s tests -p test_postgres_tasks.py -v
-.venv/bin/python -m pytest -q tests/test_postgres_migrations.py tests/test_postgres_boq.py tests/test_postgres_schedule.py tests/test_postgres_diary.py tests/test_postgres_quantities.py tests/test_postgres_counterparties.py
+.venv/bin/python -m pytest -q tests/test_postgres_migrations.py tests/test_postgres_boq.py tests/test_postgres_schedule.py tests/test_postgres_diary.py tests/test_postgres_quantities.py tests/test_postgres_counterparties.py tests/test_postgres_supply.py
 .venv/bin/python -B -m unittest discover -s tests -p test_postgres_pool_503.py -v
 .venv/bin/python -B -m unittest discover -s tests -p test_pilot_assets.py -v
 ```
