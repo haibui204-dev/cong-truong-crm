@@ -27,7 +27,8 @@ READ_TABLES = frozenset({"projects", "project_members", "material_requests", "ma
                          "supply_allowances", "supply_allowance_versions", "purchase_orders",
                          "purchase_order_lines", "supply_commands",
                          "stock_sites", "delivery_receipts", "delivery_receipt_lines",
-                         "stock_movements", "stock_balances", "stock_commands"})
+                         "stock_movements", "stock_balances", "stock_commands",
+                         "site_attendance", "attendance_commands"})
 TABLES = READ_TABLES | {"workspaces", "accounts", "schema_migrations"}
 INSERT_COLUMNS = {
     "boq_work_items": ("workspace_id", "project_id", "id", "code", "unit"),
@@ -96,6 +97,10 @@ INSERT_COLUMNS = {
                         "actor_id"),
     "stock_commands": ("workspace_id", "project_id", "actor_id", "command_key", "action",
                        "fingerprint", "result"),
+    "site_attendance": ("workspace_id", "project_id", "id", "business_date", "crew", "member",
+                        "role", "hours", "version", "state", "supersedes_id", "reason", "actor_id"),
+    "attendance_commands": ("workspace_id", "project_id", "actor_id", "command_key", "action",
+                            "fingerprint", "result"),
     "project_tasks": ("workspace_id","project_id","id","assignee","title","scope","acceptance","due"),
     "task_events": ("workspace_id","project_id","task_id","version","actor","command_key","fingerprint","previous_status","status"),
     "material_requests": ("workspace_id", "project_id", "id", "author_id", "state", "version", "revision"),
@@ -222,6 +227,11 @@ EXPECTED_COLUMNS = {
                        "unit", "opening_quantity", "movement_quantity", "closing_quantity"),
     "stock_commands": ("workspace_id", "project_id", "actor_id", "command_key", "action",
                        "fingerprint", "result", "created_at"),
+    "site_attendance": ("workspace_id", "project_id", "id", "business_date", "crew", "member",
+                        "role", "hours", "version", "state", "supersedes_id", "reason",
+                        "actor_id", "created_at"),
+    "attendance_commands": ("workspace_id", "project_id", "actor_id", "command_key", "action",
+                            "fingerprint", "result", "created_at"),
     "schema_migrations": ("name", "sha256", "applied_at"),
 }
 TABLE_PRIVILEGES = ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER", "MAINTAIN")

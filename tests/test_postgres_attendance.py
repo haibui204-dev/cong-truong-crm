@@ -1,0 +1,366 @@
+"""Row 17: site attendance — record, duplicate refusal, correction and bounds."""
+from datetime import timedelta
+from urllib.request import urlopen
+from uuid import uuid4
+
+from psycopg import errors
+
+from foundation import attendance
+from foundation.material_requests import MaterialError, Scope
+from foundation.progress import business_today
+from test_postgres_browser_app import BrowserFixture
+from test_postgres_processes import LoopbackProcessFixture
+
+
+class AttendanceTests(LoopbackProcessFixture, BrowserFixture):
+    def setUp(self):
+        super().setUp()
+        self.project_path = self.path.removesuffix("/materials")
+        self.attendance_path = self.project_path + "/attendance"
+        self.today = business_today()
+        self.yesterday = self.today - timedelta(days=1)
+        self.day = str(self.yesterday)
+
+    # --- fixture helpers -------------------------------------------------
+    def record_payload(self, day, crew, member, hours, *, role="Thợ hàn", key=None):
+        return dict(action="record", key=key or str(uuid4()), business_date=day,
+                    crew=crew, member=member, role=role, hours=hours)
+
+    def record(self, client, day, crew, member, hours, *, role="Thợ hàn", key=None):
+        return self.http(client, "POST", self.attendance_path,
+                         self.record_payload(day, crew, member, hours, role=role, key=key))
+
+    def correct_payload(self, entry_id, version, hours, *, role="Thợ hàn", reason="Sửa giờ làm",
+                        key=None):
+        return dict(action="correct", key=key or str(uuid4()), entry_id=entry_id,
+                    expected_version=version, role=role, hours=hours, reason=reason)
+
+    def correct(self, client, entry_id, version, hours, **fields):
+        return self.http(client, "POST", self.attendance_path,
+                         self.correct_payload(entry_id, version, hours, **fields))
+
+    def read(self, client, start=None, end=None, suffix=""):
+        start = start or self.day
+        end = end or start
+        return self.http(client, "GET",
+                         f"{self.attendance_path}?from={start}&to={end}{suffix}")
+
+    def active_rows(self, member=None, day=None):
+        sql = "SELECT * FROM site_attendance WHERE state='active'"
+        args = []
+        if member is not None:
+            sql += " AND member=%s"
+            args.append(member)
+        if day is not None:
+            sql += " AND business_date=%s"
+            args.append(day)
+        return self.db.execute(sql + " ORDER BY business_date, crew, member, version",
+                               tuple(args)).fetchall()
+
+    # --- two crew members recorded and totalled --------------------------
+    def test_record_two_crew_members_and_list_by_date(self):
+        manager, member = self.user(self.manager), self.user(self.author)
+        status, first = self.record(manager, self.day, "Tổ A", "Nguyễn Văn A", "6.50",
+                                    role="Thợ hàn")
+        self.assertEqual(201, status, first)
+        status, second = self.record(manager, self.day, "Tổ A", "Trần Văn B", "8")
+        self.assertEqual(201, status, second)
+        self.assertEqual([("record", "6.50", 1, "active"), ("record", "8.00", 1, "active")],
+                         [(first["action"], first["hours"], first["version"], first["state"]),
+                          (second["action"], second["hours"], second["version"], second["state"])])
+
+        status, listing = self.read(member)
+        self.assertEqual(200, status, listing)
+        self.assertEqual((self.day, self.day), (listing["from"], listing["to"]))
+        self.assertEqual([("Nguyễn Văn A", "Tổ A", "6.50"), ("Trần Văn B", "Tổ A", "8.00")],
+                         sorted((row["member"], row["crew"], row["hours"])
+                                for row in listing["items"]))
+        self.assertEqual("14.50", listing["active_hours_total"])
+        self.assertEqual(2, listing["active_entries"])
+        self.assertEqual([(self.day, "Tổ A", 2, "14.50")],
+                         [(row["business_date"], row["crew"], row["member_count"], row["hours"])
+                          for row in listing["totals"]])
+        self.assertEqual({("active", 1)}, {(row["state"], row["version"])
+                                           for row in listing["items"]})
+        self.assertEqual({"Nguyễn Văn A", "Trần Văn B"},
+                         {version["member"] for row in listing["items"]
+                          for version in row["versions"]})
+
+    # --- duplicate refused with no second row, replay is idempotent ------
+    def test_duplicate_attendance_rejected_without_second_row(self):
+        manager = self.user(self.manager)
+        payload = self.record_payload(self.day, "Tổ A", "Nguyễn Văn A", "6.00")
+        status, first = self.http(manager, "POST", self.attendance_path, payload)
+        self.assertEqual(201, status, first)
+
+        # Same project/date/crew/member under a new command key is a conflict.
+        status, denied = self.record(manager, self.day, "Tổ A", "Nguyễn Văn A", "6.00")
+        self.assertEqual(409, status, denied)
+        self.assertEqual(1, len(self.active_rows("Nguyễn Văn A", self.yesterday)))
+        self.assertEqual(1, self.db.execute(
+            "SELECT count(*) AS n FROM site_attendance").fetchone()["n"])
+
+        # The same command key and payload replays the stored receipt only.
+        status, replayed = self.http(manager, "POST", self.attendance_path, payload)
+        self.assertEqual((201, first), (status, replayed))
+        self.assertEqual(1, self.db.execute(
+            "SELECT count(*) AS n FROM site_attendance").fetchone()["n"])
+        changed = dict(payload, hours="5.00")
+        self.assertEqual(409, self.http(manager, "POST", self.attendance_path, changed)[0])
+        self.assertEqual(1, self.db.execute(
+            "SELECT count(*) AS n FROM site_attendance").fetchone()["n"])
+
+        # The schema refuses a direct duplicate write, not just the API.
+        with self.assertRaises(errors.UniqueViolation):
+            with self.db.transaction():
+                self.db.execute("""
+                    INSERT INTO site_attendance
+                        (workspace_id, project_id, id, business_date, crew, member, role,
+                         hours, version, state, actor_id)
+                    VALUES (%s,%s,%s,%s,'Tổ A','Nguyễn Văn A','Thợ hàn',6,1,'active',%s)""",
+                                (self.author["workspace"], self.author["project"], uuid4(),
+                                 self.yesterday, self.manager["account"]))
+        self.assertEqual(1, len(self.active_rows("Nguyễn Văn A", self.yesterday)))
+
+    # --- correction keeps the original and totals use the active version -
+    def test_correction_with_reason_keeps_original_and_totals_active_only(self):
+        manager, member = self.user(self.manager), self.user(self.author)
+        status, original = self.record(manager, self.day, "Tổ A", "Nguyễn Văn A", "6.00")
+        self.assertEqual(201, status, original)
+
+        status, corrected = self.correct(manager, original["entry_id"], 1, "7.50",
+                                         role="Thợ hàn bậc 2", reason="Bổ sung giờ làm thêm")
+        self.assertEqual(201, status, corrected)
+        self.assertEqual(("correct", 2, "active", original["entry_id"]),
+                         (corrected["action"], corrected["version"], corrected["state"],
+                          corrected["supersedes_id"]))
+        self.assertEqual(("7.50", "6.00", "Bổ sung giờ làm thêm"),
+                         (corrected["hours"], corrected["previous_hours"], corrected["reason"]))
+
+        # The active projection shows the corrected value with the full history.
+        status, listing = self.read(member)
+        self.assertEqual(200, status, listing)
+        item, = listing["items"]
+        self.assertEqual(("7.50", 2, "Thợ hàn bậc 2"),
+                         (item["hours"], item["version"], item["role"]))
+        self.assertEqual([(1, "corrected", "6.00", None),
+                          (2, "active", "7.50", "Bổ sung giờ làm thêm")],
+                         [(row["version"], row["state"], row["hours"], row["reason"])
+                          for row in item["versions"]])
+        self.assertEqual("7.50", listing["active_hours_total"])
+        self.assertEqual(1, listing["active_entries"])
+        self.assertEqual("7.50", listing["totals"][0]["hours"])
+
+        # The original row is preserved with every recorded value intact.
+        stored = self.db.execute("""
+            SELECT role, hours::text AS hours, state, reason, version FROM site_attendance
+            WHERE id=%s""", (original["entry_id"],)).fetchone()
+        self.assertEqual(("Thợ hàn", "6.00", "corrected", None, 1),
+                         (stored["role"], stored["hours"], stored["state"], stored["reason"],
+                          stored["version"]))
+
+        # Only the active version can be corrected, and stale versions are refused.
+        self.assertEqual(409, self.correct(manager, original["entry_id"], 1, "8.00")[0])
+        self.assertEqual(409, self.correct(manager, corrected["entry_id"], 1, "8.00")[0])
+        key = str(uuid4())
+        payload = self.correct_payload(corrected["entry_id"], 2, "8.00",
+                                       role="Thợ hàn bậc 2", reason="Điều chỉnh lần hai",
+                                       key=key)
+        status, second = self.http(manager, "POST", self.attendance_path, payload)
+        self.assertEqual(201, status, second)
+        self.assertEqual(3, second["version"])
+        status, listing = self.read(member)
+        self.assertEqual(200, status, listing)
+        item, = listing["items"]
+        self.assertEqual([1, 2, 3], [row["version"] for row in item["versions"]])
+        self.assertEqual(["corrected", "corrected", "active"],
+                         [row["state"] for row in item["versions"]])
+        self.assertEqual("8.00", listing["active_hours_total"])
+
+        # Replaying a correction command returns the stored receipt; a changed
+        # payload under that key is a conflict.
+        status, replay = self.http(manager, "POST", self.attendance_path, payload)
+        self.assertEqual((201, second), (status, replay))
+        self.assertEqual(409, self.http(manager, "POST", self.attendance_path,
+                                        dict(payload, hours="8.50"))[0])
+        self.assertEqual(3, self.db.execute(
+            "SELECT count(*) AS n FROM site_attendance").fetchone()["n"])
+        # An empty reason is invalid before any write.
+        self.assertEqual(400, self.correct(
+            manager, second["entry_id"], 3, "8.00", reason="")[0])
+        self.assertEqual(3, self.db.execute(
+            "SELECT count(*) AS n FROM site_attendance").fetchone()["n"])
+
+        # History cannot be rewritten or deleted, only marked corrected by the
+        # correction path; the guard trigger enforces it for direct writes too.
+        with self.assertRaises(errors.CheckViolation):
+            with self.db.transaction():
+                self.db.execute("UPDATE site_attendance SET hours=1 WHERE id=%s",
+                                (original["entry_id"],))
+        with self.assertRaises(errors.CheckViolation):
+            with self.db.transaction():
+                self.db.execute("DELETE FROM site_attendance WHERE id=%s",
+                                (original["entry_id"],))
+        with self.assertRaises(errors.CheckViolation):
+            with self.db.transaction():
+                self.db.execute("UPDATE site_attendance SET state='active' WHERE id=%s",
+                                (original["entry_id"],))
+        self.assertEqual(3, self.db.execute(
+            "SELECT count(*) AS n FROM site_attendance").fetchone()["n"])
+
+    # --- 24.5 hours and the per-member daily ceiling ---------------------
+    def test_hours_over_24_rejected_at_api_and_database(self):
+        manager, member = self.user(self.manager), self.user(self.author)
+        for hours in ("24.5", "24.001", "25", "-1", "abc", "1.234", ""):
+            status, result = self.record(manager, self.day, "Tổ A", "Nguyễn Văn A", hours)
+            self.assertEqual(400, status, (hours, result))
+        self.assertEqual(0, self.db.execute(
+            "SELECT count(*) AS n FROM site_attendance").fetchone()["n"])
+
+        # 24.00 in one crew is the boundary and is accepted.
+        status, accepted = self.record(manager, self.day, "Tổ A", "Nguyễn Văn A", "24.00")
+        self.assertEqual(201, status, accepted)
+        self.assertEqual("24.00", self.read(member)[1]["items"][0]["hours"])
+        # A second crew on the same day would exceed one member's daily ceiling.
+        status, denied = self.record(manager, self.day, "Tổ B", "Nguyễn Văn A", "0.01")
+        self.assertEqual(409, status, denied)
+        self.assertEqual(1, self.db.execute(
+            "SELECT count(*) AS n FROM site_attendance").fetchone()["n"])
+
+        # Two crews under the ceiling are fine; correcting one up past 24 is not.
+        other = str(self.today)
+        status, first = self.record(manager, other, "Tổ A", "Trần Văn B", "20.00")
+        self.assertEqual(201, status, first)
+        status, second = self.record(manager, other, "Tổ B", "Trần Văn B", "4.00")
+        self.assertEqual(201, status, second)
+        self.assertEqual("24.00", self.read(member, other, other)[1]["active_hours_total"])
+        status, denied = self.correct(manager, second["entry_id"], 1, "4.50")
+        self.assertEqual(409, status, denied)
+        self.assertEqual("4.00", self.db.execute(
+            "SELECT hours::text AS hours FROM site_attendance WHERE id=%s",
+            (second["entry_id"],)).fetchone()["hours"])
+
+        # The schema also refuses a direct write that pushes the day over 24.
+        with self.assertRaises(errors.CheckViolation):
+            with self.db.transaction():
+                self.db.execute("""
+                    INSERT INTO site_attendance
+                        (workspace_id, project_id, id, business_date, crew, member, role,
+                         hours, version, state, actor_id)
+                    VALUES (%s,%s,%s,%s,'Tổ C','Trần Văn B','Thợ phụ',1,1,'active',%s)""",
+                                (self.author["workspace"], self.author["project"], uuid4(),
+                                 self.today, self.manager["account"]))
+
+    # --- project isolation and Vietnam business dates --------------------
+    def test_cross_project_denial_and_vietnam_business_dates(self):
+        manager, member, outsider = (self.user(self.manager), self.user(self.author),
+                                     self.user(self.outsider))
+        status, recorded_a = self.record(manager, self.day, "Tổ A", "Nguyễn Văn A", "4.00")
+        self.assertEqual(201, status, recorded_a)
+
+        # An account without membership never reaches this project's attendance.
+        self.assertEqual(404, self.http(outsider, "GET",
+                                        f"{self.attendance_path}?from={self.day}&to={self.day}")[0])
+        self.assertEqual(404, self.http(outsider, "POST", self.attendance_path,
+                                        self.record_payload(self.day, "Tổ A",
+                                                            "Nguyễn Văn A", "4.00"))[0])
+        project_b = uuid4()
+        with self.db.transaction():
+            self.db.execute("INSERT INTO projects (workspace_id, id, name) VALUES (%s,%s,'Dự án B')",
+                            (self.author["workspace"], project_b))
+            self.db.execute("INSERT INTO project_members VALUES (%s,%s,%s,'manager')",
+                            (self.author["workspace"], project_b, self.manager["account"]))
+        path_b = f"/api/workspaces/{self.author['workspace']}/projects/{project_b}/attendance"
+        # A second project is a separate ledger: even the same manager does not
+        # see this project's rows, and a record cannot be corrected across it.
+        status, empty = self.http(manager, "GET", f"{path_b}?from={self.day}&to={self.day}")
+        self.assertEqual((200, []), (status, empty["items"]))
+        status, isolated = self.http(
+            manager, "POST", path_b,
+            self.record_payload(self.day, "Tổ B", "Nguyễn Văn B", "3.00"))
+        self.assertEqual(201, status, isolated)
+        status, other_project = self.http(manager, "GET",
+                                          f"{path_b}?from={self.day}&to={self.day}")
+        self.assertEqual((200, ["Nguyễn Văn B"]),
+                         (status, [row["member"] for row in other_project["items"]]))
+        status, denied = self.http(manager, "POST", path_b,
+                                   self.correct_payload(recorded_a["entry_id"], 1, "1.00"))
+        self.assertEqual(404, status, denied)
+        self.assertEqual("4.00", self.db.execute(
+            "SELECT hours::text AS hours FROM site_attendance WHERE id=%s",
+            (recorded_a["entry_id"],)).fetchone()["hours"])
+        crossing = Scope(self.author["workspace"], self.author["project"],
+                         self.outsider["account"])
+        with self.fixture.runtime() as db:
+            for call in (lambda: attendance.read(db, crossing, start=self.day, end=self.day),
+                         lambda: attendance.change(db, crossing, self.record_payload(
+                             self.day, "Tổ A", "Nguyễn Văn A", "4.00"))):
+                with self.assertRaises(MaterialError) as denied:
+                    call()
+                self.assertEqual(404, denied.exception.status, str(denied.exception))
+
+        # A future Vietnam business date is not a valid attendance date, neither
+        # at the API nor at the schema.
+        future = str(self.today + timedelta(days=1))
+        status, denied = self.record(manager, future, "Tổ A", "Nguyễn Văn B", "1.00")
+        self.assertEqual(400, status, denied)
+        for value in ("2026-13-05", "2026-02-30", "2026-1-05", "05-12-2026", 20261205):
+            status, result = self.record(manager, value, "Tổ A", "Nguyễn Văn B", "1.00")
+            self.assertEqual(400, status, (value, result))
+        with self.assertRaises(errors.CheckViolation):
+            with self.db.transaction():
+                self.db.execute("""
+                    INSERT INTO site_attendance
+                        (workspace_id, project_id, id, business_date, crew, member, role,
+                         hours, version, state, actor_id)
+                    VALUES (%s,%s,%s,%s,'Tổ A','Nguyễn Văn B','Thợ phụ',1,1,'active',%s)""",
+                                (self.author["workspace"], self.author["project"], uuid4(),
+                                 self.today + timedelta(days=1), self.manager["account"]))
+
+    # --- bounded reads, page cursors and the served UI -------------------
+    def test_bounded_reads_pagination_and_served_ui(self):
+        manager, member = self.user(self.manager), self.user(self.author)
+        days = [str(self.today - timedelta(days=offset)) for offset in (1, 2, 3)]
+        for position, day in enumerate(days):
+            self.assertEqual(201, self.record(manager, day, "Tổ A", f"Thành viên {position}",
+                                              "2.00")[0])
+        # The range is mandatory and bounded.
+        self.assertEqual(400, self.http(member, "GET", self.attendance_path)[0])
+        self.assertEqual(400, self.http(
+            member, "GET", f"{self.attendance_path}?from={days[0]}")[0])
+        self.assertEqual(400, self.http(
+            member, "GET", f"{self.attendance_path}?from={days[0]}&to={days[2]}")[0])
+        self.assertEqual(400, self.http(
+            member, "GET", f"{self.attendance_path}?from={days[0]}&to={days[2]}&limit=0")[0])
+        self.assertEqual(400, self.http(
+            member, "GET", f"{self.attendance_path}?from={days[0]}&to={days[2]}&limit=101")[0])
+        self.assertEqual(400, self.http(
+            member, "GET", f"{self.attendance_path}?from={days[0]}&to={days[2]}&other=1")[0])
+        far = str(self.today - timedelta(days=200))
+        self.assertEqual(400, self.http(
+            member, "GET", f"{self.attendance_path}?from={far}&to={days[0]}")[0])
+
+        collected, suffix = [], "&limit=1"
+        for _ in range(6):
+            status, page = self.read(member, days[2], days[0], suffix)
+            self.assertEqual(200, status, page)
+            self.assertEqual(1, len(page["items"]))
+            collected.append(page["items"][0]["entry_id"])
+            if page["after"] is None:
+                break
+            suffix = f"&limit=1&after={page['after']}"
+        self.assertEqual(3, len(set(collected)))
+        # A cursor is bound to its date range: another range refuses it.
+        status, page = self.read(member, days[2], days[0], "&limit=1")
+        self.assertEqual(200, status)
+        self.assertIsNotNone(page["after"])
+        self.assertEqual(400, self.http(
+            member, "GET",
+            f"{self.attendance_path}?from={days[1]}&to={days[0]}&limit=1&after={page['after']}")[0])
+
+        # The minimal UI is served by the same loopback application.
+        with urlopen(self.primary + "/attendance", timeout=10) as response:
+            body = response.read()
+            self.assertEqual(200, response.status)
+        self.assertIn("Chấm công hiện trường".encode(), body)
+        self.assertIn(b"/attendance.js", body)

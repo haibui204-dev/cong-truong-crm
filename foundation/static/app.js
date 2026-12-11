@@ -133,6 +133,7 @@ async function setProject(path) {
   $("open-counterparties").href = "/counterparties?project="+encodeURIComponent(path || "")+account;
   $("open-supply").href = "/supply?project="+encodeURIComponent(path || "")+account;
   $("open-stock").href = "/stock?project="+encodeURIComponent(path || "")+account;
+  $("open-attendance").href = "/attendance?project="+encodeURIComponent(path || "")+account;
   $("record-view").value = "all";
   display(null);
   $("records").replaceChildren();

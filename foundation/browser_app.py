@@ -19,7 +19,7 @@ except ImportError:  # pragma: no cover - pool package always present in slice
     PoolTimeout = TooManyRequests = psycopg.OperationalError
 
 from .material_requests import MaterialError, Scope, _membership, _session, command, list_requests
-from . import boq, counterparties, diary, dossiers, progress, project_files, quantities, schedule, stock, supply, tasks
+from . import attendance, boq, counterparties, diary, dossiers, progress, project_files, quantities, schedule, stock, supply, tasks
 from .runtime_roles import RuntimeRoleError, connect_runtime
 
 STATIC = Path(__file__).with_name("static")
@@ -41,6 +41,7 @@ PURCHASE_ORDERS = r"/api/workspaces/([^/]+)/projects/([^/]+)/purchase-orders"
 STOCK_SITES = r"/api/workspaces/([^/]+)/projects/([^/]+)/stock-sites"
 DELIVERIES = r"/api/workspaces/([^/]+)/projects/([^/]+)/deliveries"
 STOCK = r"/api/workspaces/([^/]+)/projects/([^/]+)/stock"
+ATTENDANCE = r"/api/workspaces/([^/]+)/projects/([^/]+)/attendance"
 DOSSIERS = r"/api/workspaces/([^/]+)/projects/([^/]+)/dossiers(?:/([^/]+))?"
 DOSSIER_FILES = r"/api/workspaces/([^/]+)/projects/([^/]+)/dossiers/([^/]+)/revisions/([^/]+)/files(?:/([^/]+))?"
 MESSAGES = {
@@ -146,6 +147,8 @@ class App:
                      "/supply.js":("supply.js","text/javascript"),
                      "/stock":("stock.html","text/html"),
                      "/stock.js":("stock.js","text/javascript"),
+                     "/attendance":("attendance.html","text/html"),
+                     "/attendance.js":("attendance.js","text/javascript"),
                      "/tasks":("tasks.html","text/html"), "/tasks.js":("tasks.js","text/javascript"),
                      "/dossiers":("dossiers.html","text/html"), "/dossiers.js":("dossiers.js","text/javascript"),
                      "/":("index.html","text/html"), "/app.js":("app.js","text/javascript"),
@@ -255,8 +258,9 @@ class App:
         stock_site_match = re.fullmatch(STOCK_SITES, path)
         delivery_match = re.fullmatch(DELIVERIES, path)
         stock_match = re.fullmatch(STOCK, path)
+        attendance_match = re.fullmatch(ATTENDANCE, path)
         file_match = re.fullmatch(DOSSIER_FILES,path)
-        if query and path != "/api/projects" and not re.fullmatch(ROOT + r"(?:/[^/]+)?", path) and not re.fullmatch(TASKS,path) and not dossier_match and not boq_match and not diary_match and not quantity_match and not progress_match and not counterparty_match and not agreement_match and not allowance_match and not purchase_order_match and not stock_site_match and not delivery_match and not stock_match:
+        if query and path != "/api/projects" and not re.fullmatch(ROOT + r"(?:/[^/]+)?", path) and not re.fullmatch(TASKS,path) and not dossier_match and not boq_match and not diary_match and not quantity_match and not progress_match and not counterparty_match and not agreement_match and not allowance_match and not purchase_order_match and not stock_site_match and not delivery_match and not stock_match and not attendance_match:
             raise MaterialError(400,"Unexpected query")
         dossier_record = None
         if dossier_match and method == "POST" and dossier_match[3] is None:
@@ -319,6 +323,11 @@ class App:
             if query:
                 raise MaterialError(400, "Unexpected query")
             stock_record = body(env, maximum=stock.MAX_BODY)
+        attendance_record = None
+        if attendance_match and method == "POST":
+            if query:
+                raise MaterialError(400, "Unexpected query")
+            attendance_record = body(env, maximum=attendance.MAX_BODY)
         # Read task/material bodies before resolving identity: a logout,
         # rotation or expiry during the network read must deny with 401
         # before any authority check or write (same as dossier POST above).
@@ -429,6 +438,11 @@ class App:
                 return self.stock_api(db, identity, method, stock_match, query,
                                       stock_record, "stock",
                                       session_hash=self.token_hash(env))
+            elif attendance_match:
+                self.require_account(env, identity)
+                return self.attendance_api(db, identity, method, attendance_match, query,
+                                           attendance_record,
+                                           session_hash=self.token_hash(env))
             elif dossier_match or file_match:
                 self.require_account(env, identity)
                 if file_match:
@@ -822,6 +836,41 @@ class App:
             anchor = UUID(bytes=self.cursor(binding, token=fields["after"][0], size=16))
         result = stock.read(db, scope, view=view, limit=limit, after=anchor,
                             session_hash=session_hash)
+        after = result["after"]
+        result["after"] = self.cursor(binding, anchor=after.bytes if after else None)
+        result.update(account_id=identity["id"], account_name=identity["display_name"])
+        return 200, result, []
+
+    def attendance_api(self, db, identity, method, match, query, record, session_hash=None):
+        scope = Scope(uuid(match[1]), uuid(match[2]), identity["id"])
+        if record is not None:
+            action = record.get("action")
+            if action not in ("record", "correct"):
+                raise MaterialError(400, "Unknown attendance action")
+            return 201, attendance.change(db, scope, record, session_hash=session_hash), []
+        if method != "GET":
+            raise MaterialError(405, "Unsupported")
+        try:
+            fields = parse_qs(query, keep_blank_values=True, strict_parsing=True, max_num_fields=4)
+            size = fields.get("limit", ["50"])[0]
+            if (set(fields) - {"from", "to", "limit", "after"}
+                    or "from" not in fields or "to" not in fields
+                    or any(len(value) != 1 for value in fields.values())
+                    or not re.fullmatch(r"[0-9]{1,3}", size)
+                    or not 1 <= int(size) <= attendance.MAX_PAGE
+                    or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", fields["from"][0])
+                    or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", fields["to"][0])):
+                raise ValueError
+        except ValueError as error:
+            raise MaterialError(400, "Invalid attendance page") from error
+        limit = int(size)
+        binding = (f"attendance/{scope.workspace}/{scope.project}/{scope.actor}/"
+                   f"{fields['from'][0]}/{fields['to'][0]}/{limit}/")
+        anchor = None
+        if "after" in fields:
+            anchor = UUID(bytes=self.cursor(binding, token=fields["after"][0], size=16))
+        result = attendance.read(db, scope, start=fields["from"][0], end=fields["to"][0],
+                                 limit=limit, after=anchor, session_hash=session_hash)
         after = result["after"]
         result["after"] = self.cursor(binding, anchor=after.bytes if after else None)
         result.update(account_id=identity["id"], account_name=identity["display_name"])

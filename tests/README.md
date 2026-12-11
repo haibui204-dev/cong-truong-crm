@@ -19,12 +19,12 @@ python3 -B -m unittest discover -s tests -p test_postgres_processes.py -v
 python3 -B -m unittest discover -s tests -p test_postgres_dossiers.py -v
 python3 -B -m unittest discover -s tests -p test_postgres_project_files.py -v
 python3 -B -m unittest discover -s tests -p test_postgres_tasks.py -v
-python3 -m pytest -q tests/test_postgres_migrations.py tests/test_postgres_boq.py tests/test_postgres_schedule.py tests/test_postgres_diary.py tests/test_postgres_quantities.py tests/test_postgres_progress.py tests/test_postgres_counterparties.py tests/test_postgres_supply.py tests/test_postgres_stock.py
+python3 -m pytest -q tests/test_postgres_migrations.py tests/test_postgres_boq.py tests/test_postgres_schedule.py tests/test_postgres_diary.py tests/test_postgres_quantities.py tests/test_postgres_progress.py tests/test_postgres_counterparties.py tests/test_postgres_supply.py tests/test_postgres_stock.py tests/test_postgres_attendance.py
 python3 -B -m unittest discover -s tests -p test_postgres_pool_503.py -v
 python3 -B -m unittest discover -s tests -p test_pilot_assets.py -v
 ```
 
-- `test_postgres_migrations.py`: chạy migration thật 001–014 trên schema sạch và
+- `test_postgres_migrations.py`: chạy migration thật 001–015 trên schema sạch và
   nâng cấp từ bộ Slice A 001–007, giữ nguyên hash các migration đã áp dụng.
 - `test_postgres_supply.py`: định mức vật tư theo dòng BoQ (định mức 5, đã thi
   công 6 → gắn cờ vượt định mức, không tự cắt; sửa định mức giữ lịch sử) và đơn
@@ -37,6 +37,12 @@ python3 -B -m unittest discover -s tests -p test_pilot_assets.py -v
   án, đảo một phần tham chiếu đúng bút toán gốc; bất biến `tồn đầu + phát sinh =
   tồn cuối` theo từng kho, trigger chặn sửa lịch sử/sai số dư, từ chối truy cập
   chéo dự án và phân trang cursor theo view.
+- `test_postgres_attendance.py`: chấm công hiện trường — ghi hai thành viên
+  trong một tổ/ngày, trùng tổ/ngày/thành viên bị từ chối 409 và không sinh dòng
+  thứ hai, sửa công kèm lý do giữ nguyên bản gốc và tổng chỉ tính bản hiệu lực,
+  24,5 giờ bị từ chối, trần 24 giờ/người/ngày, ngày công tương lai hoặc ngày
+  không hợp lệ bị từ chối, từ chối truy cập chéo dự án, migration 015 và phân
+  trang theo khoảng ngày có cursor.
 - `test_postgres_counterparties.py`: đối tác theo dự án (một nhà cung cấp và một
   nhà thầu phụ; cùng một tổ chức đổi vai trò ở dự án khác) và hợp đồng chủ đầu
   tư/giao khoán với dòng ghim đúng phiên bản BoQ, hạng mục và đơn vị; sửa dòng
