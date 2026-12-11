@@ -385,8 +385,7 @@ def _agreement_rows(db, project, limit, after):
     ids = [row["id"] for row in items]
     versions = db.execute("""SELECT l.agreement_id, l.id AS line_id, lv.version,
             lv.supersedes_version, lv.boq_version, lv.boq_item_id, lv.unit,
-            lv.quantity::text AS quantity, lv.rate_vnd::text AS rate_vnd,
-            lv.amount_vnd::text AS amount_vnd, lv.reason, lv.created_at,
+            lv.quantity::text AS quantity, lv.rate_vnd, lv.amount_vnd, lv.reason, lv.created_at,
             w.code AS boq_code, b.name AS boq_name,
             COALESCE(a.display_name, 'Tài khoản cũ') AS actor
         FROM agreement_lines l
@@ -407,7 +406,8 @@ def _agreement_rows(db, project, limit, after):
     for row in versions:
         line = lines.setdefault((row.pop("agreement_id"), row.pop("line_id")), [])
         row["quantity"] = format(Decimal(row["quantity"]), ".3f")
-        row["amount_vnd"] = format(Decimal(row["amount_vnd"]), ".0f")
+        row["rate_vnd"] = int(row["rate_vnd"])
+        row["amount_vnd"] = int(row["amount_vnd"])
         line.append(row)
     grouped = {}
     for (agreement, line_id), history in lines.items():

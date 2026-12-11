@@ -19,13 +19,18 @@ python3 -B -m unittest discover -s tests -p test_postgres_processes.py -v
 python3 -B -m unittest discover -s tests -p test_postgres_dossiers.py -v
 python3 -B -m unittest discover -s tests -p test_postgres_project_files.py -v
 python3 -B -m unittest discover -s tests -p test_postgres_tasks.py -v
-python3 -m pytest -q tests/test_postgres_migrations.py tests/test_postgres_boq.py tests/test_postgres_schedule.py tests/test_postgres_diary.py tests/test_postgres_quantities.py tests/test_postgres_progress.py
+python3 -m pytest -q tests/test_postgres_migrations.py tests/test_postgres_boq.py tests/test_postgres_schedule.py tests/test_postgres_diary.py tests/test_postgres_quantities.py tests/test_postgres_progress.py tests/test_postgres_counterparties.py
 python3 -B -m unittest discover -s tests -p test_postgres_pool_503.py -v
 python3 -B -m unittest discover -s tests -p test_pilot_assets.py -v
 ```
 
-- `test_postgres_migrations.py`: chạy migration thật 001–011 trên schema sạch và
+- `test_postgres_migrations.py`: chạy migration thật 001–012 trên schema sạch và
   nâng cấp từ bộ Slice A 001–007, giữ nguyên hash các migration đã áp dụng.
+- `test_postgres_counterparties.py`: đối tác theo dự án (một nhà cung cấp và một
+  nhà thầu phụ; cùng một tổ chức đổi vai trò ở dự án khác) và hợp đồng chủ đầu
+  tư/giao khoán với dòng ghim đúng phiên bản BoQ, hạng mục và đơn vị; sửa dòng
+  tạo phiên bản mới giữ nguyên khối lượng/đơn giá cũ, lệch đơn vị hoặc ghim BoQ
+  bị từ chối ở cả miền lẫn trigger, đọc có cursor và từ chối truy cập chéo dự án.
 - `test_postgres_quantities.py`: khối lượng đã thi công gắn bản nhật ký và dòng
   BoQ đã ghim; tổng 4.00 + 3.50 = 7.50, sửa 4.00 → 3.00 còn 6.50 với lịch sử
   duyệt cũ; replay cùng khóa, 409 khi phiên bản cũ, đơn vị lệch bị giữ, cô lập

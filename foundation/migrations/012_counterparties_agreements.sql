@@ -134,9 +134,10 @@ DECLARE
     actor uuid;
     manager boolean;
 BEGIN
-    actor := NEW.created_by;
     IF TG_TABLE_NAME = 'agreement_line_versions' THEN
         actor := NEW.actor_id;
+    ELSE
+        actor := NEW.created_by;
     END IF;
     EXECUTE format($query$
         SELECT EXISTS (SELECT 1 FROM %1$I.project_members m
