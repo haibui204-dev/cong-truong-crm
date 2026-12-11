@@ -13,6 +13,7 @@ import json
 import re
 from uuid import UUID, uuid4
 
+from .certification import lock_measurement
 from .material_requests import MaterialError, _membership, _session, _short
 from .tasks import identifier
 
@@ -217,6 +218,11 @@ def _record(db, scope, project, data, key, fingerprint):
 
 
 def _revise(db, scope, project, data, key, fingerprint, *, release):
+    if release:
+        # Shared with certification: one measurement lock serializes a release
+        # against every basis-affecting write, so a first allocation cannot read
+        # an older release and commit after this correction (S5-001 review D1).
+        lock_measurement(db, project, data["measurement_id"])
     head = _head(db, project, data["measurement_id"])
     if head is None:
         raise MaterialError(404, "Unknown measurement")

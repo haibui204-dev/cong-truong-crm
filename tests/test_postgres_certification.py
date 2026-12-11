@@ -9,11 +9,12 @@ separately.
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from secrets import token_bytes, token_urlsafe
-from threading import Barrier
+from threading import Barrier, Thread
+from time import monotonic, sleep
 from urllib.request import urlopen
 from uuid import uuid4
 
-from foundation import certification
+from foundation import certification, quantities
 from foundation.browser_app import password_verifier
 from foundation.material_requests import MaterialError, Scope
 from test_postgres_browser_app import BrowserFixture
@@ -151,15 +152,20 @@ class CertificationTests(LoopbackProcessFixture, BrowserFixture):
             action="counterparty", key=str(uuid4()), role=role, name=name, tax_code=None,
             contacts=[]))
         self.assertEqual(201, status, party)
+        agreement_id, line_id = self.agreement_line(
+            manager, party["counterparty_id"], code=code, kind=kind, boq_version=boq_version,
+            item_id=item_id, quantity=quantity, unit=unit)
+        return party["counterparty_id"], agreement_id, line_id
+
+    def agreement_line(self, manager, party_id, *, code, kind, boq_version, item_id,
+                       quantity="32.000", unit="m3"):
         status, agreement = self.http(manager, "POST", self.project_path + "/agreements", dict(
-            action="agreement", key=str(uuid4()), counterparty_id=party["counterparty_id"],
+            action="agreement", key=str(uuid4()), counterparty_id=party_id,
             kind=kind, code=code, title="Hợp đồng " + code,
             lines=[dict(boq_version=boq_version, boq_item_id=item_id, quantity=quantity,
                         unit=unit, rate_vnd="100000")]))
-        if status != 201:
-            print("AGREEMENT FAILED", status, agreement)
         self.assertEqual(201, status, agreement)
-        return party["counterparty_id"], agreement["agreement_id"], agreement["lines"][0]["line_id"]
+        return agreement["agreement_id"], agreement["lines"][0]["line_id"]
 
     def setup_basis(self, quantity="32.000", certified="30.000", parties=("owner",)):
         manager, member, measurement, boq_version, item_id = self.released_measurement(quantity)
@@ -221,6 +227,17 @@ class CertificationTests(LoopbackProcessFixture, BrowserFixture):
         self.assertEqual(200, status, result)
         return result, result["basis"][index]
 
+    def wait_blocked_advisory(self, watcher, expected, timeout=5.0):
+        """Wait until at least ``expected`` sessions wait on advisory locks."""
+        deadline = monotonic() + timeout
+        while monotonic() < deadline:
+            waiting = watcher.execute("""SELECT count(*) AS n FROM pg_locks
+                WHERE locktype='advisory' AND NOT granted""").fetchone()["n"]
+            if waiting >= expected:
+                return
+            sleep(0.05)
+        self.fail(f"expected at least {expected} blocked advisory lock(s)")
+
     # --- 32 / 32 / 30 -> headroom 2, unallocated 0 -----------------------
     def test_allocation_and_certificate_leave_headroom_two(self):
         manager, member, measurement, setup = self.setup_basis()
@@ -232,6 +249,9 @@ class CertificationTests(LoopbackProcessFixture, BrowserFixture):
         self.assertEqual("0.000", row["unallocated"])
         self.assertEqual("2.000", row["headroom"])
         self.assertEqual("2.000", row["physical_vs_certified"])
+        self.assertEqual("2.000", row["allocation_vs_certified"])
+        self.assertIsNone(row["current_exception"])
+        self.assertEqual(0, row["stale_links"])
         self.assertFalse(row["held"])
         self.assertEqual(1, len(row["certificates"]))
         certificate = row["certificates"][0]
@@ -284,6 +304,8 @@ class CertificationTests(LoopbackProcessFixture, BrowserFixture):
         self.assertEqual("0.000", row["headroom"])
         self.assertEqual("30.000", row["accepted_certified"])
         self.assertEqual("-1.000", row["physical_vs_certified"])
+        self.assertIsNone(row["allocation_vs_certified"])
+        self.assertEqual(1, row["stale_links"])
         certificate_after = self.fixture.owner.execute(
             "SELECT * FROM certification_certificates").fetchone()
         self.assertEqual(certificate_before, certificate_after)
@@ -312,6 +334,9 @@ class CertificationTests(LoopbackProcessFixture, BrowserFixture):
         self.assertEqual(("29.000", "30.000", "0.000", "1.000"),
                          (remapped["active_allocated"], remapped["accepted_certified"],
                           remapped["headroom"], remapped["exception"]))
+        self.assertEqual(("-1.000", "0.000", 0),
+                         (remapped["allocation_vs_certified"], remapped["unallocated"],
+                          remapped["stale_links"]))
 
         result, row = self.basis(member, measurement)
         self.assertFalse(row["held"])
@@ -320,6 +345,8 @@ class CertificationTests(LoopbackProcessFixture, BrowserFixture):
         self.assertEqual("0.000", row["headroom"])
         self.assertEqual("0.000", row["unallocated"])
         self.assertEqual("-1.000", row["physical_vs_certified"])
+        self.assertEqual("-1.000", row["allocation_vs_certified"])
+        self.assertEqual("1.000", row["current_exception"])
         self.assertEqual([(1, "retired", "32.000"), (2, "active", "29.000")],
                          [(item["version"], item["state"], item["quantity"])
                           for item in row["allocations"]])
@@ -417,6 +444,236 @@ class CertificationTests(LoopbackProcessFixture, BrowserFixture):
         self.assertIn(denied_scope.exception.status, (403, 404))
         connection.close()
 
+    # --- D1: release and first allocation serialize on the measurement lock ----
+    def test_release_and_first_allocation_serialize_on_measurement_lock(self):
+        manager, member, measurement, boq_version, item_id = self.released_measurement("32.000")
+        manager_b = self.second_manager()
+        party_id, agreement_id, line_id = self.counterparty(
+            manager, "client", "Chủ đầu tư khóa", code="LOCK", kind="owner",
+            boq_version=boq_version, item_id=item_id)
+        status, correction = self.correct(manager, measurement, 1, "29.000")
+        self.assertEqual(201, status, correction)
+
+        token = (f"{self.author['workspace']}/{self.author['project']}/{measurement}"
+                 f"/owner/{party_id}/installed/m3")
+        locker = self.fixture.migration()
+        locker.execute("BEGIN")
+        locker.execute("""SELECT pg_advisory_xact_lock(hashtextextended(
+            current_schema() || '/certification/' || %s, 4713))""", (token,))
+        scope = Scope(self.author["workspace"], self.author["project"], self.manager["account"])
+        scope_b = Scope(self.author["workspace"], self.author["project"], manager_b["account"])
+        payloads = {"allocate": self.allocate_payload(measurement, "owner", party_id, agreement_id,
+                                                      line_id, "32.000"),
+                    "release": self.release_payload(measurement, 2)}
+        connections = [self.fixture.runtime(), self.fixture.runtime()]
+        outcomes = {}
+
+        def call(name, connection, scope_, module):
+            try:
+                outcomes[name] = (201, module.change(connection, scope_, payloads[name]))
+            except MaterialError as error:
+                outcomes[name] = (error.status, None)
+
+        allocation = Thread(target=call, args=("allocate", connections[0], scope, certification))
+        allocation.start()
+        self.wait_blocked_advisory(locker, 1)
+        release = Thread(target=call, args=("release", connections[1], scope_b, quantities))
+        release.start()
+        self.wait_blocked_advisory(locker, 2)
+        locker.execute("COMMIT")
+        allocation.join(20)
+        release.join(20)
+        self.assertFalse(allocation.is_alive(), "allocation did not finish")
+        self.assertFalse(release.is_alive(), "release did not finish")
+        self.assertEqual(201, outcomes["allocate"][0], outcomes)
+        self.assertEqual(201, outcomes["release"][0], outcomes)
+        self.assertEqual(1, outcomes["allocate"][1]["measurement_version"])
+
+        # The allocation linearized before the correction, so the correction holds
+        # the basis it created; a stale unheld basis is impossible.
+        result, row = self.basis(member, measurement)
+        self.assertTrue(row["held"])
+        self.assertEqual(("29.000", 2, "32.000", "0.000", 1),
+                         (row["released_quantity"], result["released_version"],
+                          row["active_allocated"], row["headroom"], row["stale_links"]))
+        self.assertIsNone(row["allocation_vs_certified"])
+        self.assertEqual(0, self.fixture.owner.execute(
+            "SELECT count(*) AS n FROM certification_certificates").fetchone()["n"])
+
+    def test_first_allocation_after_correction_pins_current_release(self):
+        manager, member, measurement, boq_version, item_id = self.released_measurement("32.000")
+        manager_b = self.user(self.second_manager())
+        party_id, agreement_id, line_id = self.counterparty(
+            manager, "client", "Chủ đầu tư hiện hành", code="PIN", kind="owner",
+            boq_version=boq_version, item_id=item_id)
+        status, correction = self.correct(manager, measurement, 1, "29.000")
+        self.assertEqual(201, status, correction)
+        status, released = self.http(manager_b, "POST", self.quantities_path,
+                                     self.release_payload(measurement, 2))
+        self.assertEqual(201, status, released)
+        status, denied = self.allocate(manager, measurement, "owner", party_id, agreement_id,
+                                       line_id, "32.000")
+        self.assertEqual(409, status, denied)
+        status, allocation = self.allocate(manager, measurement, "owner", party_id,
+                                           agreement_id, line_id, "29.000")
+        self.assertEqual(201, status, allocation)
+        self.assertEqual(2, allocation["measurement_version"])
+        result, row = self.basis(member, measurement)
+        self.assertFalse(row["held"])
+        self.assertEqual(("29.000", "29.000", "0.000", "29.000"),
+                         (row["released_quantity"], row["active_allocated"],
+                          row["unallocated"], row["headroom"]))
+
+    # --- D2: a certificate cannot consume another link's entitlement ---------
+    def test_certificate_cannot_consume_another_link_entitlement(self):
+        manager, member, measurement, boq_version, item_id = self.released_measurement("32.000")
+        party_id, agreement_a, line_a = self.counterparty(
+            manager, "client", "Chủ đầu tư A", code="ENT-A", kind="owner",
+            boq_version=boq_version, item_id=item_id)
+        agreement_b, line_b = self.agreement_line(
+            manager, party_id, code="ENT-B", kind="owner", boq_version=boq_version,
+            item_id=item_id)
+        status, link_a = self.allocate(manager, measurement, "owner", party_id,
+                                       agreement_a, line_a, "1.000")
+        self.assertEqual(201, status, link_a)
+        status, link_b = self.allocate(manager, measurement, "owner", party_id,
+                                       agreement_b, line_b, "31.000")
+        self.assertEqual(201, status, link_b)
+        status, first = self.certify(manager, link_a["allocation_id"], 1, "0.100")
+        self.assertEqual(201, status, first)
+        # Carry the 0.100 debit onto a retired version of link A.
+        status, remapped = self.remap(manager, link_a["allocation_id"], 1, "1.000")
+        self.assertEqual(201, status, remapped)
+        status, denied = self.certify(manager, link_a["allocation_id"],
+                                      remapped["allocation_version"], "2.000")
+        self.assertEqual(409, status, denied)
+        self.assertEqual(0, self.fixture.owner.execute(
+            """SELECT count(*) AS n FROM certification_commands WHERE action='certify'
+               AND command_key NOT IN (SELECT command_key FROM certification_certificates)"""
+        ).fetchone()["n"])
+        self.assertEqual(1, self.fixture.owner.execute(
+            "SELECT count(*) AS n FROM certification_certificates").fetchone()["n"])
+        status, owned = self.certify(manager, link_a["allocation_id"],
+                                     remapped["allocation_version"], "0.900")
+        self.assertEqual(201, status, owned)
+        self.assertEqual("0.000", owned["link_remaining"])
+        result, row = self.basis(member, measurement)
+        self.assertEqual(("32.000", "1.000", "31.000"),
+                         (row["active_allocated"], row["accepted_certified"], row["headroom"]))
+
+    # --- D3/D6: partial remap keeps the hold; signed values reported ---------
+    def test_partial_remap_keeps_hold_until_every_link_reconciled(self):
+        manager, member, measurement, boq_version, item_id = self.released_measurement("32.000")
+        manager_b = self.user(self.second_manager())
+        party_id, agreement_a, line_a = self.counterparty(
+            manager, "client", "Chủ đầu tư hai tuyến", code="STL-A", kind="owner",
+            boq_version=boq_version, item_id=item_id)
+        agreement_b, line_b = self.agreement_line(
+            manager, party_id, code="STL-B", kind="owner", boq_version=boq_version,
+            item_id=item_id)
+        status, link_a = self.allocate(manager, measurement, "owner", party_id,
+                                       agreement_a, line_a, "10.000")
+        self.assertEqual(201, status, link_a)
+        status, link_b = self.allocate(manager, measurement, "owner", party_id,
+                                       agreement_b, line_b, "10.000")
+        self.assertEqual(201, status, link_b)
+        status, certificate = self.certify(manager, link_a["allocation_id"], 1, "5.000")
+        self.assertEqual(201, status, certificate)
+        status, correction = self.correct(manager, measurement, 1, "29.000")
+        self.assertEqual(201, status, correction)
+        status, released = self.http(manager_b, "POST", self.quantities_path,
+                                     self.release_payload(measurement, 2))
+        self.assertEqual(201, status, released)
+
+        result, row = self.basis(member, measurement)
+        self.assertTrue(row["held"])
+        self.assertEqual(2, row["stale_links"])
+        self.assertEqual(("0.000", "24.000"), (row["headroom"], row["physical_vs_certified"]))
+        self.assertIsNone(row["allocation_vs_certified"])
+
+        status, first = self.remap(manager, link_a["allocation_id"], 1, "10.000")
+        self.assertEqual(201, status, first)
+        self.assertTrue(first["held"])
+        self.assertEqual((1, "0.000"), (first["stale_links"], first["headroom"]))
+        self.assertIsNone(first["allocation_vs_certified"])
+        result, row = self.basis(member, measurement)
+        self.assertTrue(row["held"], "one stale link must keep the whole basis held")
+        self.assertEqual(1, row["stale_links"])
+        self.assertEqual("0.000", row["headroom"])
+        self.assertIsNone(row["allocation_vs_certified"])
+        stale = [item for item in row["allocations"] if item["state"] == "active" and item["stale"]]
+        self.assertEqual([str(link_b["allocation_id"])], [str(item["id"]) for item in stale])
+
+        status, second = self.remap(manager, link_b["allocation_id"], 1, "10.000")
+        self.assertEqual(201, status, second)
+        self.assertFalse(second["held"])
+        self.assertEqual((0, "15.000", "15.000", "24.000"),
+                         (second["stale_links"], second["headroom"],
+                          second["allocation_vs_certified"], second["physical_vs_certified"]))
+        result, row = self.basis(member, measurement)
+        self.assertFalse(row["held"])
+        self.assertEqual(("20.000", "5.000", "15.000", "15.000", "24.000"),
+                         (row["active_allocated"], row["accepted_certified"], row["headroom"],
+                          row["allocation_vs_certified"], row["physical_vs_certified"]))
+        self.assertNotEqual(row["allocation_vs_certified"], row["physical_vs_certified"])
+
+    # --- D4: an explicit zero reconciliation is supported ---------------------
+    def test_zero_correction_reconciles_debit_and_exception(self):
+        manager, member, measurement, setup = self.setup_basis()
+        manager_b = self.user(self.second_manager())
+        status, correction = self.correct(manager, measurement, 1, "0.000")
+        self.assertEqual(201, status, correction)
+        status, released = self.http(manager_b, "POST", self.quantities_path,
+                                     self.release_payload(measurement, 2))
+        self.assertEqual(201, status, released)
+        owner = setup["owner"]
+        status, remapped = self.remap(manager, owner["allocation"]["allocation_id"], 1, "0.000")
+        self.assertEqual(201, status, remapped)
+        self.assertEqual(("0.000", "30.000", "0.000", "30.000", False),
+                         (remapped["active_allocated"], remapped["accepted_certified"],
+                          remapped["headroom"], remapped["exception"], remapped["held"]))
+        self.assertEqual(("-30.000", "0.000"), (remapped["allocation_vs_certified"],
+                                                remapped["unallocated"]))
+        result, row = self.basis(member, measurement)
+        self.assertFalse(row["held"])
+        self.assertEqual(("0.000", "0.000", "0.000"), (row["released_quantity"],
+                         row["active_allocated"], row["headroom"]))
+        self.assertEqual(("-30.000", "-30.000"), (row["allocation_vs_certified"],
+                                                  row["physical_vs_certified"]))
+        self.assertEqual("30.000", row["current_exception"])
+        self.assertEqual([(1, "retired", "32.000"), (2, "active", "0.000")],
+                         [(item["version"], item["state"], item["quantity"])
+                          for item in row["allocations"]])
+        self.assertEqual([("open", "30.000")],
+                         [(item["state"], item["excess"]) for item in row["exceptions"]])
+
+    # --- D5: repeated corrections report the current shortfall ---------------
+    def test_repeated_corrections_report_current_exception(self):
+        manager, member, measurement, setup = self.setup_basis()
+        manager_b = self.user(self.second_manager())
+        owner = setup["owner"]
+        for expected, quantity in ((1, "29.000"), (2, "27.000")):
+            status, correction = self.correct(manager, measurement, expected, quantity)
+            self.assertEqual(201, status, correction)
+            status, released = self.http(manager_b, "POST", self.quantities_path,
+                                         self.release_payload(measurement, expected + 1))
+            self.assertEqual(201, status, released)
+            status, remapped = self.remap(manager, owner["allocation"]["allocation_id"],
+                                          expected, quantity)
+            self.assertEqual(201, status, remapped)
+            if expected == 1:
+                self.assertEqual("1.000", remapped["exception"])
+            else:
+                self.assertEqual("3.000", remapped["exception"])
+        result, row = self.basis(member, measurement)
+        self.assertFalse(row["held"])
+        self.assertEqual("3.000", row["current_exception"])
+        self.assertEqual([("resolved", "1.000"), ("open", "3.000")],
+                         [(item["state"], item["excess"]) for item in row["exceptions"]])
+        self.assertEqual(("27.000", "30.000", "0.000", "-3.000"),
+                         (row["active_allocated"], row["accepted_certified"],
+                          row["headroom"], row["allocation_vs_certified"]))
+
     # --- HTTP surface and minimal Vietnamese page ------------------------
     def test_api_page_and_validation(self):
         manager, member, measurement, setup = self.setup_basis()
@@ -435,6 +692,10 @@ class CertificationTests(LoopbackProcessFixture, BrowserFixture):
                 self.assertIn(media, response.headers.get("Content-Type", ""))
                 body = response.read().decode("utf-8")
                 self.assertIn(needle, body)
+        # The page distinguishes stale links from currently eligible quantities.
+        script = (BASE / "certifications.js").read_text("utf-8")
+        self.assertIn("allocation_vs_certified", script)
+        self.assertIn("allocation.stale", script)
         # The page file itself is the served Vietnamese UI.
         self.assertIn("certifications.js", (BASE / "certifications.html").read_text("utf-8"))
 

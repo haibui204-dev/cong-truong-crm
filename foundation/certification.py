@@ -10,10 +10,14 @@ quantity, decision, actor/time and evidence. Claims and payments are out of scop
 Correction semantics follow ADR-28 §4/A28-05: releasing any measurement version
 holds every affected basis in the same transaction (migration 016 trigger), so no
 new allocation or certificate can consume stale capacity while accepted
-certificates and prior links stay untouched. An explicit QS remap retires the
-predecessor active link and activates its successor atomically, clears the hold
-only when active allocations fit the released source, and records any accepted
-excess as an open exception rather than negative headroom.
+certificates and prior links stay untouched. Release and every basis-affecting
+write share one measurement advisory lock, so a first allocation can never read
+an older release and commit after a correction. An explicit QS remap retires the
+predecessor active link and activates its successor atomically. The hold clears
+only when every active link pins the current release and the combined active
+allocation fits the released source; accepted debits above the active allocation
+remain flagged exceptions (current shortfall plus preserved history) rather than
+negative headroom.
 """
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
@@ -94,7 +98,10 @@ def _parse_remap(record):
             "Invalid remap fields")
     return {"allocation_id": _uuid(record["allocation_id"]),
             "expected_version": _version(record["expected_version"]),
-            "quantity": _quantity(record["quantity"], positive=True, message="Invalid allocation quantity"),
+            # An explicit zero reconciliation is valid: it retires capacity while
+            # preserving the accepted debit as a flagged exception.
+            "quantity": _quantity(record["quantity"], positive=False,
+                                  message="Invalid allocation quantity"),
             "reason": _short(record["reason"], 1000)}
 
 
@@ -142,6 +149,82 @@ def _basis_key(measurement_id, party_type, party_id, direction, uom):
 
 def _basis_columns(key):
     return key
+
+
+def lock_measurement(db, project, measurement_id):
+    """One advisory lock shared with the measurement release path.
+
+    ``quantities.change`` takes this lock around a release; allocation, remap
+    and certification take it before reading the latest release and keep it
+    until commit. A correction therefore cannot commit between a basis writer's
+    release read and its commit, which previously let a first allocation keep
+    stale capacity unheld (S5-001 review finding 1).
+    """
+    token = "/".join(str(part) for part in (*project, measurement_id))
+    db.execute("""SELECT pg_advisory_xact_lock(hashtextextended(
+        current_schema() || '/certification-measurement/' || %s, 4712))""", (token,))
+
+
+def _stale_links(db, project, basis, version):
+    """Count active links that still pin an earlier released measurement version."""
+    return db.execute("""SELECT count(*) AS n FROM certification_allocations
+        WHERE workspace_id=%s AND project_id=%s AND measurement_id=%s AND party_type=%s
+          AND party_id=%s AND direction=%s AND uom=%s
+          AND state='active' AND measurement_version <> %s""",
+                      (*project, *basis, version)).fetchone()["n"]
+
+
+def _settle_basis(db, scope, project, basis, version, source, active):
+    """Keep the basis held until every link is current and the cap is satisfied."""
+    stale = _stale_links(db, project, basis, version)
+    if stale:
+        held = True
+        reason = f"released measurement version {version} awaits QS remap of {stale} stale link(s)"
+    elif active > source:
+        held = True
+        reason = (f"active allocations exceed released quantity {format(source, '.3f')}"
+                  f" at version {version}; QS remap required")
+    else:
+        held = False
+        reason = None
+    if held:
+        db.execute("""UPDATE certification_bases SET held=true, hold_reason=%s,
+            held_source_version=%s, held_at=COALESCE(held_at, clock_timestamp())
+            WHERE workspace_id=%s AND project_id=%s AND measurement_id=%s AND party_type=%s
+              AND party_id=%s AND direction=%s AND uom=%s""",
+                   (reason, version, *project, *basis))
+    else:
+        db.execute("""UPDATE certification_bases SET held=false, hold_reason=NULL,
+            held_source_version=NULL, held_at=NULL
+            WHERE workspace_id=%s AND project_id=%s AND measurement_id=%s AND party_type=%s
+              AND party_id=%s AND direction=%s AND uom=%s""", (*project, *basis))
+    return held, stale
+
+
+def _reconcile_exception(db, scope, project, basis, allocation_id, certified, active):
+    """Replace the current open exception with today's shortfall, keeping history.
+
+    The prior open exception is closed (never rewritten) and the latest
+    accepted-minus-eligible difference is recorded as the current exception, so
+    repeated corrections report the current shortfall rather than a stale one.
+    """
+    db.execute("""UPDATE certification_exceptions SET state='resolved',
+        resolved_at=clock_timestamp()
+        WHERE workspace_id=%s AND project_id=%s AND measurement_id=%s AND party_type=%s
+          AND party_id=%s AND direction=%s AND uom=%s AND state='open'""",
+               (*project, *basis))
+    if certified <= active:
+        return None
+    excess = certified - active
+    db.execute("""INSERT INTO certification_exceptions (workspace_id, project_id, id,
+        measurement_id, party_type, party_id, direction, uom, allocation_id,
+        accepted_quantity, eligible_quantity, state, reason, actor_id)
+        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'open',%s,%s)
+        ON CONFLICT DO NOTHING""",
+               (*project, uuid4(), *basis, allocation_id, str(certified), str(active),
+                "Accepted certificates exceed the remapped allocation; QS resolution required",
+                scope.actor))
+    return excess
 
 
 def _lock_basis(db, scope, project, key, created_by):
@@ -224,7 +307,11 @@ def _contract(db, project, agreement_id, line_id, contract_version=None):
 
 
 def _allocate(db, scope, project, data, key, fingerprint):
-    released = _latest_released(db, project, data["measurement_id"])
+    # Shared lock order: measurement -> capacity basis -> allocation link.
+    # The release path takes the same measurement lock, so the latest release
+    # read below cannot be superseded before this transaction commits.
+    lock_measurement(db, project, data["measurement_id"])
+    released = _latest_released(db, project, data["measurement_id"], lock=True)
     if released is None:
         raise MaterialError(409, "Allocation needs a released measurement")
     party = _party(db, project, data["party_id"], data["party_type"])
@@ -258,7 +345,8 @@ def _allocate(db, scope, project, data, key, fingerprint):
               "party_type": data["party_type"], "party_id": str(data["party_id"]),
               "party_name": party["name"], "direction": released["direction"],
               "uom": released["unit"], "quantity": format(data["quantity"], ".3f"),
-              "state": "active", "headroom": format(max(ZERO, allocated + data["quantity"] - certified), ".3f")}
+              "state": "active", "headroom": format(max(ZERO, allocated + data["quantity"] - certified), ".3f"),
+              "allocation_vs_certified": format(allocated + data["quantity"] - certified, ".3f")}
     _save_receipt(db, scope, project, "allocate", key, fingerprint, result)
     return result
 
@@ -274,11 +362,12 @@ def _remap(db, scope, project, data, key, fingerprint):
         raise MaterialError(404, "Unknown allocation")
     basis = (head["measurement_id"], head["party_type"], head["party_id"], head["direction"],
              head["uom"])
-    # Lock order is always capacity basis, then allocation link: certification and
-    # remap cannot deadlock on the same allocation.
-    locked = _lock_basis(db, scope, project, basis, scope.actor)
+    # One lock order for affected writes: measurement, capacity basis, link.
+    # certification and remap cannot deadlock on the same allocation.
+    lock_measurement(db, project, head["measurement_id"])
+    _lock_basis(db, scope, project, basis, scope.actor)
     head = db.execute("""SELECT id, version, measurement_id, party_type, party_id, direction, uom,
-            agreement_id, line_id, contract_version, state
+            agreement_id, line_id, contract_version, quantity::text AS quantity, state
         FROM certification_allocations
         WHERE workspace_id=%s AND project_id=%s AND id=%s
         ORDER BY version DESC LIMIT 1 FOR UPDATE""",
@@ -287,10 +376,9 @@ def _remap(db, scope, project, data, key, fingerprint):
         raise MaterialError(409, "Allocation changed; reload before retry")
     if head["state"] != "active":
         raise MaterialError(409, "Allocation is already retired")
-    released = _latest_released(db, project, head["measurement_id"])
+    released = _latest_released(db, project, head["measurement_id"], lock=True)
     if released is None:
         raise MaterialError(409, "Measurement has no released source")
-    allocated, certified = _aggregate(db, project, basis)
     # The predecessor is the only active link for this identity; its quantity is
     # replaced by the successor, so the successor alone must fit the source.
     source = Decimal(released["quantity"])
@@ -308,36 +396,24 @@ def _remap(db, scope, project, data, key, fingerprint):
                 head["party_type"], head["party_id"], head["direction"], head["uom"],
                 head["agreement_id"], head["line_id"], head["contract_version"],
                 str(data["quantity"]), head["version"], data["reason"], scope.actor))
-    active = Decimal(db.execute("""SELECT COALESCE(sum(quantity), 0)::text AS q
-        FROM certification_allocations WHERE workspace_id=%s AND project_id=%s
-          AND measurement_id=%s AND party_type=%s AND party_id=%s AND direction=%s AND uom=%s
-          AND state='active'""", (*project, *basis)).fetchone()["q"])
-    exception = None
-    if certified > active:
-        exception = certified - active
-        db.execute("""INSERT INTO certification_exceptions (workspace_id, project_id, id,
-            measurement_id, party_type, party_id, direction, uom, allocation_id,
-            accepted_quantity, eligible_quantity, state, reason, actor_id)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'open',%s,%s)
-            ON CONFLICT DO NOTHING""",
-                   (*project, uuid4(), *basis, head["id"], str(certified), str(active),
-                    "Accepted certificates exceed the remapped allocation; QS resolution required",
-                    scope.actor))
-    if active <= source:
-        db.execute("""UPDATE certification_bases SET held=false, hold_reason=NULL,
-            held_source_version=NULL, held_at=NULL
-            WHERE workspace_id=%s AND project_id=%s AND measurement_id=%s AND party_type=%s
-              AND party_id=%s AND direction=%s AND uom=%s""", (*project, *basis))
+    active, certified = _aggregate(db, project, basis)
+    excess = _reconcile_exception(db, scope, project, basis, head["id"], certified, active)
+    held, stale = _settle_basis(db, scope, project, basis, released["version"], source, active)
     result = {"action": "remap", "allocation_id": str(head["id"]), "allocation_version": version,
-              "measurement_id": str(head["measurement_id"]), "measurement_version": released["version"],
+              "measurement_id": str(head["measurement_id"]),
+              "measurement_version": released["version"],
               "party_type": head["party_type"], "party_id": str(head["party_id"]),
               "direction": head["direction"], "uom": head["uom"],
               "quantity": format(data["quantity"], ".3f"), "state": "active",
+              "released_quantity": format(source, ".3f"),
               "active_allocated": format(active, ".3f"),
               "accepted_certified": format(certified, ".3f"),
-              "headroom": format(max(ZERO, active - certified), ".3f"),
-              "exception": None if exception is None else format(exception, ".3f"),
-              "held": False}
+              "unallocated": None if held else format(max(ZERO, source - active), ".3f"),
+              "headroom": format(ZERO if held else max(ZERO, active - certified), ".3f"),
+              "allocation_vs_certified": None if held else format(active - certified, ".3f"),
+              "physical_vs_certified": format(source - certified, ".3f"),
+              "exception": None if excess is None else format(excess, ".3f"),
+              "held": held, "stale_links": stale}
     _save_receipt(db, scope, project, "remap", key, fingerprint, result)
     return result
 
@@ -352,6 +428,8 @@ def _certify(db, scope, project, data, key, fingerprint):
         raise MaterialError(404, "Unknown allocation version")
     basis = (head["measurement_id"], head["party_type"], head["party_id"], head["direction"],
              head["uom"])
+    # One lock order for affected writes: measurement, capacity basis, link.
+    lock_measurement(db, project, head["measurement_id"])
     locked = _lock_basis(db, scope, project, basis, scope.actor)
     head = db.execute("""SELECT id, version, measurement_id, measurement_version, party_type,
             party_id, direction, uom, agreement_id, line_id, contract_version, quantity::text AS quantity,
@@ -362,10 +440,21 @@ def _certify(db, scope, project, data, key, fingerprint):
         raise MaterialError(409, "Allocation is not active; reload before retry")
     if locked["held"]:
         raise MaterialError(409, "Basis is held pending QS remap; certification is unavailable")
-    released = _latest_released(db, project, head["measurement_id"])
+    released = _latest_released(db, project, head["measurement_id"], lock=True)
     if released is None or released["version"] != head["measurement_version"]:
         raise MaterialError(409, "Allocation does not pin the latest released measurement")
     allocated, certified = _aggregate(db, project, basis)
+    # The certificate is pinned to this link, so it must fit the link's own
+    # entitlement: its current active quantity less every accepted debit carried
+    # by that allocation identity, including certificates against retired
+    # versions. The shared basis ceiling still applies on top (review finding 2).
+    link_debit = Decimal(db.execute("""SELECT COALESCE(sum(quantity), 0)::text AS q
+        FROM certification_certificates
+        WHERE workspace_id=%s AND project_id=%s AND allocation_id=%s""",
+                                    (*project, head["id"])).fetchone()["q"])
+    link_remaining = max(ZERO, Decimal(head["quantity"]) - link_debit)
+    if data["quantity"] > link_remaining:
+        raise MaterialError(409, "Certificate exceeds this allocation line's remaining entitlement")
     available = max(ZERO, allocated - certified)
     if data["quantity"] > available:
         raise MaterialError(409, "Certificate exceeds the remaining eligible allocation")
@@ -380,6 +469,7 @@ def _certify(db, scope, project, data, key, fingerprint):
                 head["contract_version"], head["party_type"], head["party_id"], head["direction"],
                 head["uom"], str(data["quantity"]), scope.actor, data["evidence"], data["note"],
                 key, fingerprint))
+    remaining = available - data["quantity"]
     result = {"action": "certify", "certificate_id": str(certificate),
               "allocation_id": str(head["id"]), "allocation_version": head["version"],
               "measurement_id": str(head["measurement_id"]),
@@ -388,7 +478,9 @@ def _certify(db, scope, project, data, key, fingerprint):
               "contract_version": head["contract_version"], "party_type": head["party_type"],
               "party_id": str(head["party_id"]), "direction": head["direction"], "uom": head["uom"],
               "quantity": format(data["quantity"], ".3f"), "decision": "accepted",
-              "headroom": format(max(ZERO, available - data["quantity"]), ".3f")}
+              "headroom": format(max(ZERO, remaining), ".3f"),
+              "allocation_vs_certified": format(remaining, ".3f"),
+              "link_remaining": format(max(ZERO, link_remaining - data["quantity"]), ".3f")}
     _save_receipt(db, scope, project, "certify", key, fingerprint, result)
     return result
 
@@ -483,28 +575,47 @@ def read(db, scope, *, measurement_id, session_hash=None):
                 WHERE workspace_id=%s AND project_id=%s AND measurement_id=%s AND party_type=%s
                   AND party_id=%s AND direction=%s AND uom=%s ORDER BY created_at""",
                                  (*project, *key)).fetchall()
-            for row in allocations:
-                row["quantity"] = _format(row["quantity"])
             for row in certificates:
                 row["quantity"] = _format(row["quantity"])
+            debit = {}
+            for row in certificates:
+                debit[row["allocation_id"]] = (debit.get(row["allocation_id"], ZERO)
+                                               + Decimal(row["quantity"]))
+            stale_links = 0
+            for row in allocations:
+                raw = Decimal(row["quantity"])
+                claimed = debit.get(row["id"], ZERO)
+                row["quantity"] = _format(raw)
+                row["certified_quantity"] = _format(claimed)
+                row["remaining_quantity"] = _format(max(ZERO, raw - claimed))
+                row["stale"] = (row["state"] == "active"
+                                and row["measurement_version"] != released["version"])
+                stale_links += 1 if row["stale"] else 0
             for row in exceptions:
                 row.update(accepted_quantity=_format(row["accepted_quantity"]),
                            eligible_quantity=_format(row["eligible_quantity"]),
                            excess=_format(row["excess"]))
+            current = next((row for row in exceptions if row["state"] == "open"), None)
+            held = basis["held"]
             discrepancy = source - certified
             items.append({
                 "measurement_id": str(basis["measurement_id"]),
                 "party_type": basis["party_type"], "party_id": str(basis["party_id"]),
                 "party_name": basis["party_name"], "direction": basis["direction"],
-                "uom": basis["uom"], "held": basis["held"],
+                "uom": basis["uom"], "held": held,
                 "hold_reason": basis["hold_reason"],
                 "held_source_version": basis["held_source_version"],
+                "stale_links": stale_links,
                 "released_quantity": _format(source),
                 "active_allocated": _format(allocated),
                 "accepted_certified": _format(certified),
-                "unallocated": None if basis["held"] else _format(max(ZERO, source - allocated)),
-                "headroom": _format(ZERO if basis["held"] else max(ZERO, allocated - certified)),
+                "unallocated": None if held else _format(max(ZERO, source - allocated)),
+                "headroom": _format(ZERO if held else max(ZERO, allocated - certified)),
+                # Signed eligible-allocation minus certified: kept separate from
+                # the physical release minus certified and unavailable while held.
+                "allocation_vs_certified": None if held else _format(allocated - certified),
                 "physical_vs_certified": _format(discrepancy),
+                "current_exception": None if current is None else current["excess"],
                 "allocations": allocations, "certificates": certificates,
                 "exceptions": exceptions,
             })

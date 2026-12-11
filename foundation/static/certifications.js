@@ -29,16 +29,20 @@ function basisCard(row) {
   const state=row.held ? "ĐANG GIỮ (chờ QS ánh xạ lại)" : "đang mở";
   li.append(el("strong",`${row.party_type==="owner"?"Chủ đầu tư":"Nhà thầu phụ"} · ${row.party_name} · ${row.uom} · ${state}`));
   li.append(el("p",`Nguồn đã phát hành: ${row.released_quantity} · Phân bổ hiệu lực: ${row.active_allocated} · Đã nghiệm thu: ${row.accepted_certified}`));
-  li.append(el("p",`Chưa phân bổ: ${row.unallocated===null?"— (đang giữ)":row.unallocated} · Hạn mức còn dùng được: ${row.headroom} · Chênh lệch hiện trường − nghiệm thu: ${row.physical_vs_certified}`));
+  li.append(el("p",`Chưa phân bổ: ${row.unallocated===null?"— (đang giữ)":row.unallocated} · Hạn mức còn dùng được: ${row.headroom}`));
+  li.append(el("p",`Chênh lệch phân bổ hiệu lực − nghiệm thu: ${row.allocation_vs_certified===null?"— (đang giữ)":row.allocation_vs_certified} · Chênh lệch hiện trường − nghiệm thu: ${row.physical_vs_certified}`));
   if (row.held && row.hold_reason) li.append(el("p",`Lý do giữ: ${row.hold_reason} (bản nguồn ${row.held_source_version})`));
+  if (row.held && row.stale_links) li.append(el("p",`Còn ${row.stale_links} phân bổ chưa ánh xạ lại bản nguồn hiện hành; số lượng của các phân bổ đó không còn là hạn mức hiệu lực.`));
   for (const allocation of row.allocations || []) {
-    li.append(el("p",`Phân bổ ${allocation.id.slice(0,8)}… bản ${allocation.version}: ${allocation.quantity} ${allocation.uom} · ${allocation.state==="active"?"hiệu lực":"đã thay thế"} · hợp đồng bản ${allocation.contract_version}`));
+    const allocState=allocation.state!=="active" ? "đã thay thế"
+      : (allocation.stale ? "chờ QS ánh xạ lại" : "hiệu lực");
+    li.append(el("p",`Phân bổ ${allocation.id.slice(0,8)}… bản ${allocation.version}: ${allocation.quantity} ${allocation.uom} · ${allocState} · đã nghiệm thu ${allocation.certified_quantity} · còn lại ${allocation.remaining_quantity} · hợp đồng bản ${allocation.contract_version}`));
   }
   for (const certificate of row.certificates || []) {
     li.append(el("p",`Chứng nhận ${certificate.id.slice(0,8)}…: ${certificate.quantity} ${certificate.uom} · ${certificate.decision} · phân bổ bản ${certificate.allocation_version} · đo bản ${certificate.measurement_version}`));
   }
   for (const exception of row.exceptions || []) {
-    li.append(el("p",`Ngoại lệ ${exception.state}: vượt ${exception.excess} (đã nghiệm thu ${exception.accepted_quantity} / phân bổ ${exception.eligible_quantity}) — QS cần xử lý, không tự điều chỉnh tiền.`));
+    li.append(el("p",`Ngoại lệ ${exception.state==="open"?"hiện tại":"đã xử lý"}: vượt ${exception.excess} (đã nghiệm thu ${exception.accepted_quantity} / phân bổ ${exception.eligible_quantity}) — QS cần xử lý, không tự điều chỉnh tiền.`));
   }
   return li;
 }
