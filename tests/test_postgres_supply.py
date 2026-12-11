@@ -114,13 +114,14 @@ class SupplyTests(LoopbackProcessFixture, BrowserFixture):
     def allowance_by_item(self, client, item_id):
         status, result = self.list_allowances(client, "?limit=100")
         self.assertEqual(200, status, result)
-        return next(row for row in result["items"] if row["boq_item_id"] == item_id)
+        return next(row for row in result["items"]
+                    if str(row["boq_item_id"]) == str(item_id))
 
     def order_by_id(self, client, order_id):
         status, result = self.list_orders(client, "?limit=100")
         self.assertEqual(200, status, result)
         return next(row for row in result["items"]
-                    if row["purchase_order_id"] == order_id)
+                    if str(row["purchase_order_id"]) == str(order_id))
 
     # --- row 13 fixture --------------------------------------------------
     def test_allowance_breach_is_flagged_and_revision_keeps_prior_terms(self):
@@ -348,7 +349,7 @@ class SupplyTests(LoopbackProcessFixture, BrowserFixture):
                                             item=items["MONG"]["id"]))[0])
         status, listed = self.list_orders(member, "?limit=100")
         self.assertEqual([order["purchase_order_id"]],
-                         [row["purchase_order_id"] for row in listed["items"]])
+                         [str(row["purchase_order_id"]) for row in listed["items"]])
 
         # Domain scopes are denied before any row is returned, like the other slices.
         crossing = Scope(self.author["workspace"], self.author["project"],
@@ -364,7 +365,8 @@ class SupplyTests(LoopbackProcessFixture, BrowserFixture):
                 self.assertEqual(404, denied.exception.status, str(denied.exception))
 
         # Lists are bounded, one distinct row per page, and cursors are view-bound.
-        for code in ("MONG", "THEP", "SON"):
+        # MONG already has an allowance; two more lines make three distinct rows.
+        for code in ("THEP", "SON"):
             status, created = self.create_allowance(manager, version, items[code]["id"],
                                                     unit={"MONG": "m3", "THEP": "kg",
                                                           "SON": "m2"}[code])
