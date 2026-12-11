@@ -220,6 +220,7 @@ DECLARE
     certificate record;
     claim_party record;
     certified numeric;
+    has_decision boolean;
 BEGIN
     EXECUTE format($query$
         SELECT c.party_type, c.party_id, c.quantity::text AS quantity, lv.rate_vnd::text AS rate
@@ -250,12 +251,51 @@ BEGIN
         RAISE EXCEPTION 'Claim link exceeds the certificate certified amount'
             USING ERRCODE = '23514';
     END IF;
+    EXECUTE format($query$
+        SELECT EXISTS (SELECT 1 FROM %1$I.claim_decisions d
+            WHERE d.workspace_id = $1 AND d.project_id = $2
+              AND d.claim_id = $3 AND d.revision = $4)
+    $query$, TG_TABLE_SCHEMA) INTO has_decision
+        USING NEW.workspace_id, NEW.project_id, NEW.claim_id, NEW.revision;
+    IF has_decision THEN
+        RAISE EXCEPTION 'Claim links are immutable once a revision is submitted'
+            USING ERRCODE = '23514';
+    END IF;
     RETURN NEW;
 END;
 $$;
 REVOKE ALL ON FUNCTION claim_link_check() FROM PUBLIC;
 CREATE TRIGGER claim_certificate_links_check BEFORE INSERT ON claim_certificate_links
     FOR EACH ROW EXECUTE FUNCTION claim_link_check();
+
+-- The cited total must match its revision at commit even when links are written
+-- directly; a later link insert cannot silently inflate a draft claim.
+CREATE FUNCTION claim_link_balance() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    total bigint;
+    expected bigint;
+BEGIN
+    EXECUTE format($query$
+        SELECT COALESCE(sum(amount_vnd), 0)::bigint,
+               (SELECT amount_vnd FROM %1$I.claim_revisions r
+                WHERE r.workspace_id = $1 AND r.project_id = $2
+                  AND r.claim_id = $3 AND r.revision = $4)
+        FROM %1$I.claim_certificate_links l
+        WHERE l.workspace_id = $1 AND l.project_id = $2 AND l.claim_id = $3 AND l.revision = $4
+    $query$, TG_TABLE_SCHEMA) INTO total, expected
+        USING NEW.workspace_id, NEW.project_id, NEW.claim_id, NEW.revision;
+    IF total IS DISTINCT FROM expected THEN
+        RAISE EXCEPTION 'Claim revision links must sum to the claim amount'
+            USING ERRCODE = '23514';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+REVOKE ALL ON FUNCTION claim_link_balance() FROM PUBLIC;
+CREATE CONSTRAINT TRIGGER claim_certificate_links_balance
+    AFTER INSERT ON claim_certificate_links DEFERRABLE INITIALLY DEFERRED
+    FOR EACH ROW EXECUTE FUNCTION claim_link_balance();
 
 -- Deferred balance: a revision's cited amounts must add up exactly to the claim
 -- amount at transaction commit, no matter the insert order.
