@@ -382,7 +382,7 @@ class RuntimeRoleTests(unittest.TestCase):
                           "005_task_noop_receipts.sql","006_technical_dossiers.sql",
                           "007_project_files.sql","008_work_breakdown_boq.sql",
                           "009_construction_schedule.sql","010_daily_diary.sql",
-                          "011_installed_quantities.sql"],
+                          "011_installed_quantities.sql","012_counterparties_agreements.sql"],
                          [row["name"] for row in fixture.owner.execute(
                              "SELECT name FROM schema_migrations ORDER BY name").fetchall()])
         fixture.configure()

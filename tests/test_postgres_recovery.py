@@ -242,13 +242,13 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual((1, 2, 4), tuple(len(rows) for rows in dossiers_before.values()))
         before = historical_snapshot(source.owner, include_dossiers=True)
         migration_records = source.owner.execute("SELECT * FROM schema_migrations ORDER BY name").fetchall()
-        self.assertEqual(11, len(migration_records))
+        self.assertEqual(12, len(migration_records))
         self.assertEqual(["001_material_requests.sql", "002_browser_sessions.sql",
                           "003_runtime_membership_lock.sql", "004_project_tasks.sql",
                           "005_task_noop_receipts.sql", "006_technical_dossiers.sql",
                           "007_project_files.sql", "008_work_breakdown_boq.sql",
                           "009_construction_schedule.sql", "010_daily_diary.sql",
-                          "011_installed_quantities.sql"],
+                          "011_installed_quantities.sql", "012_counterparties_agreements.sql"],
                          [row["name"] for row in migration_records])
         self.assertEqual([415_670_181, 415_670_183],
                          [row["estimate_vnd"] for row in before["material_revisions"]])
