@@ -283,7 +283,7 @@ class StockTests(LoopbackProcessFixture, BrowserFixture):
             day="2026-12-07"))
         self.assertEqual(201, status, reversal)
         self.assertEqual(2, len(reversal["reversal_movement_ids"]))
-        self.assertEqual({outgoing["movement_id"]},
+        self.assertEqual({row["movement_id"] for row in legs},
                          set(reversal["reverses_movement_ids"]))
         a = self.balance_for(member, first[1]["site_id"], item)
         b = self.balance_for(member, second[1]["site_id"], item)

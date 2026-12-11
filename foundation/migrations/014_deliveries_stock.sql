@@ -425,7 +425,7 @@ BEGIN
         RETURN NEW;
     END IF;
     EXECUTE format($query$
-        SELECT count(*), count(DISTINCT (direction, quantity, boq_version, boq_item_id, unit)),
+        SELECT count(*), count(DISTINCT (quantity, boq_version, boq_item_id, unit)),
                count(*) FILTER (WHERE direction = 1) - count(*) FILTER (WHERE direction = -1),
                count(DISTINCT site_id)
         FROM %1$I.stock_movements
@@ -441,8 +441,8 @@ END;
 $$;
 REVOKE ALL ON FUNCTION stock_check_transfer() FROM PUBLIC;
 
-CREATE TRIGGER stock_movements_transfer AFTER INSERT ON stock_movements
-    FOR EACH ROW EXECUTE FUNCTION stock_check_transfer();
+CREATE CONSTRAINT TRIGGER stock_movements_transfer AFTER INSERT ON stock_movements
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION stock_check_transfer();
 
 -- The balance row cannot be edited away from the ledger: its key, opening and
 -- unit are immutable, an update must land exactly on the signed ledger sum and
