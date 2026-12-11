@@ -7,6 +7,16 @@ const path = require("node:path");
 const source = fs.readFileSync(path.join(__dirname, "../foundation/static/claims.js"), "utf8");
 const html = fs.readFileSync(path.join(__dirname, "../foundation/static/claims.html"), "utf8");
 const id = "01234567-0123-4123-8123-012345678901";
+const persistedId = "fedcba98-7654-4321-8123-012345678901";
+function savedReceipt(payload, status=201) {
+  const {action,counterparty_id,agreement_id,amount_vnd}=payload;
+  const match={action,counterparty_id:counterparty_id.toLowerCase(),agreement_id:agreement_id.toLowerCase(),amount_vnd};
+  if (action==="advance") return {status,data:{...match,advance_id:persistedId,
+    received_on:payload.received_on,applied_vnd:0,outstanding_vnd:amount_vnd}};
+  const {advance_id,amount_vnd:appliedAmount}=payload.applications[0];
+  return {status,data:{...match,settlement_id:persistedId,settled_on:payload.settled_on,
+    applied_vnd:appliedAmount,applied:[{advance_id:advance_id.toLowerCase(),amount_vnd:appliedAmount,outstanding_vnd:0}]}};
+}
 const base = `/api/workspaces/${id}/projects/${id}/`;
 
 function preview(handle) {
@@ -44,7 +54,8 @@ function preview(handle) {
       const outcome = await handle(resource,opt.method,payload,params);
       const status = typeof outcome==="number" ? outcome : outcome.status;
       return {ok:status<400, status, json:async()=>typeof outcome==="number"
-        ? {claims:[],after:null,advances:[],settlements:[]} : outcome.data};
+        ? {claims:[],after:null,advances:[],settlements:[]} : outcome.unreadable
+          ? Promise.reject(new SyntaxError("invalid fixture JSON")) : outcome.data};
     }});
   vm.runInContext(source, ctx);
   return {get,calls,advance:()=>ctx.recordAdvance(),settle:()=>ctx.recordSettlement(),
@@ -63,7 +74,7 @@ function preview(handle) {
 }
 test("advance and settlement refresh after a confirmed write and clear repeat-submit fields", async () => {
   for (const [call, path, input] of [["advance","advances","advance-amount"],["settle","settlements","settle-amount"]]) {
-    const p = preview((_, method)=>method==="POST" ? 201 : 200);
+    const p = preview((_, method, payload)=>method==="POST" ? savedReceipt(payload) : 200);
     await p[call]();
     assert.deepEqual(p.calls.map(c=>[c.method,c.resource]), [["POST",path],["GET","claims"],["GET","advances"],["GET","settlements"]]);
     assert.equal(p.get(input).value,"");
@@ -74,10 +85,10 @@ test("advance and settlement refresh after a confirmed write and clear repeat-su
 });
 test("ambiguous result retains the original command key and refuses a changed payload", async () => {
   let attempts=0;
-  const p=preview((_,method)=> {
+  const p=preview((_,method,payload)=> {
     if (method==="GET") return 200;
     if (++attempts===1) throw new Error("timed out");
-    return 200;
+    return savedReceipt(payload);
   });
   await p.advance();
   assert.match(p.get("notice").textContent,/Chưa xác nhận/);
@@ -91,7 +102,7 @@ test("ambiguous result retains the original command key and refuses a changed pa
   assert.match(p.get("notice").textContent,/Đã ghi/);
 });
 test("an unavailable refresh does not present an already confirmed write as failed", async () => {
-  const p=preview((_,method)=>method==="POST" ? 201 : 503);
+  const p=preview((_,method,payload)=>method==="POST" ? savedReceipt(payload) : 503);
   await p.settle();
   assert.match(p.get("notice").textContent,/Đã ghi quyết toán.*Tải bản mới nhất/);
   assert.equal(p.get("settle-amount").value,"");
@@ -107,7 +118,7 @@ const rowsFor = prefix => Array.from({length:123},(_,i)=>({
 const token = (prefix, offset) => `${prefix}+/=opaque:${offset}`;
 function pagedApi(responseHook) {
   return (resource,method,payload,params)=>{
-    if (method==="POST") return 201;
+    if (method==="POST") return savedReceipt(payload);
     if (resource!=="claims") return 200;
     assert.equal(params.get("limit"),"50");
     const party=params.get("party_id"), type=params.get("party_type");
@@ -232,4 +243,91 @@ test("a transient context load can be retried from the same entry view",async ()
   await p.click("reload");
   assert.equal(attempts,2);
   assert.equal(visible(p)[0],"ALL-1");
+});
+
+
+test("malformed or mismatched success for either command stays pending until a matching replay",async ()=>{
+  for (const [button,field] of [["record-advance","advance-amount"],["record-settlement","settle-amount"]]) {
+    let attempts=0;
+    const p=preview((_,method,payload)=>{
+      if (method==="GET") return 200;
+      const valid=savedReceipt(payload);
+      switch (++attempts) {
+        case 1: return {status:201,unreadable:true};
+        case 2: return {status:200,data:{}};
+        case 3: return {status:201,data:{...valid.data,action:"other command"}};
+        case 4: return {status:201,data:{...valid.data,[payload.action+"_id"]:""}};
+        case 5: return {status:201,data:{...valid.data,amount_vnd:1001}};
+        default: return valid;
+      }
+    });
+    await p.start();
+    for (let i=0;i<5;i++) {
+      await p.click(button);
+      assert.match(p.get("notice").textContent,/Chưa xác nhận/);
+      assert.equal(p.get(field).value,"1000");
+      assert.equal(p.get("check-write").hidden,false);
+    }
+    assert.equal(p.calls.filter(c=>c.method==="GET").length,4,"no refresh on unverified success");
+    await p.click(button);
+    assert.match(p.get("notice").textContent,/Đã ghi/);
+    assert.equal(p.get("check-write").hidden,true);
+    assert.equal(p.get(field).value,"");
+    assert.deepEqual([...new Set(p.calls.filter(c=>c.method==="POST").map(c=>c.payload.key))],["key-1"]);
+  }
+});
+
+test("timeout then rejected retries keeps original key; only a matching scoped receipt resolves it",async ()=>{
+  for (const status of [401,403,409]) {
+    const keys=[]; let previousPayload, lookupStatus=404;
+    const p=preview((resource,method,payload)=>{
+      if (method==="POST") {
+        previousPayload=payload;
+        if (keys.push(payload.key)===1) throw new Error("timed out");
+        return {status,data:{message:"Lệnh chưa thể thực hiện."}};
+      }
+      if (resource.startsWith("claims/commands/")) {
+        assert.equal(resource,"claims/commands/key-1");
+        if (lookupStatus===200) return savedReceipt(previousPayload,200);
+        if (lookupStatus===201) return {status:201,data:{action:"advance",advance_id:persistedId}};
+        return {status:lookupStatus,data:{message:"Không thể xem biên nhận."}};
+      }
+      return 200;
+    });
+    await p.start();
+    await p.click("record-advance");
+    await p.click("record-advance");
+    assert.deepEqual(keys,["key-1","key-1"]);
+    assert.match(p.get("notice").textContent,/Chưa xác nhận/);
+    assert.equal(p.get("advance-amount").value,"1000");
+    assert.equal(p.get("workspace").hidden,status!==409);
+    assert.equal(p.get("check-write").hidden,false);
+    for (lookupStatus of [404,401,403,201]) {
+      await p.click("check-write");
+      assert.match(p.get("notice").textContent,/Chưa xác nhận/);
+      assert.equal(p.get("check-write").hidden,false);
+      assert.equal(p.get("advance-amount").value,"1000");
+    }
+    lookupStatus=200;
+    await p.click("check-write");
+    assert.equal(keys.length,2,"receipt recovery is read-only");
+    assert.equal(p.get("advance-amount").value,"");
+    assert.equal(p.get("workspace").hidden,false);
+    assert.equal(p.get("check-write").hidden,true);
+    assert.match(p.get("notice").textContent,/Đã ghi tạm ứng/);
+  }
+});
+
+test("initial definitive field rejection allows a corrected new command",async ()=>{
+  let attempts=0;
+  const p=preview((_,method,payload)=>method==="GET" ? 200 :
+    ++attempts===1 ? {status:400,data:{message:"Số tiền không hợp lệ."}} : savedReceipt(payload));
+  await p.start();
+  await p.click("record-advance");
+  assert.match(p.get("notice").textContent,/Số tiền không hợp lệ/);
+  assert.equal(p.get("check-write").hidden,true);
+  p.get("advance-amount").value="2000";
+  await p.click("record-advance");
+  assert.deepEqual(p.calls.filter(c=>c.method==="POST").map(c=>c.payload.key),["key-1","key-2"]);
+  assert.match(p.get("notice").textContent,/Đã ghi tạm ứng/);
 });

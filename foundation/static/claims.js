@@ -12,6 +12,8 @@ const PARTY_TYPE_LABEL={owner:"Chủ đầu tư",subcontract:"Nhà thầu phụ"
 let accountId=null, busy=false;
 let claimsPage={filter:null, cursor:null, history:[], after:null, loaded:false, stale:false};
 const pendingWrites=new Map();
+const REJECTED_WRITE=[400,401,403,404,405,409,422];
+const PENDING_WRITE_NOTICE="Chưa xác nhận lệnh đã được ghi. Giữ nguyên nội dung và thử lại, hoặc bấm Kiểm tra kết quả ghi. Không tạo lệnh mới.";
 const money=value=>Number(value||0).toLocaleString("vi-VN");
 const LABEL={draft:"nháp", submitted:"đã gửi", returned:"bị trả lại", approved:"đã duyệt"};
 function notice(message="") { $("notice").textContent=message; $("notice").hidden=!message; }
@@ -20,9 +22,15 @@ async function api(url,method="GET",payload=null) {
   const options={cache:"no-store",signal:AbortSignal.timeout(9000),headers:{},method};
   if (accountId) options.headers["X-CRM-Account"]=accountId;
   if (payload!==null) { options.headers["Content-Type"]="application/json"; options.body=JSON.stringify(payload); }
-  const response=await fetch(url,options); let result={};
-  try { result=await response.json(); } catch (_) { /* generic message below */ }
-  if (!response.ok) throw Object.assign(new Error(result.message || "Không thực hiện được."),{status:response.status});
+  const response=await fetch(url,options); let result;
+  try { result=await response.json(); } catch (_) { /* handled below */ }
+  const failure=typeof result?.message==="string" && result.message;
+  if (!response.ok) throw Object.assign(new Error(failure || "Không thực hiện được."),{
+    status:response.status, definitive:Boolean(failure) && REJECTED_WRITE.includes(response.status)
+  });
+  if (!result || typeof result!=="object" || Array.isArray(result)) {
+    throw new Error("Phản hồi không hợp lệ. Vui lòng thử lại.");
+  }
   return result;
 }
 function hideIfAccessLost(error) {
@@ -34,6 +42,8 @@ function syncClaimControls() {
   $("claim-next").disabled=disabled || claimsPage.after===null;
   $("claim-filter-apply").disabled=busy;
   $("claim-filter-clear").disabled=busy;
+  $("check-write").hidden=pendingWrites.size===0;
+  $("check-write").disabled=busy;
 }
 async function run(fn) {
   if (busy) return;
@@ -154,36 +164,89 @@ async function loadAll() {
     await refreshLists();
   });
 }
+function matchesWrite(result, payload) {
+  const sameId=(actual,expected)=>typeof actual==="string" && UUID.test(actual)
+    && actual.toLowerCase()===expected.toLowerCase();
+  if (result.action!==payload.action || !sameId(result.counterparty_id,payload.counterparty_id)
+      || !sameId(result.agreement_id,payload.agreement_id) || result.amount_vnd!==payload.amount_vnd) return false;
+  if (payload.action==="advance") {
+    return typeof result.advance_id==="string" && UUID.test(result.advance_id)
+      && result.received_on===payload.received_on && result.applied_vnd===0
+      && result.outstanding_vnd===payload.amount_vnd;
+  }
+  const applied=payload.applications[0];
+  const recorded=Array.isArray(result.applied) && result.applied.length===1 && result.applied[0];
+  return typeof result.settlement_id==="string" && UUID.test(result.settlement_id)
+    && result.settled_on===payload.settled_on && result.applied_vnd===applied.amount_vnd
+    && recorded && sameId(recorded.advance_id,applied.advance_id) && recorded.amount_vnd===applied.amount_vnd
+    && Number.isSafeInteger(recorded.outstanding_vnd) && recorded.outstanding_vnd>=0;
+}
+function finishWrite(url, pending) {
+  pendingWrites.delete(url);
+  invalidateClaimsPage();
+  if (pending.inputs.every(([id,value])=>$(id).value===value)) {
+    for (const id of pending.clearIds) $(id).value="";
+  }
+  return pending.success;
+}
+async function refreshAfterWrite(message) {
+  try {
+    await refreshLists();
+    $("workspace").hidden=false;
+    notice(message);
+  } catch (error) {
+    hideIfAccessLost(error);
+    notice(message+" Chưa tải lại được danh sách. Bấm Tải bản mới nhất khi có quyền truy cập, không ghi lại lệnh đã xác nhận.");
+  }
+}
+async function checkWrites() {
+  await run(async()=>{
+    const confirmed=[];
+    for (const [url,pending] of pendingWrites) {
+      try {
+        // Scoped by workspace, project, account, and the original key. A missing receipt
+        // can race an in-flight POST, so only a matching positive result resolves it.
+        const result=await api(`${claimsBase}/commands/${encodeURIComponent(pending.key)}`);
+        if (matchesWrite(result,pending.payload)) confirmed.push(finishWrite(url,pending));
+      } catch (error) {
+        if ([401,403].includes(error.status)) hideIfAccessLost(error);
+      }
+    }
+    const remaining=pendingWrites.size ? PENDING_WRITE_NOTICE : "";
+    if (confirmed.length) await refreshAfterWrite([...confirmed,remaining].filter(Boolean).join(" "));
+    else notice(remaining);
+  });
+}
 async function saveWrite(url, payload, clearIds, success) {
   const fingerprint=JSON.stringify(payload);
   const prior=pendingWrites.get(url);
   if (prior && prior.fingerprint!==fingerprint) {
-    notice("Chưa xác nhận kết quả lệnh trước. Kiểm tra danh sách hoặc thử lại với nội dung cũ trước khi ghi lệnh khác.");
+    notice(PENDING_WRITE_NOTICE);
     return;
   }
-  const key=prior?.key || crypto.randomUUID();
-  pendingWrites.set(url,{key,fingerprint});
+  const formIds=payload.action==="advance" ? ["advance-party","advance-agreement"] : ["settle-party","settle-agreement"];
+  const pending=prior || {key:crypto.randomUUID(),fingerprint,payload,clearIds,success,
+    inputs:[...formIds,...clearIds].map(id=>[id,$(id).value])};
+  pendingWrites.set(url,pending);
   try {
-    await api(url,"POST",{...payload,key});
+    const result=await api(url,"POST",{...payload,key:pending.key});
+    if (!matchesWrite(result,payload)) throw new Error("Phản hồi ghi không hợp lệ.");
   } catch (error) {
-    // A timeout or server error may arrive after commit. Retry with the same key.
-    if ([400,401,403,404,409,422].includes(error.status)) {
+    // A subsequent rejection does not resolve an earlier lost response. In particular,
+    // the server can reject authorization before checking any existing command receipt.
+    if (!prior && error.definitive) {
       pendingWrites.delete(url);
-      throw error;
+      if ([401,403].includes(error.status)) hideIfAccessLost(error);
+      notice(error.message);
+      return;
     }
-    notice("Chưa xác nhận lệnh đã được ghi. Giữ nguyên nội dung và thử lại; không nhập lại thành lệnh mới.");
+    if ([401,403].includes(error.status)) hideIfAccessLost(error);
+    notice((error.status===401 || error.status===403
+      ? "Chưa đủ quyền kiểm tra. Khôi phục quyền rồi kiểm tra lại trong thẻ này. " : "")+PENDING_WRITE_NOTICE);
     return;
   }
-  pendingWrites.delete(url);
-  invalidateClaimsPage();
-  for (const id of clearIds) $(id).value="";
-  try {
-    await refreshLists();
-    notice(success);
-  } catch (error) {
-    hideIfAccessLost(error);
-    notice(success+" Chưa tải lại được danh sách. Bấm Tải bản mới nhất, không ghi lại.");
-  }
+  const message=finishWrite(url,pending);
+  await refreshAfterWrite(message);
 }
 async function recordAdvance() {
   const party=$("advance-party").value.trim(), agreement=$("advance-agreement").value.trim();
@@ -217,6 +280,7 @@ document.addEventListener("DOMContentLoaded",()=>{
   if (!claimsBase) { notice("Thiếu tham số dự án hợp lệ."); return; }
   $("load-claim").addEventListener("click",loadClaim);
   $("reload").addEventListener("click",loadAll);
+  $("check-write").addEventListener("click",checkWrites);
   $("claims-filter").addEventListener("submit",applyClaimsFilter);
   $("claim-filter-clear").addEventListener("click",clearClaimsFilter);
   $("claim-prev").addEventListener("click",()=>stepClaims("prev"));
