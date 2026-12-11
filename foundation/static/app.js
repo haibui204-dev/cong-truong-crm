@@ -74,6 +74,7 @@ function clearOperation() {
 }
 function signout() {
   selection = selected = projectsAfter = recordsAfter = accountId = undefined;
+  setReportLinks();
   clearOperation();
   $("records").replaceChildren();
   $("detail").replaceChildren();
@@ -102,6 +103,7 @@ async function loadProjects() {
     if (error.status===403 || error.status===404) {
       projectsAfter = undefined;
       selection = undefined;
+      setReportLinks();
       $("project").replaceChildren(new Option("Chọn dự án",""));
       show("project-content",false);
       show("projects-more",false);
@@ -121,9 +123,20 @@ async function loadProjects() {
     await setProject($("project").value);
   } else if (!selection) notice("Tài khoản chưa có dự án được cấp quyền.");
 }
+function setReportLinks(path) {
+  // Both UI URLs carry the selected project. Portfolio extracts only its workspace.
+  const query = path && accountId ? new URLSearchParams({project:path,account:accountId}).toString() : "";
+  for (const page of ["reports","portfolio"]) {
+    const link = $("open-"+page);
+    if (query) link.href = "/"+page+"?"+query;
+    else link.removeAttribute("href");
+    link.hidden = !query;
+  }
+}
 async function setProject(path) {
   clearOperation();
   selection = path;
+  setReportLinks(path);
   const account = accountId ? "&account="+encodeURIComponent(accountId) : "";
   $("open-tasks").href = "/tasks?project="+encodeURIComponent(path || "")+account;
   $("open-dossiers").href = "/dossiers?project="+encodeURIComponent(path || "")+account;

@@ -1,10 +1,11 @@
 "use strict";
 const $=id=>document.getElementById(id);
-const project=new URLSearchParams(location.search).get("project") || "";
+const params=new URLSearchParams(location.search);
+const project=params.get("project") || "";
 const base=/^\/api\/workspaces\/[0-9a-f-]{36}\/projects\/[0-9a-f-]{36}\/materials$/.test(project)
   ? project : null;
 const reportsBase=base ? base.replace(/materials$/, "reports") : null;
-let accountId=null, busy=false;
+let accountId=params.get("account") || null, busy=false;
 const money=value=>Number(value||0).toLocaleString("vi-VN");
 const quantity=value=>Number(value||0).toLocaleString("vi-VN",{minimumFractionDigits:3,maximumFractionDigits:3});
 function notice(message="") { $("notice").textContent=message; $("notice").hidden=!message; }
@@ -53,15 +54,24 @@ async function loadPeriod() {
   await run(async()=>{
     const query=`?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`;
     const result=await api(reportsBase + query);
-    $("workspace").hidden=false; accountId=result.account_id; render(result);
+    $("workspace").hidden=false; accountId ||= result.account_id; render(result);
     $("csv").href=reportsBase + query + "&format=csv"; $("csv").hidden=false;
   });
+}
+function defaultPeriod(now=new Date()) {
+  const parts=new Intl.DateTimeFormat("en-GB",{
+    timeZone:"Asia/Ho_Chi_Minh",calendar:"gregory",numberingSystem:"latn",
+    year:"numeric",month:"2-digit",day:"2-digit"
+  }).formatToParts(now);
+  const {year,month,day}=Object.fromEntries(parts.map(part=>[part.type,part.value]));
+  const currentMonth=year+"-"+month;
+  return {from:currentMonth+"-01",to:currentMonth+"-"+day};
 }
 $("load").addEventListener("click", loadPeriod);
 $("reload").addEventListener("click", loadPeriod);
 if (!reportsBase) { notice("Thiếu dự án trong đường dẫn."); }
 else {
-  const today=new Date(), first=new Date(today.getFullYear(),today.getMonth(),1);
-  $("from").value=first.toISOString().slice(0,10); $("to").value=today.toISOString().slice(0,10);
+  const period=defaultPeriod();
+  $("from").value=period.from; $("to").value=period.to;
   loadPeriod();
 }
