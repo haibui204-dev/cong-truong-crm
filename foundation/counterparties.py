@@ -7,13 +7,13 @@ Row 12 keeps agreements whose lines pin the exact BoQ baseline version, work
 item and published unit; each revision appends a version with a reason and the
 prior awarded quantity/rate stays readable.
 """
-from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 import json
 import re
 from uuid import UUID, uuid4
 
+from psycopg.errors import UniqueViolation
 from psycopg.types.json import Jsonb
 
 from .material_requests import MaterialError, _membership, _session, _short
@@ -265,7 +265,8 @@ def _create_agreement(db, scope, project, data, key, fingerprint):
                       "boq_item_id": str(item["boq_item_id"]), "unit": item["unit"],
                       "quantity": format(item["quantity"], ".3f"),
                       "rate_vnd": item["rate_vnd"],
-                      "amount_vnd": str(int(round(item["quantity"] * item["rate_vnd"])))})
+                      "amount_vnd": (int(item["quantity"] * 1000) * item["rate_vnd"]
+                                     + 500) // 1000})
     result = {"action": "agreement", "agreement_id": str(agreement),
               "counterparty_id": str(data["counterparty_id"]), "kind": data["kind"],
               "code": data["code"], "title": data["title"], "lines": lines}
@@ -326,23 +327,28 @@ def change(db, scope, record, session_hash=None):
     canonical = json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     fingerprint = sha256(canonical.encode("utf-8")).digest()
     project = (scope.workspace, scope.project)
-    with db.transaction():
-        db.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-        _authorize(db, scope, manager=True, session_hash=session_hash)
-        db.execute("""SELECT pg_advisory_xact_lock(hashtextextended(
-            current_schema() || '/counterparty/' || %s, 4711))""",
-                   (f"{scope.workspace}/{scope.project}/{scope.actor}/{key}",))
-        if session_hash is not None:
-            _session(db, scope, session_hash)
-        if receipt := _receipt(db, scope, key):
-            if receipt["fingerprint"] != fingerprint:
-                raise MaterialError(409, "Counterparty command key reused")
-            return receipt["result"]
-        if action == "counterparty":
-            return _create_counterparty(db, scope, project, data, key, fingerprint)
-        if action == "agreement":
-            return _create_agreement(db, scope, project, data, key, fingerprint)
-        return _revise_line(db, scope, project, data, key, fingerprint)
+    try:
+        with db.transaction():
+            db.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            _authorize(db, scope, manager=True, session_hash=session_hash)
+            db.execute("""SELECT pg_advisory_xact_lock(hashtextextended(
+                current_schema() || '/counterparty/' || %s, 4711))""",
+                       (f"{scope.workspace}/{scope.project}/{scope.actor}/{key}",))
+            if session_hash is not None:
+                _session(db, scope, session_hash)
+            if receipt := _receipt(db, scope, key):
+                if receipt["fingerprint"] != fingerprint:
+                    raise MaterialError(409, "Counterparty command key reused")
+                return receipt["result"]
+            if action == "counterparty":
+                return _create_counterparty(db, scope, project, data, key, fingerprint)
+            if action == "agreement":
+                return _create_agreement(db, scope, project, data, key, fingerprint)
+            return _revise_line(db, scope, project, data, key, fingerprint)
+    except UniqueViolation as error:
+        # A competing writer won the organization/role/code/version unique key:
+        # the whole command rolled back, so report a reloadable conflict.
+        raise MaterialError(409, "Counterparty or agreement changed; reload before retry") from error
 
 
 def _counterparty_rows(db, project, limit, after):

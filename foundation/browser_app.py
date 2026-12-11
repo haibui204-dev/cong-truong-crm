@@ -667,6 +667,11 @@ class App:
                          session_hash=None):
         scope = Scope(uuid(match[1]), uuid(match[2]), identity["id"])
         if record is not None:
+            action = record.get("action")
+            if view == "counterparties" and action != "counterparty":
+                raise MaterialError(400, "Unknown counterparty action")
+            if view == "agreements" and action not in ("agreement", "revise"):
+                raise MaterialError(400, "Unknown agreement action")
             return 201, counterparties.change(db, scope, record, session_hash=session_hash), []
         if method != "GET":
             raise MaterialError(405, "Unsupported")
