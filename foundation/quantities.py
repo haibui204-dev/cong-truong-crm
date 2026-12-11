@@ -291,15 +291,21 @@ def _revise(db, scope, project, data, key, fingerprint, *, release):
     updated = db.execute("""UPDATE quantity_measurements
         SET state='released', released_by=%s, released_at=clock_timestamp(),
             diary_approval_version=%s
-        WHERE workspace_id=%s AND project_id=%s AND id=%s AND version=%s AND state='draft'""",
+        WHERE workspace_id=%s AND project_id=%s AND id=%s AND version=%s AND state='draft'
+        RETURNING released_at""",
                          (scope.actor, data["diary_approval_version"], *project, head["id"],
-                          head["version"])).rowcount
-    if updated != 1:
+                          head["version"]))
+    row = updated.fetchone()
+    if updated.rowcount != 1:
         raise MaterialError(409, "Measurement changed; reload before retry")
     if release:
         # One atomic transition: the successor release and the explicit
-        # predecessor supersession commit (or roll back) together.
-        commit_succession(db, project, head["id"], head["version"])
+        # predecessor supersession commit (or roll back) together. Stamping the
+        # transition with the successor's exact release time makes an as-of
+        # cutoff switch both projections at one instant: no overlap and no gap
+        # at the commit boundary.
+        commit_succession(db, project, head["id"], head["version"],
+                          released_at=row["released_at"])
     return _event(db, scope, project, head["id"], head["version"],
                   _event_version(db, project, head["id"]), "release", "draft", "released",
                   key, fingerprint, data["reason"])

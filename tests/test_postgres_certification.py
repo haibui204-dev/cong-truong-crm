@@ -804,7 +804,10 @@ class CertificationTests(LoopbackProcessFixture, BrowserFixture):
             "SELECT committed_at FROM measurement_replacements"
             " WHERE predecessor_measurement_id=%s", (m1,)).fetchone()["committed_at"]
         self.assertIsNotNone(committed)
-        before = committed - timedelta(seconds=1)
+        # The "before" cutoff must sit inside [M1 release, transition commit):
+        # one second is too coarse on a fast CI host where M1 was released <1s
+        # before the successor commit, so use one microsecond.
+        before = committed - timedelta(microseconds=1)
         self.assertEqual((Decimal("4.000"), Decimal("0.000")),
                          (self.identity_released(m1, before), self.identity_released(m2, before)))
         self.assertEqual(Decimal("4.000"), self.installed(member, boq1, before))
@@ -814,7 +817,7 @@ class CertificationTests(LoopbackProcessFixture, BrowserFixture):
                          (self.identity_released(m1), self.identity_released(m2)))
         self.assertEqual(Decimal("3.000"), self.installed(member, boq1))
         # The as-of cutoff is the successor release commit, not the release's
-        # business date: one second before the commit still projects M1=4.
+        # business date: one microsecond before the commit still projects M1=4.
         print("A28-04 executed projections: pending 4/0, current 0/3, as-of 4/0 -> 0/3")
 
         # Original release, lineage and certificate references stay immutable.

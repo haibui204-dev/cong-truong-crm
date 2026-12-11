@@ -364,12 +364,14 @@ def _superseded_predecessor(db, project, measurement):
           AND committed_at IS NOT NULL""", (*project, measurement)).fetchone() is not None
 
 
-def commit_succession(db, project, successor_id, successor_version):
+def commit_succession(db, project, successor_id, successor_version, *, released_at=None):
     """Commit a pending cross-ID replacement inside the successor's release txn.
 
     Called by ``quantities`` after the successor measurement version is released
-    in the same transaction. Stamps the committed sequence and holds every basis
-    of the predecessor until a QS successor mapping moves the accepted debit.
+    in the same transaction. Stamps the committed sequence with the successor's
+    exact release timestamp so an as-of cutoff switches the predecessor and
+    successor projections at one instant, and holds every basis of the
+    predecessor until a QS successor mapping moves the accepted debit.
     """
     replacement = db.execute("""SELECT predecessor_measurement_id, successor_measurement_id
         FROM measurement_replacements
@@ -384,9 +386,10 @@ def commit_succession(db, project, successor_id, successor_version):
                         (*project, predecessor)).fetchone()["version"]
     if latest is None:
         raise MaterialError(409, "Replacement predecessor has no released source")
-    db.execute("""UPDATE measurement_replacements SET committed_at=clock_timestamp()
+    db.execute("""UPDATE measurement_replacements
+        SET committed_at=COALESCE(%s::timestamptz, clock_timestamp())
         WHERE workspace_id=%s AND project_id=%s AND predecessor_measurement_id=%s
-          AND committed_at IS NULL""", (*project, predecessor))
+          AND committed_at IS NULL""", (released_at, *project, predecessor))
     db.execute("""UPDATE certification_bases SET held=true,
             hold_reason='cross-ID replacement by successor measurement version '
                         || %s::text || ' awaits QS remap',
