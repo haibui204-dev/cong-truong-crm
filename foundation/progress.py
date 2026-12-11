@@ -115,6 +115,7 @@ def _rows(db, project, selected, limit, after, cutoff, as_of):
     # business date and to releases committed before the cut-off. For each
     # measurement identity only the latest version released by then counts, so a
     # correction committed after ``as_of`` cannot change the earlier projection.
+    # Cross-ID predecessors stay current until the shared switch is before the cutoff.
     # LEFT JOINs keep items without a line visible (their quantity is
     # unlinked/unmeasured, not zero).
     return db.execute("""
@@ -127,13 +128,19 @@ def _rows(db, project, selected, limit, after, cutoff, as_of):
                    AND q.boq_version=i.boq_version AND q.boq_item_id=i.boq_item_id
                    AND q.direction='installed' AND q.unit=l.unit
                    AND q.diary_date <= %s
-                   AND q.released_at < %s) AS released_versions,
+                   AND q.released_at < %s
+                   AND NOT EXISTS (SELECT 1 FROM measurement_replacements r
+                       WHERE r.workspace_id=q.workspace_id AND r.project_id=q.project_id
+                         AND r.predecessor_measurement_id=q.id AND r.committed_at < %s)) AS released_versions,
                (SELECT sum(q.quantity) FROM quantity_measurements q
                  WHERE q.workspace_id=i.workspace_id AND q.project_id=i.project_id
                    AND q.boq_version=i.boq_version AND q.boq_item_id=i.boq_item_id
                    AND q.direction='installed' AND q.unit=l.unit
                    AND q.diary_date <= %s
                    AND q.released_at < %s
+                   AND NOT EXISTS (SELECT 1 FROM measurement_replacements r
+                       WHERE r.workspace_id=q.workspace_id AND r.project_id=q.project_id
+                         AND r.predecessor_measurement_id=q.id AND r.committed_at < %s)
                    AND q.version = (SELECT max(q2.version) FROM quantity_measurements q2
                         WHERE q2.workspace_id=q.workspace_id AND q2.project_id=q.project_id
                           AND q2.id=q.id AND q2.released_at < %s))::text AS installed_quantity
@@ -148,7 +155,8 @@ def _rows(db, project, selected, limit, after, cutoff, as_of):
           ON (w.workspace_id,w.project_id,w.id)=(i.workspace_id,i.project_id,i.boq_item_id)
         WHERE i.workspace_id=%s AND i.project_id=%s AND i.position>%s
         ORDER BY i.position LIMIT %s""",
-                      (as_of, cutoff, as_of, cutoff, cutoff, selected["revision"], *project,
+                      (as_of, cutoff, cutoff, as_of, cutoff, cutoff, cutoff,
+                       selected["revision"], *project,
                        after or 0, limit + 1)).fetchall()
 
 

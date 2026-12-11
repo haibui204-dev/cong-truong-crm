@@ -10,8 +10,9 @@ that happen to share a name can never be merged.
 
 Sections, each bounded by the Vietnam business date of the row's own date:
 
-* ``quantities`` - released installed measurements (``diary_date`` in period);
-  a superseded measurement version is not reported because it was corrected.
+* ``quantities`` - current released installed measurements (``diary_date`` in
+  period); superseded versions and committed cross-ID predecessors are not
+  reported. A pending replacement leaves the predecessor current.
 * ``acceptance`` - accepted certification certificates (``decided_at`` date).
 * ``claims`` - payables recognized from approved claim revisions
   (``recognized_at`` date); ``amount_vnd`` is the recognized obligation.
@@ -64,6 +65,9 @@ def _quantities(db, project, start, end):
         FROM quantity_measurements q
         WHERE q.workspace_id=%s AND q.project_id=%s AND q.state='released'
           AND q.diary_date BETWEEN %s AND %s
+          AND NOT EXISTS (SELECT 1 FROM measurement_replacements r
+              WHERE r.workspace_id=q.workspace_id AND r.project_id=q.project_id
+                AND r.predecessor_measurement_id=q.id AND r.committed_at IS NOT NULL)
         GROUP BY q.boq_version, q.boq_item_id, q.unit
         ORDER BY q.boq_version, q.boq_item_id, q.unit""",
                           (*project, start, end)).fetchall()
