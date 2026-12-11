@@ -28,6 +28,8 @@ from .material_requests import MaterialError, _membership, _session, _short
 
 MAX_BODY = 64 * 1024
 MAX_VND = 999_999_999_999
+DEFAULT_LIST_LIMIT = 50
+MAX_LIST_LIMIT = 100
 PARTY_TYPES = ("owner", "subcontract")
 DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
@@ -629,7 +631,10 @@ def read(db, scope, claim_id, session_hash=None):
                                  for key, value in sorted(certificates.items())]}
 
 
-def list_claims(db, scope, *, party_type=None, party_id=None, session_hash=None):
+def list_claims(db, scope, *, party_type=None, party_id=None, limit=DEFAULT_LIST_LIMIT,
+                after=None, session_hash=None):
+    if type(limit) is not int or not 1 <= limit <= MAX_LIST_LIMIT:
+        raise MaterialError(400, "Invalid claim page")
     project = (scope.workspace, scope.project)
     with db.transaction():
         role = _authorize(db, scope, session_hash=session_hash)
@@ -641,31 +646,45 @@ def list_claims(db, scope, *, party_type=None, party_id=None, session_hash=None)
             _party(db, project, party_type, party_id)
             where += " AND c.party_type=%s AND c.party_id=%s"
             params += [party_type, party_id]
-        rows = db.execute(f"""SELECT c.id, c.party_type, c.party_id, o.name AS party_name,
-                r.revision, r.amount_vnd,
-                (SELECT d.action FROM claim_decisions d
-                 WHERE d.workspace_id=r.workspace_id AND d.project_id=r.project_id
-                   AND d.claim_id=r.claim_id AND d.revision=r.revision
-                 ORDER BY d.seq DESC LIMIT 1) AS action
+        if after is not None:
+            where += " AND (c.created_at, c.id) > (%s,%s)"
+            params.extend(after)
+        # Restrict the identity page before looking up its latest decisions and
+        # names. Retain the original exclusion of claims without any revision.
+        # The query is one snapshot; the project, filters and exact time/ID
+        # order are carried in the WSGI adapter's signed cursor.
+        rows = db.execute(f"""WITH claim_page AS MATERIALIZED (
+            SELECT c.workspace_id, c.project_id, c.id, c.party_type, c.party_id,
+                   c.created_at, r.revision, r.amount_vnd
             FROM payment_claims c
-            JOIN counterparty_organizations o
-              ON (o.workspace_id, o.id) = (c.workspace_id,
-                  (SELECT p.organization_id FROM project_counterparties p
-                   WHERE p.workspace_id=c.workspace_id AND p.project_id=c.project_id
-                     AND p.id=c.party_id))
-            JOIN claim_revisions r
-              ON (r.workspace_id, r.project_id, r.claim_id, r.revision)
-               = (c.workspace_id, c.project_id, c.id,
-                  (SELECT max(x.revision) FROM claim_revisions x
-                   WHERE x.workspace_id=c.workspace_id AND x.project_id=c.project_id
-                     AND x.claim_id=c.id))
-            WHERE {where} ORDER BY c.created_at, c.id""", params).fetchall()
+            JOIN LATERAL (
+                SELECT r.revision, r.amount_vnd FROM claim_revisions r
+                WHERE (r.workspace_id, r.project_id, r.claim_id)
+                    = (c.workspace_id, c.project_id, c.id)
+                ORDER BY r.revision DESC LIMIT 1
+            ) r ON true
+            WHERE {where} ORDER BY c.created_at, c.id LIMIT %s
+        )
+        SELECT c.id, c.party_type, c.party_id, c.created_at, o.name AS party_name,
+               c.revision, c.amount_vnd,
+               (SELECT d.action FROM claim_decisions d
+                WHERE (d.workspace_id, d.project_id, d.claim_id, d.revision)
+                    = (c.workspace_id, c.project_id, c.id, c.revision)
+                ORDER BY d.seq DESC LIMIT 1) AS action
+        FROM claim_page c
+        JOIN project_counterparties p
+          ON (p.workspace_id, p.project_id, p.id) = (c.workspace_id, c.project_id, c.party_id)
+        JOIN counterparty_organizations o
+          ON (o.workspace_id, o.id) = (p.workspace_id, p.organization_id)
+        ORDER BY c.created_at, c.id""", (*params, limit + 1)).fetchall()
+        anchor = ((rows[limit - 1]["created_at"], rows[limit - 1]["id"])
+                  if len(rows) > limit else None)
         return {"role": role, "claims": [{
             "claim_id": str(row["id"]), "party_type": row["party_type"],
             "party_id": str(row["party_id"]), "party_name": row["party_name"],
             "revision": row["revision"], "amount_vnd": _money(row, "amount_vnd"),
             "state": _state([{"action": row["action"]}] if row["action"] else [])}
-            for row in rows]}
+            for row in rows[:limit]], "after": anchor}
 
 
 def read_advances(db, scope, *, counterparty_id=None, session_hash=None):

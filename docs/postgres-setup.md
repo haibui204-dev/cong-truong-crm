@@ -1,12 +1,13 @@
 # PostgreSQL foundation · local setup (synthetic only)
 
 Run the PostgreSQL browser pilot against a disposable database. This guide covers
-the schema on this branch (migrations `001`–`015`: material requests, browser
+the schema on this branch (migrations `001`–`018`: material requests, browser
 sessions, runtime membership lock, project tasks, task no-op receipts, technical
 dossiers, project files, work breakdown/BoQ, construction schedule, daily diary,
 installed-quantity measurements, project counterparties and revisioned
 owner/subcontract agreements, material allowances and purchase orders, delivery
-receipts and site stock, site attendance). It does
+receipts and site stock, site attendance, measured certification, claims/advances,
+and claim list indexes). It does
 not provision production, import real data or create a restore procedure.
 
 Rows 11–12 add `012_counterparties_agreements.sql`: workspace-scoped
@@ -74,6 +75,35 @@ exception (never negative headroom). The loopback preview serves the read view a
 `/certifications?project=/api/workspaces/<workspace>/projects/<project>/materials`
 and the API at `GET/POST .../certifications` (manager-only writes,
 `measurement_id`-scoped read). Claims and payments are not created here.
+
+Rows 19–20 use `017_claims_advances.sql`. For claim lists,
+`GET .../claims?limit=50` defaults to 50 and accepts limits 1 through 100.
+The response retains `claims` and adds `after` (a signed opaque token or
+`null` at the end); `party_type` and `party_id` are an optional pair.
+Keep the same filter and limit on follow-up calls with `after`. The list keeps
+ascending creation time, then claim UUID for ties. Cursors are scoped to account,
+workspace, project, filters and page size. This is live pagination, not a
+point-in-time export; it does not change claim detail or financial write rules.
+The claims screen consumes `after` for Next/Previous and resets pagination after
+a confirmed write. It preserves the previous view if a refresh fails.
+
+### Migration lineage for the cumulative commercial candidate
+
+Existing `018_payables.sql` is authoritative and unchanged. New isolated schemas
+can apply 001–019; a populated schema with the exact 001–018 Payables ledger can
+append `019_claim_list_indexes.sql`. It adds the same chronological indexes as
+the earlier pagination drafts, without changing business rows. A repeat run
+with the exact 001–019 ledger is a no-op.
+
+**Compatibility hold:** Draft #46/#47 used `018_claim_list_indexes.sql` instead.
+A retained schema with that filename, an unverified ledger or unknown lineage
+must not run this candidate. The runner intentionally rejects the legacy draft
+ledger; do not rename/delete applied records, manually skip migration checks,
+or recreate data to bypass the hold. Inventory filename/hash pairs from an
+authorized migration-owner export and decide the recovery path separately.
+Only fresh disposable CI or verified Payables-first schemas are in this scope.
+These indexes use transactional ordinary CREATE INDEX; verify write contention
+and cutover separately before considering any non-disposable deployment.
 
 Row 10 progress warnings add no migration: `foundation/progress.py` is a
 read-only projection over those schedule, approved-diary, released-quantity and
