@@ -397,6 +397,18 @@ class CertificationTests(LoopbackProcessFixture, BrowserFixture):
         status, denied = self.allocate(manager, measurement, "owner", subcontract["party_id"],
                                        subcontract["agreement_id"], subcontract["line_id"], "1.000")
         self.assertEqual(409, status, denied)
+        # A unit cannot be combined either: an agreement line pinned to m2 is
+        # refused against the m3 BoQ line before any allocation exists.
+        pin = self.fixture.owner.execute(
+            """SELECT boq_version, boq_item_id FROM quantity_measurements
+               WHERE workspace_id=%s AND project_id=%s AND id=%s AND version=1""",
+            (self.author["workspace"], self.author["project"], measurement)).fetchone()
+        status, wrong_unit = self.http(manager, "POST", self.project_path + "/agreements", dict(
+            action="agreement", key=str(uuid4()), counterparty_id=owner["party_id"],
+            kind="owner", code="UNIT-MISMATCH", title="Sai đơn vị",
+            lines=[dict(boq_version=pin["boq_version"], boq_item_id=str(pin["boq_item_id"]),
+                        quantity="1.000", unit="m2", rate_vnd="1000")]))
+        self.assertEqual(409, status, wrong_unit)
         # A third project's scope cannot read or draw this measurement.
         foreign = Scope(self.author["workspace"], uuid4(), self.manager["account"])
         connection = self.fixture.runtime()
