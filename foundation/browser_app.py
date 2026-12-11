@@ -19,7 +19,7 @@ except ImportError:  # pragma: no cover - pool package always present in slice
     PoolTimeout = TooManyRequests = psycopg.OperationalError
 
 from .material_requests import MaterialError, Scope, _membership, _session, command, list_requests
-from . import boq, diary, dossiers, progress, project_files, quantities, schedule, tasks
+from . import boq, counterparties, diary, dossiers, progress, project_files, quantities, schedule, tasks
 from .runtime_roles import RuntimeRoleError, connect_runtime
 
 STATIC = Path(__file__).with_name("static")
@@ -34,6 +34,8 @@ SCHEDULE = r"/api/workspaces/([^/]+)/projects/([^/]+)/schedule(?:/(commands/[^/]
 DIARY = r"/api/workspaces/([^/]+)/projects/([^/]+)/diary(?:/(commands/[^/]+|[0-9]{4}-[0-9]{2}-[0-9]{2}))?"
 QUANTITIES = r"/api/workspaces/([^/]+)/projects/([^/]+)/quantities(?:/(commands/[^/]+))?"
 PROGRESS = r"/api/workspaces/([^/]+)/projects/([^/]+)/progress"
+COUNTERPARTIES = r"/api/workspaces/([^/]+)/projects/([^/]+)/counterparties"
+AGREEMENTS = r"/api/workspaces/([^/]+)/projects/([^/]+)/agreements"
 DOSSIERS = r"/api/workspaces/([^/]+)/projects/([^/]+)/dossiers(?:/([^/]+))?"
 DOSSIER_FILES = r"/api/workspaces/([^/]+)/projects/([^/]+)/dossiers/([^/]+)/revisions/([^/]+)/files(?:/([^/]+))?"
 MESSAGES = {
@@ -133,6 +135,8 @@ class App:
                      "/schedule":("schedule.html","text/html"), "/schedule.js":("schedule.js","text/javascript"),
                      "/diary":("diary.html","text/html"), "/diary.js":("diary.js","text/javascript"),
                      "/progress":("progress.html","text/html"), "/progress.js":("progress.js","text/javascript"),
+                     "/counterparties":("counterparties.html","text/html"),
+                     "/counterparties.js":("counterparties.js","text/javascript"),
                      "/tasks":("tasks.html","text/html"), "/tasks.js":("tasks.js","text/javascript"),
                      "/dossiers":("dossiers.html","text/html"), "/dossiers.js":("dossiers.js","text/javascript"),
                      "/":("index.html","text/html"), "/app.js":("app.js","text/javascript"),
@@ -235,8 +239,10 @@ class App:
         diary_match = re.fullmatch(DIARY, path)
         quantity_match = re.fullmatch(QUANTITIES, path)
         progress_match = re.fullmatch(PROGRESS, path)
+        counterparty_match = re.fullmatch(COUNTERPARTIES, path)
+        agreement_match = re.fullmatch(AGREEMENTS, path)
         file_match = re.fullmatch(DOSSIER_FILES,path)
-        if query and path != "/api/projects" and not re.fullmatch(ROOT + r"(?:/[^/]+)?", path) and not re.fullmatch(TASKS,path) and not dossier_match and not boq_match and not diary_match and not quantity_match and not progress_match:
+        if query and path != "/api/projects" and not re.fullmatch(ROOT + r"(?:/[^/]+)?", path) and not re.fullmatch(TASKS,path) and not dossier_match and not boq_match and not diary_match and not quantity_match and not progress_match and not counterparty_match and not agreement_match:
             raise MaterialError(400,"Unexpected query")
         dossier_record = None
         if dossier_match and method == "POST" and dossier_match[3] is None:
@@ -264,6 +270,16 @@ class App:
             if query:
                 raise MaterialError(400, "Unexpected query")
             quantity_record = body(env, maximum=quantities.MAX_BODY)
+        counterparty_record = None
+        if counterparty_match and method == "POST":
+            if query:
+                raise MaterialError(400, "Unexpected query")
+            counterparty_record = body(env, maximum=counterparties.MAX_BODY)
+        agreement_record = None
+        if agreement_match and method == "POST":
+            if query:
+                raise MaterialError(400, "Unexpected query")
+            agreement_record = body(env, maximum=counterparties.MAX_BODY)
         # Read task/material bodies before resolving identity: a logout,
         # rotation or expiry during the network read must deny with 401
         # before any authority check or write (same as dossier POST above).
@@ -339,6 +355,16 @@ class App:
                 self.require_account(env, identity)
                 return self.progress_api(db, identity, method, progress_match, query,
                                          session_hash=self.token_hash(env))
+            elif counterparty_match:
+                self.require_account(env, identity)
+                return self.counterparty_api(db, identity, method, counterparty_match, query,
+                                             counterparty_record, "counterparties",
+                                             session_hash=self.token_hash(env))
+            elif agreement_match:
+                self.require_account(env, identity)
+                return self.counterparty_api(db, identity, method, agreement_match, query,
+                                             agreement_record, "agreements",
+                                             session_hash=self.token_hash(env))
             elif dossier_match or file_match:
                 self.require_account(env, identity)
                 if file_match:
@@ -634,6 +660,34 @@ class App:
                                after=anchor, session_hash=session_hash)
         result["after"] = (self.cursor(binding, anchor=result["after"].to_bytes(4, "big"))
                            if result["after"] else None)
+        result.update(account_id=identity["id"], account_name=identity["display_name"])
+        return 200, result, []
+
+    def counterparty_api(self, db, identity, method, match, query, record, view,
+                         session_hash=None):
+        scope = Scope(uuid(match[1]), uuid(match[2]), identity["id"])
+        if record is not None:
+            return 201, counterparties.change(db, scope, record, session_hash=session_hash), []
+        if method != "GET":
+            raise MaterialError(405, "Unsupported")
+        try:
+            fields = parse_qs(query, keep_blank_values=True, strict_parsing=True, max_num_fields=2)
+            size = fields.get("limit", ["50"])[0]
+            if (set(fields) - {"limit", "after"} or any(len(value) != 1 for value in fields.values())
+                    or not re.fullmatch(r"[0-9]{1,3}", size) or not 1 <= int(size) <= 100):
+                raise ValueError
+        except ValueError as error:
+            raise MaterialError(400, "Invalid counterparty page") from error
+        limit = int(size)
+        binding = (f"counterparties/{scope.workspace}/{scope.project}/{scope.actor}/"
+                   f"{view}/{limit}/")
+        anchor = None
+        if "after" in fields:
+            anchor = UUID(bytes=self.cursor(binding, token=fields["after"][0], size=16))
+        result = counterparties.read(db, scope, view=view, limit=limit, after=anchor,
+                                     session_hash=session_hash)
+        after = result["after"]
+        result["after"] = self.cursor(binding, anchor=after.bytes if after else None)
         result.update(account_id=identity["id"], account_name=identity["display_name"])
         return 200, result, []
 
