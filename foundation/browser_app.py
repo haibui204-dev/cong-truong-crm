@@ -759,11 +759,15 @@ class App:
             fields = parse_qs(query, keep_blank_values=True, strict_parsing=True, max_num_fields=5)
             size = fields.get("limit", ["50"])[0]
             selectors = [key for key in ("diary_date", "version", "measurement_id") if key in fields]
-            if (set(fields) - {"limit", "after", "diary_date", "version", "measurement_id", "revision"}
+            if (set(fields) - {"limit", "after", "diary_date", "version", "measurement_id",
+                               "revision", "as_of"}
                     or any(len(value) != 1 for value in fields.values())
                     or not re.fullmatch(r"[0-9]{1,3}", size) or not 1 <= int(size) <= 100
                     or len(selectors) != 1
                     or ("revision" in fields and "diary_date" not in fields)
+                    or ("as_of" in fields and "version" not in fields)
+                    or ("as_of" in fields and not re.fullmatch(
+                        r"[0-9T:.+Z-]{20,40}", fields["as_of"][0]))
                     or ("diary_date" in fields and not re.fullmatch(
                         r"[0-9]{4}-[0-9]{2}-[0-9]{2}", fields["diary_date"][0]))
                     or ("revision" in fields and not re.fullmatch(
@@ -794,7 +798,8 @@ class App:
             if "after" in fields:
                 anchor = int.from_bytes(self.cursor(binding, token=fields["after"][0], size=4), "big")
             result = quantities.read(db, scope, version=int(fields["version"][0]), limit=limit,
-                                     after=anchor, session_hash=session_hash)
+                                     after=anchor, as_of=fields.get("as_of", [None])[0],
+                                     session_hash=session_hash)
             result["after"] = (self.cursor(binding, anchor=result["after"].to_bytes(4, "big"))
                                if result["after"] else None)
         else:

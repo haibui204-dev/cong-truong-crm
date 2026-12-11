@@ -121,9 +121,8 @@ CREATE TABLE certification_debit_assignments (
            OR (state = 'superseded' AND superseded_at IS NOT NULL))
 );
 -- Allocation identities are stable across their own versions; a debit attribution
--- pins the identity, never a mutable head version.
-CREATE UNIQUE INDEX certification_allocations_identity
-    ON certification_allocations (workspace_id, project_id, id);
+-- pins the identity and the trigger below proves the identity's basis. (No unique
+-- index on (id) alone: 016's primary key is (id, version) by design.)
 CREATE INDEX certification_debit_assignments_basis
     ON certification_debit_assignments (workspace_id, project_id, measurement_id, party_type,
                                         party_id, direction, uom, state);

@@ -6,14 +6,14 @@ version is immutable: a correction appends a new version with a reason and an
 explicit supersession link, and only the latest released, non-superseded version
 contributes to the cumulative quantity of its exact BoQ line.
 """
-from datetime import date
+from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 from hashlib import md5, sha256
 import json
 import re
 from uuid import UUID, uuid4
 
-from .certification import lock_measurement
+from .certification import commit_succession, lock_measurement
 from .material_requests import MaterialError, _membership, _session, _short
 from .tasks import identifier
 
@@ -222,7 +222,16 @@ def _revise(db, scope, project, data, key, fingerprint, *, release):
         # Shared with certification: one measurement lock serializes a release
         # against every basis-affecting write, so a first allocation cannot read
         # an older release and commit after this correction (S5-001 review D1).
-        lock_measurement(db, project, data["measurement_id"])
+        # A pending cross-ID replacement additionally locks both measurement
+        # identities in one deterministic order before the successor is released.
+        pending = db.execute("""SELECT predecessor_measurement_id FROM measurement_replacements
+            WHERE workspace_id=%s AND project_id=%s AND successor_measurement_id=%s
+              AND committed_at IS NULL""",
+                             (*project, data["measurement_id"])).fetchone()
+        locks = ({data["measurement_id"], pending["predecessor_measurement_id"]}
+                 if pending else {data["measurement_id"]})
+        for measurement in sorted(locks, key=str):
+            lock_measurement(db, project, measurement)
     head = _head(db, project, data["measurement_id"])
     if head is None:
         raise MaterialError(404, "Unknown measurement")
@@ -287,6 +296,10 @@ def _revise(db, scope, project, data, key, fingerprint, *, release):
                           head["version"])).rowcount
     if updated != 1:
         raise MaterialError(409, "Measurement changed; reload before retry")
+    if release:
+        # One atomic transition: the successor release and the explicit
+        # predecessor supersession commit (or roll back) together.
+        commit_succession(db, project, head["id"], head["version"])
     return _event(db, scope, project, head["id"], head["version"],
                   _event_version(db, project, head["id"]), "release", "draft", "released",
                   key, fingerprint, data["reason"])
@@ -373,7 +386,7 @@ def _diary_read(db, scope, project, day, revision, limit, after):
             if len(rows) > limit else None}
 
 
-def _baseline_read(db, project, version, limit, after):
+def _baseline_read(db, project, version, limit, after, as_of=None):
     baseline = db.execute("""SELECT version, row_count FROM boq_baselines
         WHERE workspace_id=%s AND project_id=%s AND version=%s""",
                           (*project, version)).fetchone()
@@ -384,15 +397,23 @@ def _baseline_read(db, project, version, limit, after):
             COALESCE((SELECT sum(q.quantity) FROM quantity_measurements q
                 WHERE q.workspace_id=l.workspace_id AND q.project_id=l.project_id
                   AND q.boq_version=l.version AND q.boq_item_id=l.work_item_id
-                  AND q.unit=l.unit AND q.direction='installed' AND q.state='released'), 0)::text
+                  AND q.unit=l.unit AND q.direction='installed' AND q.state='released'
+                  AND (%s::timestamptz IS NULL OR q.released_at <= %s)
+                  AND NOT EXISTS (SELECT 1 FROM measurement_replacements r
+                      WHERE r.workspace_id=q.workspace_id AND r.project_id=q.project_id
+                        AND r.predecessor_measurement_id=q.id
+                        AND r.committed_at IS NOT NULL
+                        AND (%s::timestamptz IS NULL OR r.committed_at <= %s))), 0)::text
                 AS installed_quantity
         FROM boq_lines l JOIN boq_work_items w
           ON (w.workspace_id, w.project_id, w.id) = (l.workspace_id, l.project_id, l.work_item_id)
         WHERE l.workspace_id=%s AND l.project_id=%s AND l.version=%s AND l.position > %s
         ORDER BY l.position LIMIT %s""",
-                      (*project, version, after or 0, limit + 1)).fetchall()
+                      (as_of, as_of, as_of, as_of,
+                       *project, version, after or 0, limit + 1)).fetchall()
     items = _quantity_rows(rows[:limit])
     return {"baseline": baseline, "items": items,
+            "as_of": None if as_of is None else as_of.isoformat(),
             "after": rows[limit - 1]["position"] if len(rows) > limit else None}
 
 
@@ -414,12 +435,21 @@ def _measurement_read(db, project, measurement, limit, after):
 
 
 def read(db, scope, *, diary_date=None, version=None, measurement_id=None, limit=50, after=None,
-         revision=None, session_hash=None):
+         revision=None, as_of=None, session_hash=None):
     selectors = [value is not None for value in (diary_date, version, measurement_id)]
     if selectors.count(True) != 1:
         raise MaterialError(400, "Select one quantity view")
     if type(limit) is not int or not 1 <= limit <= 100:
         raise MaterialError(400, "Invalid quantity page")
+    if as_of is not None:
+        if isinstance(as_of, str):
+            try:
+                as_of = datetime.fromisoformat(as_of.replace("Z", "+00:00"))
+            except ValueError as error:
+                raise MaterialError(400, "Use an ISO-8601 UTC cutoff") from error
+        if not isinstance(as_of, datetime) or as_of.tzinfo is None:
+            raise MaterialError(400, "Use an ISO-8601 UTC cutoff")
+        as_of = as_of.astimezone(timezone.utc)
     if version is not None and (type(version) is not int or not 1 <= version <= MAX_VERSION):
         raise MaterialError(400, "Invalid BoQ baseline version")
     if diary_date is not None:
@@ -428,6 +458,8 @@ def read(db, scope, *, diary_date=None, version=None, measurement_id=None, limit
         measurement_id = identifier(measurement_id)
     if revision is not None:
         revision = _revision(revision)
+    if as_of is not None and version is None:
+        raise MaterialError(400, "Use as_of with a BoQ baseline view")
     project = (scope.workspace, scope.project)
     with db.transaction():
         role = _authorize(db, scope, session_hash=session_hash)
@@ -437,7 +469,7 @@ def read(db, scope, *, diary_date=None, version=None, measurement_id=None, limit
         if diary_date is not None:
             return {**result, **_diary_read(db, scope, project, diary_date, revision, limit, after)}
         if version is not None:
-            return {**result, **_baseline_read(db, project, version, limit, after)}
+            return {**result, **_baseline_read(db, project, version, limit, after, as_of)}
         return {**result, **_measurement_read(db, project, measurement_id, limit, after)}
 
 

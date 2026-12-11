@@ -7,10 +7,13 @@ payment rows are touched, physical and certified quantities are reported
 separately.
 """
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from secrets import token_bytes, token_urlsafe
 from threading import Barrier, Thread
 from time import monotonic, sleep
+from urllib.parse import quote
 from urllib.request import urlopen
 from uuid import uuid4
 
@@ -53,9 +56,9 @@ class CertificationTests(LoopbackProcessFixture, BrowserFixture):
         self.assertEqual(200, status, detail)
         return receipt["version"], {row["code"]: row["id"] for row in detail["items"]}
 
-    def publish_schedule(self, manager, version, *items):
+    def publish_schedule(self, manager, version, *items, base_revision=0):
         status, receipt = self.http(manager, "POST", self.project_path + "/schedule", dict(
-            key=str(uuid4()), base_revision=0, boq_version=version, items=list(items)))
+            key=str(uuid4()), base_revision=base_revision, boq_version=version, items=list(items)))
         self.assertEqual(201, status, receipt)
         return receipt
 
@@ -360,6 +363,16 @@ class CertificationTests(LoopbackProcessFixture, BrowserFixture):
             "SELECT count(*) AS n FROM certification_certificates").fetchone()["n"])
         self.assertEqual(1, self.fixture.owner.execute(
             "SELECT count(*) AS n FROM certification_exceptions WHERE state='open'").fetchone()["n"])
+        # A corrected source smaller than the accepted certification preserves the
+        # full 30.000 debit exactly once and flags the 1.000 shortfall as an exception.
+        self.assertEqual(("30.000", "0.000", 0),
+                         (row["accepted_certified"], row["held_debit"],
+                          self.fixture.owner.execute(
+                              "SELECT count(*) AS n FROM certification_debit_assignments"
+                              " WHERE state='active' AND allocation_id IS NULL").fetchone()["n"]))
+        self.assertEqual(30, self.fixture.owner.execute(
+            "SELECT sum(quantity)::int AS q FROM certification_debit_assignments"
+            " WHERE state='active'").fetchone()["q"])
 
     # --- barrier-synchronised competing certification draws --------------
     def test_competing_certifications_one_commits_one_409_no_double_count(self):
@@ -698,6 +711,318 @@ class CertificationTests(LoopbackProcessFixture, BrowserFixture):
         self.assertIn("allocation.stale", script)
         # The page file itself is the served Vietnamese UI.
         self.assertIn("certifications.js", (BASE / "certifications.html").read_text("utf-8"))
+
+    # --- A28-04/A28-05 successor fixtures --------------------------------
+    def installed(self, caller, version, as_of=None):
+        query = f"?version={version}" + (f"&as_of={quote(as_of.isoformat())}" if as_of else "")
+        status, result = self.http(caller, "GET", self.quantities_path + query)
+        self.assertEqual(200, status, result)
+        return sum((Decimal(row["installed_quantity"]) for row in result["items"]), Decimal(0))
+
+    def replacement_payload(self, predecessor, successor):
+        return dict(action="replace", key=str(uuid4()),
+                    predecessor_measurement_id=predecessor,
+                    successor_measurement_id=successor,
+                    reason="QS thay thế bản đo M1 bằng M2 cùng hạng mục")
+
+    def cross_payload(self, allocation_id, version, measurement, agreement_id, line_id,
+                      quantity, debit=None):
+        return dict(action="cross", key=str(uuid4()), allocation_id=allocation_id,
+                    expected_version=version, successor_measurement_id=measurement,
+                    successor_agreement_id=agreement_id, successor_line_id=line_id,
+                    quantity=quantity, debit=debit, reason="QS ánh xạ bản đo kế nhiệm")
+
+    def split_payload(self, allocation_id, version, shares):
+        return dict(action="split", key=str(uuid4()), allocation_id=allocation_id,
+                    expected_version=version,
+                    shares=[dict(quantity=q, debit=d) for q, d in shares],
+                    reason="QS tách phân bổ kèm chia nợ nghiệm thu")
+
+    def merge_payload(self, allocations):
+        return dict(action="merge", key=str(uuid4()),
+                    allocations=[dict(allocation_id=allocation_id, expected_version=version)
+                                 for allocation_id, version in allocations],
+                    reason="QS gộp phân bổ giữ nguyên nợ nghiệm thu")
+
+    def successor_work(self, quantity):
+        """Stage a second real draft measurement identity on the same BoQ line.
+
+        The accepted schedule model pins every schedule item to BoQ revision 1 and
+        its BoQ version, so a later-BoQ-pinned diary revision cannot legally exist
+        in this slice; the cross-ID contract is exercised on distinct measurement
+        identities, which is what the replacement registry projects.
+        """
+        manager = self.user(self.manager)
+        member = self.user(self.author)
+        status, draft = self.record(member, self.record_payload(DIARY_DAY, 1, quantity))
+        self.assertEqual(201, status, draft)
+        return manager, member, draft["measurement_id"]
+
+    def identity_released(self, measurement, as_of=None):
+        """Released projection of one measurement identity, honoring successors."""
+        row = self.fixture.owner.execute(
+            """SELECT q.quantity::text AS quantity FROM quantity_measurements q
+               WHERE q.id=%s AND q.state='released'
+                 AND (%s::timestamptz IS NULL OR q.released_at <= %s)
+                 AND NOT EXISTS (SELECT 1 FROM measurement_replacements r
+                     WHERE r.predecessor_measurement_id=q.id AND r.committed_at IS NOT NULL
+                       AND (%s::timestamptz IS NULL OR r.committed_at <= %s))
+               ORDER BY q.version DESC LIMIT 1""",
+            (measurement, as_of, as_of, as_of, as_of)).fetchone()
+        return Decimal(0) if row is None else Decimal(row["quantity"])
+
+    def test_cross_id_replacement_current_and_as_of_4_0_then_0_3(self):
+        manager, member, m1, boq1, item1 = self.released_measurement("4.000")
+        party, agreement, line = self.counterparty(
+            manager, "client", "Chủ đầu tư M1", code="M1-OWN", kind="owner",
+            boq_version=boq1, item_id=item1, quantity="4.000")
+        status, allocation = self.allocate(manager, m1, "owner", party, agreement, line, "4.000")
+        self.assertEqual(201, status, allocation)
+        status, certificate = self.certify(manager, allocation["allocation_id"], 1, "4.000")
+        self.assertEqual(201, status, certificate)
+        certificate_before = self.fixture.owner.execute(
+            "SELECT * FROM certification_certificates").fetchone()
+
+        manager, member, m2 = self.successor_work("3.000")
+        status, replaced = self.http(manager, "POST", self.certifications_path,
+                                     self.replacement_payload(m1, m2))
+        self.assertEqual(201, status, replaced)
+        self.assertEqual("pending", replaced["state"])
+
+        # Current and as-of while the successor is still pending: M1=4, M2=0 on
+        # distinct measurement identities; the shared BoQ line projects 4.
+        now = datetime.now(timezone.utc)
+        self.assertEqual((Decimal("4.000"), Decimal("0.000")),
+                         (self.identity_released(m1), self.identity_released(m2)))
+        self.assertEqual(Decimal("4.000"), self.installed(member, boq1))
+        self.assertEqual(Decimal("4.000"), self.installed(member, boq1, now))
+
+        status, released = self.http(manager, "POST", self.quantities_path,
+                                     self.release_payload(m2, 1))
+        self.assertEqual(201, status, released)
+        committed = self.fixture.owner.execute(
+            "SELECT committed_at FROM measurement_replacements"
+            " WHERE predecessor_measurement_id=%s", (m1,)).fetchone()["committed_at"]
+        self.assertIsNotNone(committed)
+        before = committed - timedelta(seconds=1)
+        self.assertEqual((Decimal("4.000"), Decimal("0.000")),
+                         (self.identity_released(m1, before), self.identity_released(m2, before)))
+        self.assertEqual(Decimal("4.000"), self.installed(member, boq1, before))
+        self.assertEqual((Decimal("3.000"), Decimal("3.000")),
+                         (self.installed(member, boq1, committed), Decimal("3.000")))
+        self.assertEqual((Decimal("0.000"), Decimal("3.000")),
+                         (self.identity_released(m1), self.identity_released(m2)))
+        self.assertEqual(Decimal("3.000"), self.installed(member, boq1))
+        # The as-of cutoff is the successor release commit, not the release's
+        # business date: one second before the commit still projects M1=4.
+        print("A28-04 executed projections: pending 4/0, current 0/3, as-of 4/0 -> 0/3")
+
+        # Original release, lineage and certificate references stay immutable.
+        preserved = self.fixture.owner.execute(
+            "SELECT state, quantity::text AS quantity FROM quantity_measurements"
+            " WHERE id=%s AND version=1", (m1,)).fetchone()
+        self.assertEqual(("released", "4.000"), (preserved["state"], preserved["quantity"]))
+        certificate_after = self.fixture.owner.execute(
+            "SELECT * FROM certification_certificates").fetchone()
+        self.assertEqual(certificate_before, certificate_after)
+        status, history = self.http(member, "GET",
+                                    f"{self.certifications_path}?measurement_id={m1}")
+        self.assertEqual(200, status, history)
+        self.assertEqual(1, len(history["succession"]))
+        self.assertIsNotNone(history["succession"][0]["committed_at"])
+        self.assertTrue(history["basis"][0]["held"])
+        # A superseded predecessor admits no new allocation or certificate.
+        status, denied = self.allocate(manager, m1, "owner", party, agreement, line, "0.500")
+        self.assertEqual(409, status, denied)
+        # The successor has its own independent BoQ source.
+        status, successor = self.http(member, "GET",
+                                      f"{self.quantities_path}?measurement_id={m2}")
+        self.assertEqual(200, status, successor)
+        self.assertEqual(("3.000", 1), (successor["items"][0]["quantity"],
+                                        successor["items"][0]["version"]))
+
+    def test_hold_then_explicit_remap_32_25_20(self):
+        manager, member, measurement, boq_version, item_id = self.released_measurement("32.000")
+        party, agreement, line = self.counterparty(
+            manager, "client", "Chủ đầu tư 32/25/20", code="HOLD", kind="owner",
+            boq_version=boq_version, item_id=item_id)
+        status, allocation = self.allocate(manager, measurement, "owner", party,
+                                           agreement, line, "25.000")
+        self.assertEqual(201, status, allocation)
+        status, certificate = self.certify(manager, allocation["allocation_id"], 1, "20.000")
+        self.assertEqual(201, status, certificate)
+        manager_b = self.user(self.second_manager())
+        status, correction = self.correct(manager, measurement, 1, "29.000")
+        self.assertEqual(201, status, correction)
+        status, released = self.http(manager_b, "POST", self.quantities_path,
+                                     self.release_payload(measurement, 2))
+        self.assertEqual(201, status, released)
+        result, row = self.basis(member, measurement)
+        self.assertTrue(row["held"])
+        self.assertIsNone(row["unallocated"])
+        self.assertEqual(("29.000", "25.000", "20.000", "0.000", "0.000"),
+                         (row["released_quantity"], row["active_allocated"],
+                          row["accepted_certified"], row["headroom"], row["held_debit"]))
+        status, remapped = self.remap(manager, allocation["allocation_id"], 1, "25.000")
+        self.assertEqual(201, status, remapped)
+        self.assertFalse(remapped["held"])
+        result, row = self.basis(member, measurement)
+        self.assertEqual(("25.000", "20.000", "5.000", "4.000", "0.000"),
+                         (row["active_allocated"], row["accepted_certified"],
+                          row["headroom"], row["unallocated"], row["held_debit"]))
+        print("A28-05 executed hold->remap numbers:", row["active_allocated"],
+              row["accepted_certified"], row["headroom"], row["unallocated"])
+
+    def test_split_merge_and_carry_forward_conserve_debit_once(self):
+        manager, member, measurement, setup = self.setup_basis()
+        owner = setup["owner"]
+        # A non-over-cap revision still holds the basis until explicit remap.
+        status, correction = self.correct(manager, measurement, 1, "32.000")
+        self.assertEqual(201, status, correction)
+        manager_b = self.user(self.second_manager())
+        status, released = self.http(manager_b, "POST", self.quantities_path,
+                                     self.release_payload(measurement, 2))
+        self.assertEqual(201, status, released)
+        result, row = self.basis(member, measurement)
+        self.assertTrue(row["held"])
+        self.assertEqual(("32.000", "30.000", "0.000"),
+                         (row["active_allocated"], row["accepted_certified"], row["headroom"]))
+        status, carried = self.remap(manager, owner["allocation"]["allocation_id"], 1, "32.000")
+        self.assertEqual(201, status, carried)
+        self.assertEqual(("30.000", "2.000", False),
+                         (carried["accepted_certified"], carried["headroom"], carried["held"]))
+        # Explicit split 20 + 12 assigns debit 18 + 12 exactly once.
+        status, split = self.http(manager, "POST", self.certifications_path,
+                                  self.split_payload(owner["allocation"]["allocation_id"], 2,
+                                                     [("20.000", "18.000"), ("12.000", "12.000")]))
+        self.assertEqual(201, status, split)
+        self.assertEqual([("20.000", "18.000", "2.000"), ("12.000", "12.000", "0.000")],
+                         [(share["quantity"], share["debit"], share["headroom"])
+                          for share in split["shares"]])
+        self.assertEqual(("32.000", "30.000", "2.000", False),
+                         (split["active_allocated"], split["accepted_certified"],
+                          split["headroom"], split["held"]))
+        result, row = self.basis(member, measurement)
+        active = {item["id"]: item for item in row["allocations"] if item["state"] == "active"}
+        self.assertEqual({"20.000": "18.000", "12.000": "12.000"},
+                         {item["quantity"]: item["certified_quantity"]
+                          for item in active.values()})
+        self.assertEqual({"2.000", "0.000"},
+                         {item["remaining_quantity"] for item in active.values()})
+        self.assertEqual("30.000", row["accepted_certified"])
+        # Merge sums the predecessor shares once.
+        links = [(share["allocation_id"], 1) for share in split["shares"]]
+        status, merged = self.http(manager, "POST", self.certifications_path,
+                                   self.merge_payload(links))
+        self.assertEqual(201, status, merged)
+        self.assertEqual(("32.000", "30.000", "2.000", False),
+                         (merged["quantity"], merged["assigned_debit"],
+                          merged["headroom"], merged["held"]))
+        result, row = self.basis(member, measurement)
+        active = [item for item in row["allocations"] if item["state"] == "active"]
+        self.assertEqual(1, len(active))
+        self.assertEqual(("32.000", "30.000", "2.000"),
+                         (active[0]["quantity"], active[0]["certified_quantity"],
+                          active[0]["remaining_quantity"]))
+        self.assertEqual(1, self.fixture.owner.execute(
+            "SELECT count(*) AS n FROM certification_certificates").fetchone()["n"])
+        # A revision carry-forward after the merge preserves the same debit sum.
+        status, correction = self.correct(manager, measurement, 2, "32.000")
+        self.assertEqual(201, status, correction)
+        status, released = self.http(manager_b, "POST", self.quantities_path,
+                                     self.release_payload(measurement, 3))
+        self.assertEqual(201, status, released)
+        status, carried = self.remap(manager, merged["allocation_id"], 1, "32.000")
+        self.assertEqual(201, status, carried)
+        self.assertEqual(("32.000", "30.000", "2.000", 0),
+                         (carried["active_allocated"], carried["accepted_certified"],
+                          carried["headroom"], carried["stale_links"]))
+        print("A28-05 executed split/merge/carry-forward debits: 18+12=30, carry 30")
+
+    def test_successor_negative_paths_and_cross_party_refusal(self):
+        manager, member, m1, boq1, item1 = self.released_measurement("4.000")
+        party, agreement, line = self.counterparty(
+            manager, "client", "Chủ đầu tư M1 lỗi", code="NEG-M1", kind="owner",
+            boq_version=boq1, item_id=item1, quantity="4.000")
+        status, allocation = self.allocate(manager, m1, "owner", party, agreement, line, "4.000")
+        self.assertEqual(201, status, allocation)
+        status, certificate = self.certify(manager, allocation["allocation_id"], 1, "4.000")
+        self.assertEqual(201, status, certificate)
+        manager, member, m2 = self.successor_work("3.000")
+        status, replaced = self.http(manager, "POST", self.certifications_path,
+                                     self.replacement_payload(m1, m2))
+        self.assertEqual(201, status, replaced)
+        # Uncommitted pair: refusing to guess keeps the released basis held.
+        status, denied = self.http(manager, "POST", self.certifications_path,
+                                   self.cross_payload(allocation["allocation_id"], 1, m2,
+                                                      agreement, line, "3.000"))
+        self.assertEqual(409, status, denied)
+        status, released = self.http(manager, "POST", self.quantities_path,
+                                     self.release_payload(m2, 1))
+        self.assertEqual(201, status, released)
+        # No successor link, no guessed basis row: the refusal leaves the accepted
+        # debit exactly where it was on the predecessor identity.
+        self.assertEqual(0, self.fixture.owner.execute(
+            "SELECT count(*) AS n FROM certification_bases WHERE measurement_id=%s",
+            (m2,)).fetchone()["n"])
+        self.assertEqual("4.000", self.fixture.owner.execute(
+            "SELECT sum(quantity)::text AS q FROM certification_debit_assignments"
+            " WHERE measurement_id=%s AND state='active'", (m1,)).fetchone()["q"])
+        # A successor line for another party cannot receive the accepted debit.
+        other, other_agreement, other_line = self.counterparty(
+            manager, "subcontractor", "Nhà thầu khác", code="NEG-SUB", kind="subcontract",
+            boq_version=boq1, item_id=item1, quantity="3.000")
+        status, refused = self.http(manager, "POST", self.certifications_path,
+                                    self.cross_payload(allocation["allocation_id"], 1, m2,
+                                                       other_agreement, other_line, "3.000"))
+        self.assertEqual(409, status, refused)
+        # A partial explicit assignment leaves the rest as a held debit share and
+        # blocks new certification until QS resolves it.
+        status, crossed = self.http(manager, "POST", self.certifications_path,
+                                    self.cross_payload(allocation["allocation_id"], 1, m2,
+                                                       agreement, line, "3.000", debit="2.000"))
+        self.assertEqual(201, status, crossed)
+        result, row = self.basis(member, m2)
+        self.assertTrue(row["held"])
+        self.assertEqual(("3.000", "4.000", "0.000"),
+                         (row["active_allocated"], row["accepted_certified"],
+                          row["headroom"]))
+        self.assertEqual("2.000", row["held_debit"])
+        status, blocked = self.certify(manager, crossed["allocation_id"], 1, "1.000")
+        self.assertEqual(409, status, blocked)
+        # A corrected source below the accepted certification is covered by
+        # test_remap_clears_hold_keeps_debit_and_flags_exception, which asserts the
+        # durable debit sum separately below.
+
+    def test_concurrent_splits_cannot_double_assign_one_debit(self):
+        manager, member, measurement, setup = self.setup_basis()
+        owner = setup["owner"]
+        accessor = owner["allocation"]["allocation_id"]
+        barrier = Barrier(2)
+        payloads = [self.split_payload(accessor, 1,
+                                       [("20.000", "18.000"), ("12.000", "12.000")])
+                    for _ in range(2)]
+        connections = [self.fixture.runtime(), self.fixture.runtime()]
+        scope = Scope(self.author["workspace"], self.author["project"], self.manager["account"])
+
+        def draw(connection, payload):
+            barrier.wait()
+            try:
+                return 201, certification.change(connection, scope, payload)
+            except MaterialError as error:
+                return error.status, None
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(draw, connections, payloads))
+        self.assertEqual([201, 409], sorted(status for status, _ in outcomes))
+        self.assertEqual(1, self.fixture.owner.execute(
+            "SELECT count(*) AS n FROM certification_debits").fetchone()["n"])
+        self.assertEqual(30, self.fixture.owner.execute(
+            "SELECT sum(quantity)::int AS q FROM certification_debit_assignments"
+            " WHERE state='active'").fetchone()["q"])
+        result, row = self.basis(member, measurement)
+        self.assertEqual(("32.000", "30.000"), (row["active_allocated"],
+                                                row["accepted_certified"]))
 
     # --- schema backstops ------------------------------------------------
     def test_schema_refuses_certificate_rewrite_and_non_manager_write(self):

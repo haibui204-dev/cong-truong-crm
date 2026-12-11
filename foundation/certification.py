@@ -116,6 +116,66 @@ def _parse_certify(record):
             "note": None if note is None else _short(note, 1000)}
 
 
+def _parse_replace(record):
+    _expect(record, {"action", "key", "predecessor_measurement_id", "successor_measurement_id",
+                     "reason"}, "Invalid replacement fields")
+    return {"predecessor_measurement_id": _uuid(record["predecessor_measurement_id"]),
+            "successor_measurement_id": _uuid(record["successor_measurement_id"]),
+            "reason": _short(record["reason"], 1000)}
+
+
+def _parse_cross(record):
+    _expect(record, {"action", "key", "allocation_id", "expected_version",
+                     "successor_measurement_id", "successor_agreement_id", "successor_line_id",
+                     "quantity", "debit", "reason"}, "Invalid successor mapping fields")
+    debit = record["debit"]
+    return {"allocation_id": _uuid(record["allocation_id"]),
+            "expected_version": _version(record["expected_version"]),
+            "successor_measurement_id": _uuid(record["successor_measurement_id"]),
+            "successor_agreement_id": _uuid(record["successor_agreement_id"]),
+            "successor_line_id": _uuid(record["successor_line_id"]),
+            "quantity": _quantity(record["quantity"], positive=True,
+                                  message="Invalid successor allocation quantity"),
+            # A zero assignment is valid only when the predecessor carries no
+            # accepted debit; every accepted quantity must be assigned or held.
+            "debit": None if debit is None else _quantity(debit, positive=False,
+                                                          message="Invalid successor debit quantity"),
+            "reason": _short(record["reason"], 1000)}
+
+
+def _parse_split(record):
+    _expect(record, {"action", "key", "allocation_id", "expected_version", "shares", "reason"},
+            "Invalid split fields")
+    shares = record["shares"]
+    if not isinstance(shares, list) or not 2 <= len(shares) <= 10:
+        raise MaterialError(400, "Split needs explicit successor shares")
+    parsed = []
+    for share in shares:
+        if not isinstance(share, dict) or set(share) != {"quantity", "debit"}:
+            raise MaterialError(400, "Invalid split share")
+        parsed.append({"quantity": _quantity(share["quantity"], positive=True,
+                                             message="Invalid split quantity"),
+                       "debit": _quantity(share["debit"], positive=False,
+                                          message="Invalid split debit")})
+    return {"allocation_id": _uuid(record["allocation_id"]),
+            "expected_version": _version(record["expected_version"]),
+            "shares": parsed, "reason": _short(record["reason"], 1000)}
+
+
+def _parse_merge(record):
+    _expect(record, {"action", "key", "allocations", "reason"}, "Invalid merge fields")
+    allocations = record["allocations"]
+    if not isinstance(allocations, list) or not 2 <= len(allocations) <= 10:
+        raise MaterialError(400, "Merge needs explicit predecessor links")
+    parsed = []
+    for item in allocations:
+        if not isinstance(item, dict) or set(item) != {"allocation_id", "expected_version"}:
+            raise MaterialError(400, "Invalid merge link")
+        parsed.append({"allocation_id": _uuid(item["allocation_id"]),
+                       "expected_version": _version(item["expected_version"])})
+    return {"allocations": parsed, "reason": _short(record["reason"], 1000)}
+
+
 def _authorize(db, scope, *, manager=False, session_hash=None):
     if session_hash is not None:
         _session(db, scope, session_hash)
@@ -177,6 +237,7 @@ def _stale_links(db, project, basis, version):
 def _settle_basis(db, scope, project, basis, version, source, active):
     """Keep the basis held until every link is current and the cap is satisfied."""
     stale = _stale_links(db, project, basis, version)
+    unassigned = _held_debit(db, project, basis)
     if stale:
         held = True
         reason = f"released measurement version {version} awaits QS remap of {stale} stale link(s)"
@@ -184,6 +245,10 @@ def _settle_basis(db, scope, project, basis, version, source, active):
         held = True
         reason = (f"active allocations exceed released quantity {format(source, '.3f')}"
                   f" at version {version}; QS remap required")
+    elif unassigned > ZERO:
+        held = True
+        reason = (f"{format(unassigned, '.3f')} accepted debit share(s) await an explicit"
+                  f" successor link; QS remap required")
     else:
         held = False
         reason = None
@@ -251,14 +316,85 @@ def _lock_basis(db, scope, project, key, created_by):
 def _aggregate(db, project, key):
     row = db.execute("""SELECT
             COALESCE(sum(a.quantity) FILTER (WHERE a.state = 'active'), 0)::text AS allocated,
-            (SELECT COALESCE(sum(c.quantity), 0)::text FROM certification_certificates c
-             WHERE c.workspace_id=%s AND c.project_id=%s AND c.measurement_id=%s
-               AND c.party_type=%s AND c.party_id=%s AND c.direction=%s AND c.uom=%s) AS certified
+            (SELECT COALESCE(sum(d.quantity), 0)::text FROM certification_debit_assignments d
+             WHERE d.workspace_id=%s AND d.project_id=%s AND d.measurement_id=%s
+               AND d.party_type=%s AND d.party_id=%s AND d.direction=%s AND d.uom=%s
+               AND d.state='active') AS certified
         FROM certification_allocations a
         WHERE a.workspace_id=%s AND a.project_id=%s AND a.measurement_id=%s
           AND a.party_type=%s AND a.party_id=%s AND a.direction=%s AND a.uom=%s""",
                       (*project, *key, *project, *key)).fetchone()
     return Decimal(row["allocated"]), Decimal(row["certified"])
+
+
+def _link_debit(db, project, allocation_id):
+    """Accepted debit currently attributed to one allocation identity."""
+    return Decimal(db.execute("""SELECT COALESCE(sum(quantity), 0)::text AS q
+        FROM certification_debit_assignments
+        WHERE workspace_id=%s AND project_id=%s AND allocation_id=%s AND state='active'""",
+                              (*project, allocation_id)).fetchone()["q"])
+
+
+def _held_debit(db, project, key):
+    """Accepted debit with no valid explicit successor link on this basis."""
+    return Decimal(db.execute("""SELECT COALESCE(sum(quantity), 0)::text AS q
+        FROM certification_debit_assignments
+        WHERE workspace_id=%s AND project_id=%s AND measurement_id=%s AND party_type=%s
+          AND party_id=%s AND direction=%s AND uom=%s
+          AND state='active' AND allocation_id IS NULL""",
+                              (*project, *key)).fetchone()["q"])
+
+
+def _measurement_head(db, project, measurement, *, lock=False):
+    suffix = " FOR UPDATE" if lock else ""
+    return db.execute(f"""SELECT id, version, state, quantity::text AS quantity, unit,
+            direction, boq_version, boq_item_id, released_at FROM quantity_measurements
+        WHERE workspace_id=%s AND project_id=%s AND id=%s
+        ORDER BY version DESC LIMIT 1{suffix}""", (*project, measurement)).fetchone()
+
+
+def _superseded_predecessor(db, project, measurement):
+    """True when a committed explicit replacement retired this measurement identity.
+
+    New allocations and certifications must not draw on a superseded predecessor
+    even while its historical links and certificates remain queryable.
+    """
+    return db.execute("""SELECT 1 FROM measurement_replacements
+        WHERE workspace_id=%s AND project_id=%s AND predecessor_measurement_id=%s
+          AND committed_at IS NOT NULL""", (*project, measurement)).fetchone() is not None
+
+
+def commit_succession(db, project, successor_id, successor_version):
+    """Commit a pending cross-ID replacement inside the successor's release txn.
+
+    Called by ``quantities`` after the successor measurement version is released
+    in the same transaction. Stamps the committed sequence and holds every basis
+    of the predecessor until a QS successor mapping moves the accepted debit.
+    """
+    replacement = db.execute("""SELECT predecessor_measurement_id, successor_measurement_id
+        FROM measurement_replacements
+        WHERE workspace_id=%s AND project_id=%s AND successor_measurement_id=%s
+          AND committed_at IS NULL FOR UPDATE""",
+                             (*project, successor_id)).fetchone()
+    if replacement is None:
+        return None
+    predecessor = replacement["predecessor_measurement_id"]
+    latest = db.execute("""SELECT max(version) AS version FROM quantity_measurements
+        WHERE workspace_id=%s AND project_id=%s AND id=%s AND state='released'""",
+                        (*project, predecessor)).fetchone()["version"]
+    if latest is None:
+        raise MaterialError(409, "Replacement predecessor has no released source")
+    db.execute("""UPDATE measurement_replacements SET committed_at=clock_timestamp()
+        WHERE workspace_id=%s AND project_id=%s AND predecessor_measurement_id=%s
+          AND committed_at IS NULL""", (*project, predecessor))
+    db.execute("""UPDATE certification_bases SET held=true,
+            hold_reason='cross-ID replacement by successor measurement version '
+                        || %s::text || ' awaits QS remap',
+            held_source_version=%s, held_at=COALESCE(held_at, clock_timestamp())
+        WHERE workspace_id=%s AND project_id=%s AND measurement_id=%s""",
+               (successor_version, latest, *project, predecessor))
+    return {"predecessor_measurement_id": str(predecessor),
+            "successor_measurement_id": str(successor_id)}
 
 
 def _latest_released(db, project, measurement, *, lock=False):
@@ -314,6 +450,8 @@ def _allocate(db, scope, project, data, key, fingerprint):
     released = _latest_released(db, project, data["measurement_id"], lock=True)
     if released is None:
         raise MaterialError(409, "Allocation needs a released measurement")
+    if _superseded_predecessor(db, project, released["id"]):
+        raise MaterialError(409, "Measurement is superseded by an explicit cross-ID successor")
     party = _party(db, project, data["party_id"], data["party_type"])
     agreement, line = _contract(db, project, data["agreement_id"], data["line_id"])
     if agreement["counterparty_id"] != data["party_id"]:
@@ -379,6 +517,8 @@ def _remap(db, scope, project, data, key, fingerprint):
     released = _latest_released(db, project, head["measurement_id"], lock=True)
     if released is None:
         raise MaterialError(409, "Measurement has no released source")
+    if _superseded_predecessor(db, project, head["measurement_id"]):
+        raise MaterialError(409, "Measurement is superseded; use an explicit cross-ID successor link")
     # The predecessor is the only active link for this identity; its quantity is
     # replaced by the successor, so the successor alone must fit the source.
     source = Decimal(released["quantity"])
@@ -443,15 +583,17 @@ def _certify(db, scope, project, data, key, fingerprint):
     released = _latest_released(db, project, head["measurement_id"], lock=True)
     if released is None or released["version"] != head["measurement_version"]:
         raise MaterialError(409, "Allocation does not pin the latest released measurement")
+    if _superseded_predecessor(db, project, head["measurement_id"]):
+        raise MaterialError(409, "Measurement is superseded; no new certification is available")
     allocated, certified = _aggregate(db, project, basis)
+    unassigned = _held_debit(db, project, basis)
+    if unassigned > ZERO:
+        raise MaterialError(409, "Accepted debits are unassigned; QS successor mapping required")
     # The certificate is pinned to this link, so it must fit the link's own
     # entitlement: its current active quantity less every accepted debit carried
     # by that allocation identity, including certificates against retired
     # versions. The shared basis ceiling still applies on top (review finding 2).
-    link_debit = Decimal(db.execute("""SELECT COALESCE(sum(quantity), 0)::text AS q
-        FROM certification_certificates
-        WHERE workspace_id=%s AND project_id=%s AND allocation_id=%s""",
-                                    (*project, head["id"])).fetchone()["q"])
+    link_debit = _link_debit(db, project, head["id"])
     link_remaining = max(ZERO, Decimal(head["quantity"]) - link_debit)
     if data["quantity"] > link_remaining:
         raise MaterialError(409, "Certificate exceeds this allocation line's remaining entitlement")
@@ -469,6 +611,25 @@ def _certify(db, scope, project, data, key, fingerprint):
                 head["contract_version"], head["party_type"], head["party_id"], head["direction"],
                 head["uom"], str(data["quantity"]), scope.actor, data["evidence"], data["note"],
                 key, fingerprint))
+    # Durable accepted-debit attribution: one immutable lot per certificate and one
+    # active share pinned to the allocation identity that earned it. It is distinct
+    # from the certificate's own immutable references and moves only through the
+    # explicit successor commands below.
+    debit = uuid4()
+    db.execute("""INSERT INTO certification_debits (workspace_id, project_id, id,
+        certificate_id, party_type, party_id, direction, uom, quantity,
+        origin_measurement_id, origin_allocation_id)
+        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+               (*project, debit, certificate, head["party_type"], head["party_id"],
+                head["direction"], head["uom"], str(data["quantity"]), head["measurement_id"],
+                head["id"]))
+    db.execute("""INSERT INTO certification_debit_assignments (workspace_id, project_id, id,
+        debit_id, allocation_id, measurement_id, party_type, party_id, direction, uom,
+        quantity, state, actor_id)
+        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'active',%s)""",
+               (*project, uuid4(), debit, head["id"], head["measurement_id"], head["party_type"],
+                head["party_id"], head["direction"], head["uom"], str(data["quantity"]),
+                scope.actor))
     remaining = available - data["quantity"]
     result = {"action": "certify", "certificate_id": str(certificate),
               "allocation_id": str(head["id"]), "allocation_version": head["version"],
@@ -485,6 +646,371 @@ def _certify(db, scope, project, data, key, fingerprint):
     return result
 
 
+def _replace(db, scope, project, data, key, fingerprint):
+    """Declare one explicit, unique predecessor -> successor measurement pair."""
+    predecessor, successor = data["predecessor_measurement_id"], data["successor_measurement_id"]
+    # Both heads are locked in one deterministic order, shared with releases.
+    for measurement in sorted((predecessor, successor), key=str):
+        lock_measurement(db, project, measurement)
+    old = _measurement_head(db, project, predecessor)
+    new = _measurement_head(db, project, successor)
+    if old is None or new is None:
+        raise MaterialError(404, "Unknown measurement")
+    if old["state"] != "released":
+        raise MaterialError(409, "Replacement predecessor must be a released measurement")
+    if new["state"] != "draft":
+        raise MaterialError(409, "Replacement successor must still be pending")
+    if (old["unit"], old["direction"]) != (new["unit"], new["direction"]):
+        raise MaterialError(409, "Replacement must keep the installed unit and direction")
+    if old["boq_version"] > new["boq_version"]:
+        raise MaterialError(409, "Replacement cannot move back to an earlier BoQ version")
+    # An explicit uniqueness rule: no measurement identity appears twice, in either
+    # role, in the replacement registry.
+    clash = db.execute("""SELECT 1 FROM measurement_replacements
+        WHERE workspace_id=%s AND project_id=%s
+          AND (predecessor_measurement_id IN (%s,%s) OR successor_measurement_id IN (%s,%s))""",
+                       (*project, predecessor, successor, predecessor, successor)).fetchone()
+    if clash:
+        raise MaterialError(409, "Measurement already has an explicit replacement")
+    db.execute("""INSERT INTO measurement_replacements (workspace_id, project_id,
+        predecessor_measurement_id, successor_measurement_id, reason, declared_by)
+        VALUES (%s,%s,%s,%s,%s,%s)""",
+               (*project, predecessor, successor, data["reason"], scope.actor))
+    result = {"action": "replace", "state": "pending",
+              "predecessor_measurement_id": str(predecessor),
+              "successor_measurement_id": str(successor),
+              "predecessor_version": old["version"], "successor_version": new["version"],
+              "predecessor_boq_version": old["boq_version"],
+              "successor_boq_version": new["boq_version"]}
+    _save_receipt(db, scope, project, "replace", key, fingerprint, result)
+    return result
+
+
+def _supersede_assignments(db, scope, project, rows):
+    for row in rows:
+        db.execute("""UPDATE certification_debit_assignments
+            SET state='superseded', superseded_at=clock_timestamp()
+            WHERE workspace_id=%s AND project_id=%s AND id=%s AND state='active'""",
+                   (*project, row["id"]))
+        yield row
+
+
+def _insert_assignment(db, scope, project, row, *, allocation_id, measurement_id, quantity):
+    db.execute("""INSERT INTO certification_debit_assignments (workspace_id, project_id, id,
+        debit_id, allocation_id, measurement_id, party_type, party_id, direction, uom,
+        quantity, state, actor_id)
+        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'active',%s)""",
+               (*project, uuid4(), row["debit_id"], allocation_id, measurement_id,
+                row["party_type"], row["party_id"], row["direction"], row["uom"],
+                str(quantity), scope.actor))
+
+
+def _active_assignments(db, project, allocation_id):
+    return db.execute("""SELECT id, debit_id, measurement_id, party_type, party_id, direction,
+            uom, quantity::text AS quantity, created_at FROM certification_debit_assignments
+        WHERE workspace_id=%s AND project_id=%s AND allocation_id=%s AND state='active'
+        ORDER BY created_at, id FOR UPDATE""", (*project, allocation_id)).fetchall()
+
+
+def _cross(db, scope, project, data, key, fingerprint):
+    """Move one predecessor link and its accepted debit onto its explicit successor.
+
+    This is the QS-approved atomic remap for A28-04: the predecessor active link is
+    retired, a successor link pinned to the successor measurement release is
+    activated, and every accepted debit share is assigned exactly once to it (or
+    explicitly held when the QS asks to assign less).
+    """
+    head = db.execute("""SELECT id, version, measurement_id, party_type, party_id, direction,
+            uom, agreement_id, line_id, contract_version, quantity::text AS quantity, state
+        FROM certification_allocations
+        WHERE workspace_id=%s AND project_id=%s AND id=%s
+        ORDER BY version DESC LIMIT 1""", (*project, data["allocation_id"])).fetchone()
+    if head is None:
+        raise MaterialError(404, "Unknown allocation")
+    successor_measurement = data["successor_measurement_id"]
+    for measurement in sorted({head["measurement_id"], successor_measurement}, key=str):
+        lock_measurement(db, project, measurement)
+    predecessor_basis = (head["measurement_id"], head["party_type"], head["party_id"],
+                         head["direction"], head["uom"])
+    successor_basis = (successor_measurement, head["party_type"], head["party_id"],
+                       head["direction"], head["uom"])
+    for basis in sorted((predecessor_basis, successor_basis),
+                        key=lambda item: tuple(str(part) for part in item)):
+        _lock_basis(db, scope, project, basis, scope.actor)
+    head = db.execute("""SELECT id, version, measurement_id, party_type, party_id, direction,
+            uom, agreement_id, line_id, contract_version, quantity::text AS quantity, state
+        FROM certification_allocations
+        WHERE workspace_id=%s AND project_id=%s AND id=%s
+        ORDER BY version DESC LIMIT 1 FOR UPDATE""",
+                      (*project, data["allocation_id"])).fetchone()
+    if head["version"] != data["expected_version"]:
+        raise MaterialError(409, "Allocation changed; reload before retry")
+    if head["state"] != "active":
+        raise MaterialError(409, "Allocation is already retired")
+    replacement = db.execute("""SELECT 1 FROM measurement_replacements
+        WHERE workspace_id=%s AND project_id=%s AND predecessor_measurement_id=%s
+          AND successor_measurement_id=%s AND committed_at IS NOT NULL""",
+                             (*project, head["measurement_id"], successor_measurement)).fetchone()
+    if replacement is None:
+        raise MaterialError(409, "No committed explicit replacement for this measurement pair")
+    released = _latest_released(db, project, successor_measurement, lock=True)
+    if released is None:
+        raise MaterialError(409, "Successor measurement has no released source")
+    if (released["unit"], released["direction"]) != (head["uom"], head["direction"]):
+        raise MaterialError(409, "Successor measurement does not keep the same unit and direction")
+    party = _party(db, project, head["party_id"], head["party_type"])
+    agreement, line = _contract(db, project, data["successor_agreement_id"],
+                                 data["successor_line_id"])
+    if agreement["counterparty_id"] != head["party_id"]:
+        raise MaterialError(409, "Successor line party is not the allocated party")
+    if agreement["kind"] != head["party_type"]:
+        raise MaterialError(409, "Successor agreement kind does not match the basis")
+    if (line["boq_version"], line["boq_item_id"], line["unit"]) \
+            != (released["boq_version"], released["boq_item_id"], released["unit"]):
+        raise MaterialError(409, "Successor line does not pin the successor measurement BoQ line")
+    link_debit = _link_debit(db, project, head["id"])
+    assigned = link_debit if data["debit"] is None else data["debit"]
+    if assigned > link_debit:
+        raise MaterialError(409, "Debit assignment exceeds the predecessor accepted debit")
+    source = Decimal(released["quantity"])
+    allocated, _ = _aggregate(db, project, successor_basis)
+    if allocated + data["quantity"] > source:
+        raise MaterialError(409, "Successor allocation exceeds the released source quantity")
+    db.execute("""UPDATE certification_allocations SET state='retired', retired_at=clock_timestamp()
+        WHERE workspace_id=%s AND project_id=%s AND id=%s AND version=%s AND state='active'""",
+               (*project, head["id"], head["version"]))
+    successor_link = uuid4()
+    db.execute("""INSERT INTO certification_allocations (workspace_id, project_id, id, version,
+        measurement_id, measurement_version, party_type, party_id, direction, uom, agreement_id,
+        line_id, contract_version, quantity, state, actor_id)
+        VALUES (%s,%s,%s,1,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'active',%s)""",
+               (*project, successor_link, released["id"], released["version"],
+                head["party_type"], head["party_id"], head["direction"], head["uom"],
+                data["successor_agreement_id"], data["successor_line_id"], line["version"],
+                str(data["quantity"]), scope.actor))
+    rows = _active_assignments(db, project, head["id"])
+    remaining = assigned
+    for row in _supersede_assignments(db, scope, project, rows):
+        quantity = Decimal(row["quantity"])
+        take = min(quantity, remaining)
+        if take > ZERO:
+            _insert_assignment(db, scope, project, row, allocation_id=successor_link,
+                               measurement_id=successor_measurement, quantity=take)
+        if take < quantity:
+            _insert_assignment(db, scope, project, row, allocation_id=None,
+                               measurement_id=successor_measurement, quantity=quantity - take)
+        remaining -= take
+    active, certified = _aggregate(db, project, successor_basis)
+    excess = _reconcile_exception(db, scope, project, successor_basis, successor_link,
+                                  certified, active)
+    held, stale = _settle_basis(db, scope, project, successor_basis, released["version"],
+                                source, active)
+    old_active, old_certified = _aggregate(db, project, predecessor_basis)
+    old_source = db.execute("""SELECT quantity::text AS quantity FROM quantity_measurements
+        WHERE workspace_id=%s AND project_id=%s AND id=%s AND state='released'
+        ORDER BY version DESC LIMIT 1""", (*project, head["measurement_id"])).fetchone()
+    if old_source is not None:
+        _reconcile_exception(db, scope, project, predecessor_basis, head["id"],
+                             old_certified, old_active)
+        _settle_basis(db, scope, project, predecessor_basis,
+                      db.execute("""SELECT max(version) AS version FROM quantity_measurements
+                          WHERE workspace_id=%s AND project_id=%s AND id=%s
+                            AND state='released'""",
+                                 (*project, head["measurement_id"])).fetchone()["version"],
+                      Decimal(old_source["quantity"]), old_active)
+    held_debit = _held_debit(db, project, successor_basis)
+    result = {"action": "cross", "predecessor_allocation_id": str(head["id"]),
+              "predecessor_version": head["version"],
+              "allocation_id": str(successor_link), "allocation_version": 1,
+              "measurement_id": str(released["id"]), "measurement_version": released["version"],
+              "party_type": head["party_type"], "party_id": str(head["party_id"]),
+              "party_name": party["name"], "direction": head["direction"], "uom": head["uom"],
+              "quantity": format(data["quantity"], ".3f"),
+              "assigned_debit": format(assigned, ".3f"),
+              "held_debit": format(held_debit, ".3f"),
+              "released_quantity": format(source, ".3f"),
+              "active_allocated": format(active, ".3f"),
+              "accepted_certified": format(certified, ".3f"),
+              "headroom": format(ZERO if held else max(ZERO, active - certified), ".3f"),
+              "link_headroom": format(max(ZERO, data["quantity"] - assigned), ".3f"),
+              "exception": None if excess is None else format(excess, ".3f"),
+              "held": held, "stale_links": stale}
+    _save_receipt(db, scope, project, "cross", key, fingerprint, result)
+    return result
+
+
+def _split(db, scope, project, data, key, fingerprint):
+    """Split one active link into explicit successor links with explicit shares."""
+    head = db.execute("""SELECT id, version, measurement_id, measurement_version, party_type,
+            party_id, direction, uom, agreement_id, line_id, contract_version,
+            quantity::text AS quantity, state FROM certification_allocations
+        WHERE workspace_id=%s AND project_id=%s AND id=%s
+        ORDER BY version DESC LIMIT 1""", (*project, data["allocation_id"])).fetchone()
+    if head is None:
+        raise MaterialError(404, "Unknown allocation")
+    basis = (head["measurement_id"], head["party_type"], head["party_id"], head["direction"],
+             head["uom"])
+    lock_measurement(db, project, head["measurement_id"])
+    _lock_basis(db, scope, project, basis, scope.actor)
+    head = db.execute("""SELECT id, version, measurement_id, measurement_version, party_type,
+            party_id, direction, uom, agreement_id, line_id, contract_version,
+            quantity::text AS quantity, state FROM certification_allocations
+        WHERE workspace_id=%s AND project_id=%s AND id=%s
+        ORDER BY version DESC LIMIT 1 FOR UPDATE""",
+                      (*project, data["allocation_id"])).fetchone()
+    if head["version"] != data["expected_version"]:
+        raise MaterialError(409, "Allocation changed; reload before retry")
+    if head["state"] != "active":
+        raise MaterialError(409, "Allocation is already retired")
+    if _superseded_predecessor(db, project, head["measurement_id"]):
+        raise MaterialError(409, "Measurement is superseded; use an explicit cross-ID successor link")
+    released = _latest_released(db, project, head["measurement_id"], lock=True)
+    if released is None or released["version"] != head["measurement_version"]:
+        raise MaterialError(409, "Allocation does not pin the latest released measurement")
+    link_debit = _link_debit(db, project, head["id"])
+    total_quantity = sum((share["quantity"] for share in data["shares"]), ZERO)
+    total_debit = sum((share["debit"] for share in data["shares"]), ZERO)
+    if total_quantity != Decimal(head["quantity"]):
+        raise MaterialError(409, "Split shares must sum to the predecessor allocation quantity")
+    if total_debit != link_debit:
+        raise MaterialError(409, "Split debits must sum to the predecessor accepted debit")
+    source = Decimal(released["quantity"])
+    db.execute("""UPDATE certification_allocations SET state='retired', retired_at=clock_timestamp()
+        WHERE workspace_id=%s AND project_id=%s AND id=%s AND version=%s AND state='active'""",
+               (*project, head["id"], head["version"]))
+    targets = []
+    for share in data["shares"]:
+        identity = uuid4()
+        db.execute("""INSERT INTO certification_allocations (workspace_id, project_id, id,
+            version, measurement_id, measurement_version, party_type, party_id, direction, uom,
+            agreement_id, line_id, contract_version, quantity, state, actor_id)
+            VALUES (%s,%s,%s,1,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'active',%s)""",
+                   (*project, identity, head["measurement_id"], head["measurement_version"],
+                    head["party_type"], head["party_id"], head["direction"], head["uom"],
+                    head["agreement_id"], head["line_id"], head["contract_version"],
+                    str(share["quantity"]), scope.actor))
+        targets.append({"allocation_id": identity, "remaining": share["debit"],
+                        "debit_target": share["debit"], "quantity": share["quantity"]})
+    rows = _active_assignments(db, project, head["id"])
+    for row in _supersede_assignments(db, scope, project, rows):
+        amount = Decimal(row["quantity"])
+        for target in targets:
+            if amount <= ZERO:
+                break
+            if target["remaining"] <= ZERO:
+                continue
+            take = min(amount, target["remaining"])
+            _insert_assignment(db, scope, project, row,
+                               allocation_id=target["allocation_id"],
+                               measurement_id=head["measurement_id"], quantity=take)
+            amount -= take
+            target["remaining"] -= take
+        if amount > ZERO:  # pragma: no cover - protected by the debit sum check
+            raise MaterialError(409, "Split cannot assign every predecessor debit share")
+    active, certified = _aggregate(db, project, basis)
+    excess = _reconcile_exception(db, scope, project, basis, head["id"], certified, active)
+    held, stale = _settle_basis(db, scope, project, basis, released["version"], source, active)
+    result = {"action": "split", "predecessor_allocation_id": str(head["id"]),
+              "predecessor_version": head["version"],
+              "shares": [{"allocation_id": str(target["allocation_id"]), "version": 1,
+                          "quantity": format(target["quantity"], ".3f"),
+                          "debit": format(target["debit_target"] - target["remaining"], ".3f"),
+                          "headroom": format(Decimal(target["quantity"])
+                                             - (target["debit_target"] - target["remaining"]),
+                                             ".3f")}
+                         for target in targets],
+              "active_allocated": format(active, ".3f"),
+              "accepted_certified": format(certified, ".3f"),
+              "headroom": format(ZERO if held else max(ZERO, active - certified), ".3f"),
+              "exception": None if excess is None else format(excess, ".3f"),
+              "held": held, "stale_links": stale}
+    _save_receipt(db, scope, project, "split", key, fingerprint, result)
+    return result
+
+
+def _merge(db, scope, project, data, key, fingerprint):
+    """Merge explicit predecessor links; each predecessor debit is summed once."""
+    heads = []
+    for item in data["allocations"]:
+        head = db.execute("""SELECT id, version, measurement_id, measurement_version, party_type,
+                party_id, direction, uom, agreement_id, line_id, contract_version,
+                quantity::text AS quantity, state FROM certification_allocations
+            WHERE workspace_id=%s AND project_id=%s AND id=%s
+            ORDER BY version DESC LIMIT 1""", (*project, item["allocation_id"])).fetchone()
+        if head is None:
+            raise MaterialError(404, "Unknown allocation")
+        heads.append((item, head))
+    basis = (heads[0][1]["measurement_id"], heads[0][1]["party_type"], heads[0][1]["party_id"],
+             heads[0][1]["direction"], heads[0][1]["uom"])
+    if any((head["measurement_id"], head["party_type"], head["party_id"], head["direction"],
+            head["uom"]) != basis for _, head in heads):
+        raise MaterialError(409, "Merge requires one shared capacity basis")
+    if any((head["agreement_id"], head["line_id"], head["contract_version"])
+           != (heads[0][1]["agreement_id"], heads[0][1]["line_id"],
+               heads[0][1]["contract_version"]) for _, head in heads):
+        raise MaterialError(409, "Merge requires one shared agreement line revision")
+    lock_measurement(db, project, basis[0])
+    _lock_basis(db, scope, project, basis, scope.actor)
+    locked = []
+    for item, _ in heads:
+        head = db.execute("""SELECT id, version, measurement_id, measurement_version, party_type,
+                party_id, direction, uom, agreement_id, line_id, contract_version,
+                quantity::text AS quantity, state FROM certification_allocations
+            WHERE workspace_id=%s AND project_id=%s AND id=%s
+            ORDER BY version DESC LIMIT 1 FOR UPDATE""",
+                          (*project, item["allocation_id"])).fetchone()
+        if head["version"] != item["expected_version"]:
+            raise MaterialError(409, "Allocation changed; reload before retry")
+        if head["state"] != "active":
+            raise MaterialError(409, "Allocation is already retired")
+        locked.append(head)
+    if _superseded_predecessor(db, project, basis[0]):
+        raise MaterialError(409, "Measurement is superseded; use an explicit cross-ID successor link")
+    released = _latest_released(db, project, basis[0], lock=True)
+    if released is None or any(head["measurement_version"] != released["version"]
+                              for head in locked):
+        raise MaterialError(409, "Allocation does not pin the latest released measurement")
+    total_quantity = sum((Decimal(head["quantity"]) for head in locked), ZERO)
+    link_debits = [_link_debit(db, project, head["id"]) for head in locked]
+    total_debit = sum(link_debits, ZERO)
+    if total_quantity > Decimal(released["quantity"]):
+        raise MaterialError(409, "Merged allocation exceeds the released source quantity")
+    identity = uuid4()
+    db.execute("""INSERT INTO certification_allocations (workspace_id, project_id, id, version,
+        measurement_id, measurement_version, party_type, party_id, direction, uom, agreement_id,
+        line_id, contract_version, quantity, state, actor_id)
+        VALUES (%s,%s,%s,1,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'active',%s)""",
+               (*project, identity, basis[0], released["version"], basis[1], basis[2], basis[3],
+                basis[4], locked[0]["agreement_id"], locked[0]["line_id"],
+                locked[0]["contract_version"], str(total_quantity), scope.actor))
+    for head in locked:
+        rows = _active_assignments(db, project, head["id"])
+        for row in _supersede_assignments(db, scope, project, rows):
+            _insert_assignment(db, scope, project, row, allocation_id=identity,
+                               measurement_id=basis[0], quantity=Decimal(row["quantity"]))
+        db.execute("""UPDATE certification_allocations SET state='retired', retired_at=clock_timestamp()
+            WHERE workspace_id=%s AND project_id=%s AND id=%s AND version=%s AND state='active'""",
+                   (*project, head["id"], head["version"]))
+    active, certified = _aggregate(db, project, basis)
+    excess = _reconcile_exception(db, scope, project, basis, identity, certified, active)
+    held, stale = _settle_basis(db, scope, project, basis, released["version"],
+                                Decimal(released["quantity"]), active)
+    result = {"action": "merge", "predecessors": [
+                  {"allocation_id": str(head["id"]), "version": head["version"]}
+                  for head in locked],
+              "allocation_id": str(identity), "allocation_version": 1,
+              "measurement_id": str(basis[0]), "measurement_version": released["version"],
+              "quantity": format(total_quantity, ".3f"),
+              "assigned_debit": format(total_debit, ".3f"),
+              "active_allocated": format(active, ".3f"),
+              "accepted_certified": format(certified, ".3f"),
+              "headroom": format(ZERO if held else max(ZERO, active - certified), ".3f"),
+              "exception": None if excess is None else format(excess, ".3f"),
+              "held": held, "stale_links": stale}
+    _save_receipt(db, scope, project, "merge", key, fingerprint, result)
+    return result
+
+
 def change(db, scope, record, session_hash=None):
     if not isinstance(record, dict):
         raise MaterialError(400, "Invalid certification command")
@@ -495,6 +1021,14 @@ def change(db, scope, record, session_hash=None):
         data = _parse_remap(record)
     elif action == "certify":
         data = _parse_certify(record)
+    elif action == "replace":
+        data = _parse_replace(record)
+    elif action == "cross":
+        data = _parse_cross(record)
+    elif action == "split":
+        data = _parse_split(record)
+    elif action == "merge":
+        data = _parse_merge(record)
     else:
         raise MaterialError(400, "Unknown certification action")
     key = _uuid(record["key"])
@@ -518,6 +1052,14 @@ def change(db, scope, record, session_hash=None):
             return _allocate(db, scope, project, data, key, fingerprint)
         if action == "remap":
             return _remap(db, scope, project, data, key, fingerprint)
+        if action == "replace":
+            return _replace(db, scope, project, data, key, fingerprint)
+        if action == "cross":
+            return _cross(db, scope, project, data, key, fingerprint)
+        if action == "split":
+            return _split(db, scope, project, data, key, fingerprint)
+        if action == "merge":
+            return _merge(db, scope, project, data, key, fingerprint)
         return _certify(db, scope, project, data, key, fingerprint)
 
 
@@ -568,6 +1110,25 @@ def read(db, scope, *, measurement_id, session_hash=None):
                 WHERE workspace_id=%s AND project_id=%s AND measurement_id=%s AND party_type=%s
                   AND party_id=%s AND direction=%s AND uom=%s
                 ORDER BY decided_at, id""", (*project, *key)).fetchall()
+            assignments = db.execute("""SELECT a.id, a.debit_id, d.certificate_id,
+                    a.allocation_id, a.quantity::text AS quantity, a.state, a.created_at
+                FROM certification_debit_assignments a
+                JOIN certification_debits d
+                  ON (d.workspace_id, d.project_id, d.id)
+                   = (a.workspace_id, a.project_id, a.debit_id)
+                WHERE a.workspace_id=%s AND a.project_id=%s AND a.measurement_id=%s
+                  AND a.party_type=%s AND a.party_id=%s AND a.direction=%s AND a.uom=%s
+                  AND a.state='active' ORDER BY a.created_at, a.id""",
+                                      (*project, *key)).fetchall()
+            for row in assignments:
+                row["quantity"] = _format(row["quantity"])
+            held_debit = sum((Decimal(row["quantity"]) for row in assignments
+                              if row["allocation_id"] is None), ZERO)
+            debit = {}
+            for row in assignments:
+                if row["allocation_id"] is not None:
+                    debit[row["allocation_id"]] = (debit.get(row["allocation_id"], ZERO)
+                                                   + Decimal(row["quantity"]))
             exceptions = db.execute("""SELECT id, accepted_quantity::text AS accepted_quantity,
                     eligible_quantity::text AS eligible_quantity, excess::text AS excess,
                     state, reason, created_at
@@ -577,10 +1138,6 @@ def read(db, scope, *, measurement_id, session_hash=None):
                                  (*project, *key)).fetchall()
             for row in certificates:
                 row["quantity"] = _format(row["quantity"])
-            debit = {}
-            for row in certificates:
-                debit[row["allocation_id"]] = (debit.get(row["allocation_id"], ZERO)
-                                               + Decimal(row["quantity"]))
             stale_links = 0
             for row in allocations:
                 raw = Decimal(row["quantity"])
@@ -609,6 +1166,7 @@ def read(db, scope, *, measurement_id, session_hash=None):
                 "released_quantity": _format(source),
                 "active_allocated": _format(allocated),
                 "accepted_certified": _format(certified),
+                "held_debit": _format(held_debit),
                 "unallocated": None if held else _format(max(ZERO, source - allocated)),
                 "headroom": _format(ZERO if held else max(ZERO, allocated - certified)),
                 # Signed eligible-allocation minus certified: kept separate from
@@ -617,12 +1175,22 @@ def read(db, scope, *, measurement_id, session_hash=None):
                 "physical_vs_certified": _format(discrepancy),
                 "current_exception": None if current is None else current["excess"],
                 "allocations": allocations, "certificates": certificates,
-                "exceptions": exceptions,
+                "debit_assignments": assignments, "exceptions": exceptions,
             })
+        succession = db.execute("""SELECT predecessor_measurement_id, successor_measurement_id,
+                reason, declared_at, committed_at FROM measurement_replacements
+            WHERE workspace_id=%s AND project_id=%s
+              AND (predecessor_measurement_id=%s OR successor_measurement_id=%s)
+            ORDER BY declared_at""",
+                                (*project, measurement_id, measurement_id)).fetchall()
+        for row in succession:
+            row["predecessor_measurement_id"] = str(row["predecessor_measurement_id"])
+            row["successor_measurement_id"] = str(row["successor_measurement_id"])
         return {"role": role, "project_name": project_name,
                 "measurement_id": str(measurement_id), "released_version": released["version"],
                 "released_quantity": _format(source), "boq_version": released["boq_version"],
                 "boq_item_id": str(released["boq_item_id"]), "uom": released["unit"],
+                "succession": succession,
                 "basis": items}
 
 
