@@ -19,7 +19,7 @@ except ImportError:  # pragma: no cover - pool package always present in slice
     PoolTimeout = TooManyRequests = psycopg.OperationalError
 
 from .material_requests import MaterialError, Scope, _membership, _session, command, list_requests
-from . import boq, counterparties, diary, dossiers, progress, project_files, quantities, schedule, supply, tasks
+from . import boq, counterparties, diary, dossiers, progress, project_files, quantities, schedule, stock, supply, tasks
 from .runtime_roles import RuntimeRoleError, connect_runtime
 
 STATIC = Path(__file__).with_name("static")
@@ -38,6 +38,9 @@ COUNTERPARTIES = r"/api/workspaces/([^/]+)/projects/([^/]+)/counterparties"
 AGREEMENTS = r"/api/workspaces/([^/]+)/projects/([^/]+)/agreements"
 ALLOWANCES = r"/api/workspaces/([^/]+)/projects/([^/]+)/allowances"
 PURCHASE_ORDERS = r"/api/workspaces/([^/]+)/projects/([^/]+)/purchase-orders"
+STOCK_SITES = r"/api/workspaces/([^/]+)/projects/([^/]+)/stock-sites"
+DELIVERIES = r"/api/workspaces/([^/]+)/projects/([^/]+)/deliveries"
+STOCK = r"/api/workspaces/([^/]+)/projects/([^/]+)/stock"
 DOSSIERS = r"/api/workspaces/([^/]+)/projects/([^/]+)/dossiers(?:/([^/]+))?"
 DOSSIER_FILES = r"/api/workspaces/([^/]+)/projects/([^/]+)/dossiers/([^/]+)/revisions/([^/]+)/files(?:/([^/]+))?"
 MESSAGES = {
@@ -141,6 +144,8 @@ class App:
                      "/counterparties.js":("counterparties.js","text/javascript"),
                      "/supply":("supply.html","text/html"),
                      "/supply.js":("supply.js","text/javascript"),
+                     "/stock":("stock.html","text/html"),
+                     "/stock.js":("stock.js","text/javascript"),
                      "/tasks":("tasks.html","text/html"), "/tasks.js":("tasks.js","text/javascript"),
                      "/dossiers":("dossiers.html","text/html"), "/dossiers.js":("dossiers.js","text/javascript"),
                      "/":("index.html","text/html"), "/app.js":("app.js","text/javascript"),
@@ -247,8 +252,11 @@ class App:
         agreement_match = re.fullmatch(AGREEMENTS, path)
         allowance_match = re.fullmatch(ALLOWANCES, path)
         purchase_order_match = re.fullmatch(PURCHASE_ORDERS, path)
+        stock_site_match = re.fullmatch(STOCK_SITES, path)
+        delivery_match = re.fullmatch(DELIVERIES, path)
+        stock_match = re.fullmatch(STOCK, path)
         file_match = re.fullmatch(DOSSIER_FILES,path)
-        if query and path != "/api/projects" and not re.fullmatch(ROOT + r"(?:/[^/]+)?", path) and not re.fullmatch(TASKS,path) and not dossier_match and not boq_match and not diary_match and not quantity_match and not progress_match and not counterparty_match and not agreement_match and not allowance_match and not purchase_order_match:
+        if query and path != "/api/projects" and not re.fullmatch(ROOT + r"(?:/[^/]+)?", path) and not re.fullmatch(TASKS,path) and not dossier_match and not boq_match and not diary_match and not quantity_match and not progress_match and not counterparty_match and not agreement_match and not allowance_match and not purchase_order_match and not stock_site_match and not delivery_match and not stock_match:
             raise MaterialError(400,"Unexpected query")
         dossier_record = None
         if dossier_match and method == "POST" and dossier_match[3] is None:
@@ -296,6 +304,21 @@ class App:
             if query:
                 raise MaterialError(400, "Unexpected query")
             purchase_order_record = body(env, maximum=supply.MAX_BODY)
+        stock_site_record = None
+        if stock_site_match and method == "POST":
+            if query:
+                raise MaterialError(400, "Unexpected query")
+            stock_site_record = body(env, maximum=stock.MAX_BODY)
+        delivery_record = None
+        if delivery_match and method == "POST":
+            if query:
+                raise MaterialError(400, "Unexpected query")
+            delivery_record = body(env, maximum=stock.MAX_BODY)
+        stock_record = None
+        if stock_match and method == "POST":
+            if query:
+                raise MaterialError(400, "Unexpected query")
+            stock_record = body(env, maximum=stock.MAX_BODY)
         # Read task/material bodies before resolving identity: a logout,
         # rotation or expiry during the network read must deny with 401
         # before any authority check or write (same as dossier POST above).
@@ -391,6 +414,21 @@ class App:
                 return self.supply_api(db, identity, method, purchase_order_match, query,
                                        purchase_order_record, "orders",
                                        session_hash=self.token_hash(env))
+            elif stock_site_match:
+                self.require_account(env, identity)
+                return self.stock_api(db, identity, method, stock_site_match, query,
+                                      stock_site_record, "sites",
+                                      session_hash=self.token_hash(env))
+            elif delivery_match:
+                self.require_account(env, identity)
+                return self.stock_api(db, identity, method, delivery_match, query,
+                                      delivery_record, "deliveries",
+                                      session_hash=self.token_hash(env))
+            elif stock_match:
+                self.require_account(env, identity)
+                return self.stock_api(db, identity, method, stock_match, query,
+                                      stock_record, "stock",
+                                      session_hash=self.token_hash(env))
             elif dossier_match or file_match:
                 self.require_account(env, identity)
                 if file_match:
@@ -748,6 +786,42 @@ class App:
             anchor = UUID(bytes=self.cursor(binding, token=fields["after"][0], size=16))
         result = supply.read(db, scope, view=view, limit=limit, after=anchor,
                              session_hash=session_hash)
+        after = result["after"]
+        result["after"] = self.cursor(binding, anchor=after.bytes if after else None)
+        result.update(account_id=identity["id"], account_name=identity["display_name"])
+        return 200, result, []
+
+    def stock_api(self, db, identity, method, match, query, record, page, session_hash=None):
+        scope = Scope(uuid(match[1]), uuid(match[2]), identity["id"])
+        if record is not None:
+            action = record.get("action")
+            if page == "sites" and action != "site":
+                raise MaterialError(400, "Unknown stock site action")
+            if page == "deliveries" and action != "receipt":
+                raise MaterialError(400, "Unknown delivery action")
+            if page == "stock" and action not in ("issue", "transfer", "reverse"):
+                raise MaterialError(400, "Unknown stock action")
+            return 201, stock.change(db, scope, record, session_hash=session_hash), []
+        if method != "GET":
+            raise MaterialError(405, "Unsupported")
+        try:
+            fields = parse_qs(query, keep_blank_values=True, strict_parsing=True, max_num_fields=3)
+            size = fields.get("limit", ["50"])[0]
+            view = fields.get("view", ["balances" if page == "stock" else page])[0]
+            allowed = {"balances", "movements"} if page == "stock" else {page}
+            if (set(fields) - ({"limit", "after", "view"} if page == "stock" else {"limit", "after"})
+                    or view not in allowed or any(len(value) != 1 for value in fields.values())
+                    or not re.fullmatch(r"[0-9]{1,3}", size) or not 1 <= int(size) <= 100):
+                raise ValueError
+        except ValueError as error:
+            raise MaterialError(400, "Invalid stock page") from error
+        limit = int(size)
+        binding = f"stock/{scope.workspace}/{scope.project}/{scope.actor}/{view}/{limit}/"
+        anchor = None
+        if "after" in fields:
+            anchor = UUID(bytes=self.cursor(binding, token=fields["after"][0], size=16))
+        result = stock.read(db, scope, view=view, limit=limit, after=anchor,
+                            session_hash=session_hash)
         after = result["after"]
         result["after"] = self.cursor(binding, anchor=after.bytes if after else None)
         result.update(account_id=identity["id"], account_name=identity["display_name"])

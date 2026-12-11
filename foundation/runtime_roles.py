@@ -25,7 +25,9 @@ READ_TABLES = frozenset({"projects", "project_members", "material_requests", "ma
                          "agreements", "agreement_lines", "agreement_line_versions",
                          "counterparty_commands",
                          "supply_allowances", "supply_allowance_versions", "purchase_orders",
-                         "purchase_order_lines", "supply_commands"})
+                         "purchase_order_lines", "supply_commands",
+                         "stock_sites", "delivery_receipts", "delivery_receipt_lines",
+                         "stock_movements", "stock_balances", "stock_commands"})
 TABLES = READ_TABLES | {"workspaces", "accounts", "schema_migrations"}
 INSERT_COLUMNS = {
     "boq_work_items": ("workspace_id", "project_id", "id", "code", "unit"),
@@ -82,6 +84,18 @@ INSERT_COLUMNS = {
                              "unit_price_vnd", "created_by"),
     "supply_commands": ("workspace_id", "project_id", "actor_id", "command_key", "action",
                         "fingerprint", "result"),
+    "stock_sites": ("workspace_id", "project_id", "id", "code", "name", "created_by"),
+    "delivery_receipts": ("workspace_id", "project_id", "id", "purchase_order_id", "site_id",
+                          "code", "received_on", "created_by"),
+    "delivery_receipt_lines": ("workspace_id", "project_id", "receipt_id", "id", "position",
+                               "order_id", "order_line_id", "boq_version", "boq_item_id",
+                               "unit", "quantity", "created_by"),
+    "stock_movements": ("workspace_id", "project_id", "id", "kind", "direction", "quantity",
+                        "site_id", "boq_version", "boq_item_id", "unit", "receipt_line_id",
+                        "transfer_id", "reverses_movement_id", "reason", "occurred_on",
+                        "actor_id"),
+    "stock_commands": ("workspace_id", "project_id", "actor_id", "command_key", "action",
+                       "fingerprint", "result"),
     "project_tasks": ("workspace_id","project_id","id","assignee","title","scope","acceptance","due"),
     "task_events": ("workspace_id","project_id","task_id","version","actor","command_key","fingerprint","previous_status","status"),
     "material_requests": ("workspace_id", "project_id", "id", "author_id", "state", "version", "revision"),
@@ -102,6 +116,7 @@ UPDATE_COLUMNS = {"project_tasks": ("status","version"), "material_requests": ("
                   "quantity_measurements": ("state", "released_by", "released_at", "diary_approval_version"),
                   "purchase_orders": ("state", "version", "issued_by", "issued_at", "cancelled_by",
                                       "cancelled_at", "cancel_reason"),
+                  "purchase_order_lines": ("received_quantity",),
                   "sandbox_sessions": ("token_hash", "expires_at")}
 EXPECTED_COLUMNS = {
     "workspaces": ("id",),
@@ -192,6 +207,21 @@ EXPECTED_COLUMNS = {
                              "created_at"),
     "supply_commands": ("workspace_id", "project_id", "actor_id", "command_key", "action",
                         "fingerprint", "result", "created_at"),
+    "stock_sites": ("workspace_id", "project_id", "id", "code", "name", "created_by",
+                    "created_at"),
+    "delivery_receipts": ("workspace_id", "project_id", "id", "purchase_order_id", "site_id",
+                          "code", "received_on", "created_by", "created_at"),
+    "delivery_receipt_lines": ("workspace_id", "project_id", "receipt_id", "id", "position",
+                               "order_id", "order_line_id", "boq_version", "boq_item_id",
+                               "unit", "quantity", "created_by", "created_at"),
+    "stock_movements": ("workspace_id", "project_id", "id", "kind", "direction", "quantity",
+                        "site_id", "boq_version", "boq_item_id", "unit", "receipt_line_id",
+                        "transfer_id", "reverses_movement_id", "reason", "occurred_on",
+                        "actor_id", "created_at"),
+    "stock_balances": ("workspace_id", "project_id", "site_id", "boq_version", "boq_item_id",
+                       "unit", "opening_quantity", "movement_quantity", "closing_quantity"),
+    "stock_commands": ("workspace_id", "project_id", "actor_id", "command_key", "action",
+                       "fingerprint", "result", "created_at"),
     "schema_migrations": ("name", "sha256", "applied_at"),
 }
 TABLE_PRIVILEGES = ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER", "MAINTAIN")

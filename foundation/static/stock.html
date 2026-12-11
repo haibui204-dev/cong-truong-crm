@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Giao nhận &amp; Kho công trường · Công Trường CRM</title><link rel="stylesheet" href="/style.css">
+<script defer src="/stock.js"></script></head>
+<body class="supply"><header><strong>Công Trường CRM</strong><span class="tag">Môi trường giả lập</span></header><main>
+<div class="intro"><h1>Giao nhận &amp; Kho công trường</h1><a href="/">Chọn dự án / Đề xuất mua vật tư</a></div>
+<p id="notice" role="status" aria-live="polite" hidden></p>
+<section id="workspace" hidden>
+<div class="card toolbar"><strong id="context"></strong><span id="account"></span><button id="reload" type="button">Tải bản mới nhất</button></div>
+<p class="hint">Sổ kho là bút toán nối tiếp: nhập, xuất, luân chuyển và đảo bút toán đều tham chiếu chứng từ gốc. Mỗi dòng kho: tồn đầu + phát sinh = tồn cuối, không quy đổi đơn vị.</p>
+<div class="columns">
+<section class="card">
+  <h2>Tồn kho theo công trường</h2>
+  <ul id="balances" aria-label="Tồn kho theo công trường"></ul>
+  <button id="more-balances" type="button" hidden>Tải thêm công trường</button>
+  <form id="site-form">
+    <h3>Mở công trường / kho</h3>
+    <label>Mã kho<input id="site-code" required maxlength="32" pattern="[A-Z0-9][A-Z0-9._/-]{0,31}"></label>
+    <label>Tên kho<input id="site-name" required maxlength="150"></label>
+    <button class="primary" type="submit">Lưu kho</button>
+  </form>
+</section>
+<section class="card">
+  <h2>Giao nhận theo đơn mua</h2>
+  <p class="hint">Chỉ nhận hàng cho đơn đã phát hành; còn lại = đã đặt − đã nhận, không âm.</p>
+  <ul id="deliveries" aria-label="Danh sách giao nhận"></ul>
+  <button id="more-deliveries" type="button" hidden>Tải thêm giao nhận</button>
+  <form id="receipt-form">
+    <h3>Ghi nhận giao hàng (nhận một phần)</h3>
+    <label>Đơn mua<select id="receipt-order" required></select></label>
+    <label>Kho nhận<select id="receipt-site" required></select></label>
+    <label>Ngày nhận<input id="receipt-date" type="date" required></label>
+    <fieldset><legend>Số lượng nhận theo dòng đơn</legend><div id="receipt-lines"></div></fieldset>
+    <button class="primary" type="submit">Ghi nhận giao hàng</button>
+  </form>
+</section>
+<section class="card">
+  <h2>Xuất kho &amp; luân chuyển</h2>
+  <ul id="movements" aria-label="Sổ kho"></ul>
+  <button id="more-movements" type="button" hidden>Tải thêm bút toán</button>
+  <form id="issue-form">
+    <h3>Xuất kho</h3>
+    <label>Kho<select id="issue-site" required></select></label>
+    <label>Phiên bản BoQ<input id="issue-boq-version" required inputmode="numeric" pattern="[1-9][0-9]{0,9}"></label>
+    <label>Work item ID (BoQ)<input id="issue-boq-item" required maxlength="36"></label>
+    <label>Đơn vị<select id="issue-unit"><option>m</option><option>m2</option><option>m3</option><option>kg</option>
+      <option>t</option><option>cai</option><option>bo</option><option>cong</option><option>ls</option></select></label>
+    <label>Số lượng<input id="issue-quantity" required inputmode="decimal" pattern="(?:0\.[0-9]{1,3}|[1-9][0-9]{0,8}(?:\.[0-9]{1,3})?)"></label>
+    <label>Ngày<input id="issue-date" type="date" required></label>
+    <button class="primary" type="submit">Ghi xuất kho</button>
+  </form>
+  <form id="transfer-form">
+    <h3>Luân chuyển giữa công trường</h3>
+    <label>Từ kho<select id="transfer-from" required></select></label>
+    <label>Đến kho<select id="transfer-to" required></select></label>
+    <label>Phiên bản BoQ<input id="transfer-boq-version" required inputmode="numeric" pattern="[1-9][0-9]{0,9}"></label>
+    <label>Work item ID (BoQ)<input id="transfer-boq-item" required maxlength="36"></label>
+    <label>Đơn vị<select id="transfer-unit"><option>m</option><option>m2</option><option>m3</option><option>kg</option>
+      <option>t</option><option>cai</option><option>bo</option><option>cong</option><option>ls</option></select></label>
+    <label>Số lượng<input id="transfer-quantity" required inputmode="decimal" pattern="(?:0\.[0-9]{1,3}|[1-9][0-9]{0,8}(?:\.[0-9]{1,3})?)"></label>
+    <label>Ngày<input id="transfer-date" type="date" required></label>
+    <button class="primary" type="submit">Ghi luân chuyển</button>
+  </form>
+  <form id="reverse-form" hidden>
+    <h3>Đảo bút toán <span id="reverse-target"></span></h3>
+    <p>Đảo bút toán tham chiếu đúng bút toán gốc; có thể đảo một phần, không sửa hoặc xóa bút toán gốc.</p>
+    <label>Số lượng đảo<input id="reverse-quantity" required inputmode="decimal" pattern="(?:0\.[0-9]{1,3}|[1-9][0-9]{0,8}(?:\.[0-9]{1,3})?)"></label>
+    <label>Lý do<textarea id="reverse-reason" required maxlength="1000"></textarea></label>
+    <label>Ngày<input id="reverse-date" type="date" required></label>
+    <div class="row"><button class="primary" type="submit">Ghi đảo bút toán</button>
+      <button id="reverse-dismiss" type="button">Đóng</button></div>
+  </form>
+</section>
+</div>
+</section></main></body></html>

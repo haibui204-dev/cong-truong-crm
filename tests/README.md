@@ -19,18 +19,24 @@ python3 -B -m unittest discover -s tests -p test_postgres_processes.py -v
 python3 -B -m unittest discover -s tests -p test_postgres_dossiers.py -v
 python3 -B -m unittest discover -s tests -p test_postgres_project_files.py -v
 python3 -B -m unittest discover -s tests -p test_postgres_tasks.py -v
-python3 -m pytest -q tests/test_postgres_migrations.py tests/test_postgres_boq.py tests/test_postgres_schedule.py tests/test_postgres_diary.py tests/test_postgres_quantities.py tests/test_postgres_progress.py tests/test_postgres_counterparties.py tests/test_postgres_supply.py
+python3 -m pytest -q tests/test_postgres_migrations.py tests/test_postgres_boq.py tests/test_postgres_schedule.py tests/test_postgres_diary.py tests/test_postgres_quantities.py tests/test_postgres_progress.py tests/test_postgres_counterparties.py tests/test_postgres_supply.py tests/test_postgres_stock.py
 python3 -B -m unittest discover -s tests -p test_postgres_pool_503.py -v
 python3 -B -m unittest discover -s tests -p test_pilot_assets.py -v
 ```
 
-- `test_postgres_migrations.py`: chạy migration thật 001–013 trên schema sạch và
+- `test_postgres_migrations.py`: chạy migration thật 001–014 trên schema sạch và
   nâng cấp từ bộ Slice A 001–007, giữ nguyên hash các migration đã áp dụng.
 - `test_postgres_supply.py`: định mức vật tư theo dòng BoQ (định mức 5, đã thi
   công 6 → gắn cờ vượt định mức, không tự cắt; sửa định mức giữ lịch sử) và đơn
   mua của nhà cung cấp (phát hành đơn số lượng 10 hiển thị còn lại 10.000 trước
   khi nhận hàng, nhận 4 → còn 6, hủy đơn, replay khóa lệnh, 409 khi phiên bản
   cũ, từ chối truy cập chéo dự án và phân trang có cursor).
+- `test_postgres_stock.py`: giao nhận và kho công trường — đơn 10 nhận 6 + 4
+  (còn lại 0, chặn nhận vượt), xuất 7 rồi trả 2 → tồn cuối 5 đúng đơn vị; replay
+  biên nhận cùng khóa, 409 khi payload đổi; luân chuyển giữa hai kho giữ tổng dự
+  án, đảo một phần tham chiếu đúng bút toán gốc; bất biến `tồn đầu + phát sinh =
+  tồn cuối` theo từng kho, trigger chặn sửa lịch sử/sai số dư, từ chối truy cập
+  chéo dự án và phân trang cursor theo view.
 - `test_postgres_counterparties.py`: đối tác theo dự án (một nhà cung cấp và một
   nhà thầu phụ; cùng một tổ chức đổi vai trò ở dự án khác) và hợp đồng chủ đầu
   tư/giao khoán với dòng ghim đúng phiên bản BoQ, hạng mục và đơn vị; sửa dòng
