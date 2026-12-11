@@ -33,7 +33,9 @@ READ_TABLES = frozenset({"projects", "project_members", "material_requests", "ma
                          "certification_certificates", "certification_exceptions",
                          "certification_commands", "payment_claims", "claim_revisions",
                          "claim_certificate_links", "claim_decisions", "advances", "settlements",
-                         "settlement_advance_applications", "commercial_commands"})
+                         "settlement_advance_applications", "commercial_commands",
+                         "payables", "payment_evidence", "payable_allocations",
+                         "payable_adjustments"})
 TABLES = READ_TABLES | {"workspaces", "accounts", "schema_migrations"}
 INSERT_COLUMNS = {
     "boq_work_items": ("workspace_id", "project_id", "id", "code", "unit"),
@@ -140,6 +142,14 @@ INSERT_COLUMNS = {
                                         "advance_id", "amount_vnd", "actor_id"),
     "commercial_commands": ("workspace_id", "project_id", "actor_id", "command_key", "action",
                             "fingerprint", "result"),
+    "payables": ("workspace_id", "project_id", "id", "claim_id", "claim_revision", "party_type",
+                 "party_id", "amount_vnd", "recognized_by"),
+    "payment_evidence": ("workspace_id", "project_id", "id", "counterparty_id", "amount_vnd",
+                         "paid_on", "reference", "note", "verified_by"),
+    "payable_allocations": ("workspace_id", "project_id", "id", "evidence_id", "payable_id",
+                            "amount_vnd", "actor_id"),
+    "payable_adjustments": ("workspace_id", "project_id", "id", "payable_id", "delta_vnd",
+                            "reason", "actor_id"),
     "project_tasks": ("workspace_id","project_id","id","assignee","title","scope","acceptance","due"),
     "task_events": ("workspace_id","project_id","task_id","version","actor","command_key","fingerprint","previous_status","status"),
     "material_requests": ("workspace_id", "project_id", "id", "author_id", "state", "version", "revision"),
@@ -312,6 +322,14 @@ EXPECTED_COLUMNS = {
                                         "advance_id", "amount_vnd", "actor_id", "applied_at"),
     "commercial_commands": ("workspace_id", "project_id", "actor_id", "command_key", "action",
                             "fingerprint", "result", "created_at"),
+    "payables": ("workspace_id", "project_id", "id", "claim_id", "claim_revision", "party_type",
+                 "party_id", "amount_vnd", "recognized_by", "recognized_at"),
+    "payment_evidence": ("workspace_id", "project_id", "id", "counterparty_id", "amount_vnd",
+                         "paid_on", "reference", "note", "verified_by", "verified_at"),
+    "payable_allocations": ("workspace_id", "project_id", "id", "evidence_id", "payable_id",
+                            "amount_vnd", "actor_id", "allocated_at"),
+    "payable_adjustments": ("workspace_id", "project_id", "id", "payable_id", "delta_vnd",
+                            "reason", "actor_id", "adjusted_at"),
     "schema_migrations": ("name", "sha256", "applied_at"),
 }
 TABLE_PRIVILEGES = ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER", "MAINTAIN")

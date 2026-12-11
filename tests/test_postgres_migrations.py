@@ -24,7 +24,7 @@ SLICE_B = ("008_work_breakdown_boq.sql", "009_construction_schedule.sql",
 SLICE_C = ("011_installed_quantities.sql",)
 SLICE_D = ("012_counterparties_agreements.sql", "013_allowances_purchases.sql",
            "014_deliveries_stock.sql", "015_site_attendance.sql")
-SLICE_E = ("016_certification.sql", "017_claims_advances.sql")
+SLICE_E = ("016_certification.sql", "017_claims_advances.sql", "018_payables.sql")
 
 
 class MigrationProofTests(unittest.TestCase):
@@ -40,7 +40,7 @@ class MigrationProofTests(unittest.TestCase):
             self.assertEqual(sha256(path.read_bytes()).hexdigest(), row["sha256"],
                              row["name"])
 
-    def test_fresh_owned_schema_applies_001_through_017_and_reruns_idempotently(self):
+    def test_fresh_owned_schema_applies_001_through_018_and_reruns_idempotently(self):
         fixture = PostgresFixture(self)
         fixture.migrate()
         rows = self.ledger(fixture.owner)
@@ -69,6 +69,10 @@ class MigrationProofTests(unittest.TestCase):
             "SELECT count(*) AS n FROM payment_claims").fetchone()["n"])
         self.assertEqual(0, runtime.execute(
             "SELECT count(*) AS n FROM advances").fetchone()["n"])
+        self.assertEqual(0, runtime.execute(
+            "SELECT count(*) AS n FROM payables").fetchone()["n"])
+        self.assertEqual(0, runtime.execute(
+            "SELECT count(*) AS n FROM payment_evidence").fetchone()["n"])
         with self.assertRaises(errors.InsufficientPrivilege):
             runtime.execute("SELECT count(*) FROM schema_migrations").fetchone()
 
