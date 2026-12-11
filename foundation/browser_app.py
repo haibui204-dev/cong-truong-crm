@@ -19,7 +19,7 @@ except ImportError:  # pragma: no cover - pool package always present in slice
     PoolTimeout = TooManyRequests = psycopg.OperationalError
 
 from .material_requests import MaterialError, Scope, _membership, _session, command, list_requests
-from . import attendance, boq, budget, cashflow, certification, claims, counterparties, diary, dossiers, payables, progress, project_files, quantities, schedule, stock, supply, tasks
+from . import attendance, boq, budget, cashflow, certification, claims, counterparties, diary, dossiers, payables, portfolio, progress, project_files, quantities, reports, schedule, stock, supply, tasks
 from .runtime_roles import RuntimeRoleError, connect_runtime
 
 STATIC = Path(__file__).with_name("static")
@@ -49,6 +49,9 @@ SETTLEMENTS = r"/api/workspaces/([^/]+)/projects/([^/]+)/settlements"
 PAYABLES = r"/api/workspaces/([^/]+)/projects/([^/]+)/payables(?:/(commands/[^/]+|[0-9a-fA-F-]{36}))?"
 BUDGET = r"/api/workspaces/([^/]+)/projects/([^/]+)/budget(?:/(commands/[^/]+))?"
 CASHFLOW = r"/api/workspaces/([^/]+)/projects/([^/]+)/cashflow"
+REPORTS = r"/api/workspaces/([^/]+)/projects/([^/]+)/reports"
+PORTFOLIO = r"/api/workspaces/([^/]+)/portfolio"
+PORTFOLIO_ALERTS = r"/api/workspaces/([^/]+)/portfolio/alerts/([0-9a-f]{32})"
 DOSSIERS = r"/api/workspaces/([^/]+)/projects/([^/]+)/dossiers(?:/([^/]+))?"
 DOSSIER_FILES = r"/api/workspaces/([^/]+)/projects/([^/]+)/dossiers/([^/]+)/revisions/([^/]+)/files(?:/([^/]+))?"
 MESSAGES = {
@@ -166,6 +169,10 @@ class App:
                      "/budget.js":("budget.js","text/javascript"),
                      "/cashflow":("cashflow.html","text/html"),
                      "/cashflow.js":("cashflow.js","text/javascript"),
+                     "/portfolio":("portfolio.html","text/html"),
+                     "/portfolio.js":("portfolio.js","text/javascript"),
+                     "/reports":("reports.html","text/html"),
+                     "/reports.js":("reports.js","text/javascript"),
                      "/tasks":("tasks.html","text/html"), "/tasks.js":("tasks.js","text/javascript"),
                      "/dossiers":("dossiers.html","text/html"), "/dossiers.js":("dossiers.js","text/javascript"),
                      "/":("index.html","text/html"), "/app.js":("app.js","text/javascript"),
@@ -283,8 +290,11 @@ class App:
         payables_match = re.fullmatch(PAYABLES, path)
         budget_match = re.fullmatch(BUDGET, path)
         cashflow_match = re.fullmatch(CASHFLOW, path)
+        reports_match = re.fullmatch(REPORTS, path)
+        portfolio_match = re.fullmatch(PORTFOLIO, path)
+        portfolio_alert_match = re.fullmatch(PORTFOLIO_ALERTS, path)
         file_match = re.fullmatch(DOSSIER_FILES,path)
-        if query and path != "/api/projects" and not re.fullmatch(ROOT + r"(?:/[^/]+)?", path) and not re.fullmatch(TASKS,path) and not dossier_match and not boq_match and not diary_match and not quantity_match and not progress_match and not counterparty_match and not agreement_match and not allowance_match and not purchase_order_match and not stock_site_match and not delivery_match and not stock_match and not attendance_match and not certification_match and not claims_match and not advances_match and not settlements_match and not payables_match and not budget_match and not cashflow_match:
+        if query and path != "/api/projects" and not re.fullmatch(ROOT + r"(?:/[^/]+)?", path) and not re.fullmatch(TASKS,path) and not dossier_match and not boq_match and not diary_match and not quantity_match and not progress_match and not counterparty_match and not agreement_match and not allowance_match and not purchase_order_match and not stock_site_match and not delivery_match and not stock_match and not attendance_match and not certification_match and not claims_match and not advances_match and not settlements_match and not payables_match and not budget_match and not cashflow_match and not reports_match and not portfolio_match:
             raise MaterialError(400,"Unexpected query")
         dossier_record = None
         if dossier_match and method == "POST" and dossier_match[3] is None:
@@ -527,6 +537,15 @@ class App:
                 self.require_account(env, identity)
                 return self.cashflow_api(db, identity, method, cashflow_match, query,
                                          session_hash=self.token_hash(env))
+            elif reports_match:
+                self.require_account(env, identity)
+                return self.reports_api(db, identity, method, reports_match, query,
+                                        session_hash=self.token_hash(env))
+            elif portfolio_match or portfolio_alert_match:
+                self.require_account(env, identity)
+                return self.portfolio_api(db, identity, method,
+                                          portfolio_match or portfolio_alert_match,
+                                          query, session_hash=self.token_hash(env))
             elif dossier_match or file_match:
                 self.require_account(env, identity)
                 if file_match:
@@ -1078,6 +1097,51 @@ class App:
             raise MaterialError(400, "Invalid cash-flow period") from error
         result = cashflow.read(db, scope, date_from=fields["from"][0],
                                date_to=fields["to"][0], session_hash=session_hash)
+        result.update(account_id=identity["id"], account_name=identity["display_name"])
+        return 200, result, []
+
+    def reports_api(self, db, identity, method, match, query, session_hash=None):
+        if method != "GET":
+            raise MaterialError(405, "Unsupported")
+        scope = Scope(uuid(match[1]), uuid(match[2]), identity["id"])
+        try:
+            fields = parse_qs(query, keep_blank_values=True, strict_parsing=True,
+                              max_num_fields=3)
+            if (set(fields) - {"from", "to", "format"} or "from" not in fields
+                    or "to" not in fields
+                    or any(len(value) != 1 for value in fields.values())
+                    or fields.get("format", ["json"])[0] not in ("json", "csv")):
+                raise ValueError
+        except ValueError as error:
+            raise MaterialError(400, "Invalid report period") from error
+        result = reports.read(db, scope, date_from=fields["from"][0],
+                              date_to=fields["to"][0], session_hash=session_hash)
+        if fields.get("format", ["json"])[0] == "csv":
+            return 200, reports.csv_export(result), [
+                ("Content-Type", "text/csv; charset=utf-8"),
+                ("Content-Disposition", "attachment; filename=report.csv")]
+        result.update(account_id=identity["id"], account_name=identity["display_name"])
+        return 200, result, []
+
+    def portfolio_api(self, db, identity, method, match, query, session_hash=None):
+        if method != "GET":
+            raise MaterialError(405, "Unsupported")
+        try:
+            fields = parse_qs(query, keep_blank_values=True, strict_parsing=True,
+                              max_num_fields=1)
+            if set(fields) - {"as_of"} or any(len(value) != 1 for value in fields.values()):
+                raise ValueError
+        except ValueError as error:
+            raise MaterialError(400, "Invalid portfolio query") from error
+        as_of = fields.get("as_of", [None])[0]
+        workspace = uuid(match[1])
+        if match.lastindex == 2:
+            result = portfolio.alert(db, workspace, identity["id"], match[2], as_of=as_of,
+                                     session_hash=session_hash)
+            result.update(account_id=identity["id"], account_name=identity["display_name"])
+            return 200, result, []
+        result = portfolio.read(db, workspace, identity["id"], as_of=as_of,
+                                session_hash=session_hash)
         result.update(account_id=identity["id"], account_name=identity["display_name"])
         return 200, result, []
 

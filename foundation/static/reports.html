@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Báo cáo khối lượng &amp; Thanh toán · Công Trường CRM</title><link rel="stylesheet" href="/style.css">
+<script defer src="/reports.js"></script></head>
+<body class="reports"><header><strong>Công Trường CRM</strong><span class="tag">Môi trường giả lập</span></header><main>
+<div class="intro"><h1>Báo cáo khối lượng &amp; Thanh toán</h1><a href="/">Chọn dự án</a></div>
+<p id="notice" role="status" aria-live="polite" hidden></p>
+<section id="workspace" hidden>
+<div class="card toolbar"><strong id="context"></strong><span id="account"></span><button id="reload" type="button">Tải lại kỳ</button></div>
+<p class="hint">Khối lượng theo dòng BoQ và đơn vị tính, khối lượng nghiệm thu, số đề nghị thanh toán và số đã chi. Mỗi tổng bằng đúng tổng các dòng nguồn; xuất CSV trùng từng ô với JSON.</p>
+<div class="card row">
+  <label>Từ ngày<input id="from" type="date" required></label>
+  <label>Đến ngày<input id="to" type="date" required></label>
+  <button id="load" type="button">Xem kỳ</button>
+  <a id="csv" href="#" hidden>Tải CSV</a>
+</div>
+<section class="card"><h2>Tổng hợp kỳ</h2><p id="reports-totals" aria-live="polite"></p></section>
+<div class="columns">
+<section class="card"><h2>Khối lượng theo BoQ</h2><ul id="reports-quantities" aria-label="Khối lượng theo BoQ"></ul></section>
+<section class="card"><h2>Khối lượng nghiệm thu</h2><ul id="reports-acceptance" aria-label="Khối lượng nghiệm thu"></ul></section>
+</div>
+<div class="columns">
+<section class="card"><h2>Đề nghị thanh toán</h2><ul id="reports-claims" aria-label="Đề nghị thanh toán"></ul></section>
+<section class="card"><h2>Đã chi</h2><ul id="reports-payments" aria-label="Đã chi"></ul></section>
+</div>
+</section>
+</main></body></html>
