@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Công nợ phải trả · Công Trường CRM</title><link rel="stylesheet" href="/style.css">
+<script defer src="/payables.js"></script></head>
+<body class="payables"><header><strong>Công Trường CRM</strong><span class="tag">Môi trường giả lập</span></header><main>
+<div class="intro"><h1>Công nợ phải trả &amp; đối chiếu thanh toán</h1><a href="/">Chọn dự án</a></div>
+<p id="notice" role="status" aria-live="polite" hidden></p>
+<section id="workspace" hidden>
+<div class="card toolbar"><strong id="context"></strong><span id="account"></span><button id="reload" type="button">Tải bản mới nhất</button></div>
+<p class="hint">Duyệt đề nghị thanh toán chưa phải là ghi nhận công nợ. Ghi nhận công nợ là bước riêng, bất biến. Chứng từ thanh toán đã xác minh được ghi vào giá trị chưa phân bổ; chỉ phân bổ rõ ràng mới làm giảm số dư công nợ. Sửa sau thanh toán phải là điều chỉnh có lý do và người duyệt, không sửa lịch sử.</p>
+<div class="columns">
+<section class="card">
+  <h2>Công nợ phải trả</h2>
+  <ul id="payable-list" aria-label="Công nợ phải trả"></ul>
+</section>
+<section class="card">
+  <h2>Chứng từ thanh toán đã xác minh</h2>
+  <ul id="evidence-list" aria-label="Chứng từ thanh toán"></ul>
+</section>
+</div>
+<div class="columns">
+<section class="card">
+  <h2>Ghi nhận công nợ</h2>
+  <div class="row">
+    <label>Mã đề nghị thanh toán (UUID)<input id="recognize-claim" required maxlength="36"></label>
+    <label>Bản đề nghị<input id="recognize-revision" inputmode="numeric" value="1" required></label>
+    <button id="recognize" type="button">Ghi nhận công nợ</button>
+  </div>
+  <h2>Ghi chứng từ thanh toán</h2>
+  <div class="row">
+    <label>Mã đối tác<input id="evidence-party" required maxlength="36"></label>
+    <label>Số tiền (VND)<input id="evidence-amount" inputmode="numeric" required></label>
+  </div>
+  <div class="row">
+    <label>Ngày thanh toán<input id="evidence-date" type="date" required></label>
+    <label>Số chứng từ / giao dịch<input id="evidence-reference" required maxlength="200"></label>
+    <button id="record-evidence" type="button">Ghi chứng từ</button>
+  </div>
+</section>
+<section class="card">
+  <h2>Phân bổ thanh toán</h2>
+  <div class="row">
+    <label>Mã chứng từ<input id="allocate-evidence" required maxlength="36"></label>
+    <label>Mã công nợ<input id="allocate-payable" required maxlength="36"></label>
+    <label>Số tiền phân bổ (VND)<input id="allocate-amount" inputmode="numeric" required></label>
+    <button id="allocate" type="button">Phân bổ</button>
+  </div>
+  <h2>Điều chỉnh công nợ</h2>
+  <div class="row">
+    <label>Mã công nợ<input id="adjust-payable" required maxlength="36"></label>
+    <label>Chênh lệch (VND, có thể âm)<input id="adjust-delta" inputmode="numeric" required></label>
+    <label>Lý do điều chỉnh<input id="adjust-reason" required maxlength="1000"></label>
+    <button id="adjust" type="button">Ghi điều chỉnh</button>
+  </div>
+</section>
+</div>
+<section class="card">
+  <h2>Tra cứu công nợ</h2>
+  <div class="row">
+    <label>Mã công nợ (UUID)<input id="payable-id" required maxlength="36"></label>
+    <button id="load-payable" type="button">Xem công nợ</button>
+  </div>
+  <p id="payable-summary"></p>
+  <ul id="payable-allocations" aria-label="Phân bổ của công nợ"></ul>
+  <ul id="payable-adjustments" aria-label="Điều chỉnh của công nợ"></ul>
+</section>
+</section></main></body></html>
