@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Dòng tiền &amp; Công nợ phải thu · Công Trường CRM</title><link rel="stylesheet" href="/style.css">
+<script defer src="/cashflow.js"></script></head>
+<body class="cashflow"><header><strong>Công Trường CRM</strong><span class="tag">Môi trường giả lập</span></header><main>
+<div class="intro"><h1>Dòng tiền &amp; Công nợ phải thu</h1><a href="/">Chọn dự án</a></div>
+<p id="notice" role="status" aria-live="polite" hidden></p>
+<section id="workspace" hidden>
+<div class="card toolbar"><strong id="context"></strong><span id="account"></span><button id="reload" type="button">Tải lại kỳ</button></div>
+<p class="hint">Dự kiến gồm đề nghị thanh toán đã duyệt và đơn mua đã phát hành; thực tế gồm tạm ứng đã nhận và chứng từ thanh toán đã xác minh. Mỗi con số lấy từ dòng nguồn theo mã đối tác và ngày nghiệp vụ; tổng kỳ bằng đúng tổng các dòng.</p>
+<div class="card row">
+  <label>Từ ngày<input id="from" type="date" required></label>
+  <label>Đến ngày<input id="to" type="date" required></label>
+  <button id="load" type="button">Xem kỳ</button>
+</div>
+<section class="card"><h2>Tổng hợp kỳ</h2><p id="cashflow-totals" aria-live="polite"></p></section>
+<div class="columns">
+<section class="card"><h2>Theo đối tác</h2><ul id="cashflow-parties" aria-label="Dòng tiền theo đối tác"></ul></section>
+<section class="card"><h2>Dòng dự kiến</h2><ul id="cashflow-expected" aria-label="Dòng dự kiến"></ul><h2>Dòng thực tế</h2><ul id="cashflow-recorded" aria-label="Dòng thực tế"></ul></section>
+</div>
+</section>
+</main></body></html>

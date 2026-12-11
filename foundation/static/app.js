@@ -135,6 +135,8 @@ async function setProject(path) {
   $("open-stock").href = "/stock?project="+encodeURIComponent(path || "")+account;
   $("open-attendance").href = "/attendance?project="+encodeURIComponent(path || "")+account;
   $("open-payables").href = "/payables?project="+encodeURIComponent(path || "")+account;
+  $("open-budget").href = "/budget?project="+encodeURIComponent(path || "")+account;
+  $("open-cashflow").href = "/cashflow?project="+encodeURIComponent(path || "")+account;
   $("record-view").value = "all";
   display(null);
   $("records").replaceChildren();

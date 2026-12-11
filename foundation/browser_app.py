@@ -19,7 +19,7 @@ except ImportError:  # pragma: no cover - pool package always present in slice
     PoolTimeout = TooManyRequests = psycopg.OperationalError
 
 from .material_requests import MaterialError, Scope, _membership, _session, command, list_requests
-from . import attendance, boq, certification, claims, counterparties, diary, dossiers, payables, progress, project_files, quantities, schedule, stock, supply, tasks
+from . import attendance, boq, budget, cashflow, certification, claims, counterparties, diary, dossiers, payables, progress, project_files, quantities, schedule, stock, supply, tasks
 from .runtime_roles import RuntimeRoleError, connect_runtime
 
 STATIC = Path(__file__).with_name("static")
@@ -47,6 +47,8 @@ CLAIMS = r"/api/workspaces/([^/]+)/projects/([^/]+)/claims(?:/(commands/[^/]+|[0
 ADVANCES = r"/api/workspaces/([^/]+)/projects/([^/]+)/advances"
 SETTLEMENTS = r"/api/workspaces/([^/]+)/projects/([^/]+)/settlements"
 PAYABLES = r"/api/workspaces/([^/]+)/projects/([^/]+)/payables(?:/(commands/[^/]+|[0-9a-fA-F-]{36}))?"
+BUDGET = r"/api/workspaces/([^/]+)/projects/([^/]+)/budget(?:/(commands/[^/]+))?"
+CASHFLOW = r"/api/workspaces/([^/]+)/projects/([^/]+)/cashflow"
 DOSSIERS = r"/api/workspaces/([^/]+)/projects/([^/]+)/dossiers(?:/([^/]+))?"
 DOSSIER_FILES = r"/api/workspaces/([^/]+)/projects/([^/]+)/dossiers/([^/]+)/revisions/([^/]+)/files(?:/([^/]+))?"
 MESSAGES = {
@@ -160,6 +162,10 @@ class App:
                      "/claims.js":("claims.js","text/javascript"),
                      "/payables":("payables.html","text/html"),
                      "/payables.js":("payables.js","text/javascript"),
+                     "/budget":("budget.html","text/html"),
+                     "/budget.js":("budget.js","text/javascript"),
+                     "/cashflow":("cashflow.html","text/html"),
+                     "/cashflow.js":("cashflow.js","text/javascript"),
                      "/tasks":("tasks.html","text/html"), "/tasks.js":("tasks.js","text/javascript"),
                      "/dossiers":("dossiers.html","text/html"), "/dossiers.js":("dossiers.js","text/javascript"),
                      "/":("index.html","text/html"), "/app.js":("app.js","text/javascript"),
@@ -275,8 +281,10 @@ class App:
         advances_match = re.fullmatch(ADVANCES, path)
         settlements_match = re.fullmatch(SETTLEMENTS, path)
         payables_match = re.fullmatch(PAYABLES, path)
+        budget_match = re.fullmatch(BUDGET, path)
+        cashflow_match = re.fullmatch(CASHFLOW, path)
         file_match = re.fullmatch(DOSSIER_FILES,path)
-        if query and path != "/api/projects" and not re.fullmatch(ROOT + r"(?:/[^/]+)?", path) and not re.fullmatch(TASKS,path) and not dossier_match and not boq_match and not diary_match and not quantity_match and not progress_match and not counterparty_match and not agreement_match and not allowance_match and not purchase_order_match and not stock_site_match and not delivery_match and not stock_match and not attendance_match and not certification_match and not claims_match and not advances_match and not settlements_match and not payables_match:
+        if query and path != "/api/projects" and not re.fullmatch(ROOT + r"(?:/[^/]+)?", path) and not re.fullmatch(TASKS,path) and not dossier_match and not boq_match and not diary_match and not quantity_match and not progress_match and not counterparty_match and not agreement_match and not allowance_match and not purchase_order_match and not stock_site_match and not delivery_match and not stock_match and not attendance_match and not certification_match and not claims_match and not advances_match and not settlements_match and not payables_match and not budget_match and not cashflow_match:
             raise MaterialError(400,"Unexpected query")
         dossier_record = None
         if dossier_match and method == "POST" and dossier_match[3] is None:
@@ -369,6 +377,11 @@ class App:
             if query:
                 raise MaterialError(400, "Unexpected query")
             payables_record = body(env, maximum=payables.MAX_BODY)
+        budget_record = None
+        if budget_match and method == "POST":
+            if query:
+                raise MaterialError(400, "Unexpected query")
+            budget_record = body(env, maximum=budget.MAX_BODY)
         # Read task/material bodies before resolving identity: a logout,
         # rotation or expiry during the network read must deny with 401
         # before any authority check or write (same as dossier POST above).
@@ -506,6 +519,14 @@ class App:
                 self.require_account(env, identity)
                 return self.payables_api(db, identity, method, payables_match, query,
                                          payables_record, session_hash=self.token_hash(env))
+            elif budget_match:
+                self.require_account(env, identity)
+                return self.budget_api(db, identity, method, budget_match, query,
+                                       budget_record, session_hash=self.token_hash(env))
+            elif cashflow_match:
+                self.require_account(env, identity)
+                return self.cashflow_api(db, identity, method, cashflow_match, query,
+                                         session_hash=self.token_hash(env))
             elif dossier_match or file_match:
                 self.require_account(env, identity)
                 if file_match:
@@ -1020,6 +1041,43 @@ class App:
         result = payables.list_payables(
             db, scope, party_type=fields.get("party_type", [None])[0],
             party_id=fields.get("party_id", [None])[0], session_hash=session_hash)
+        result.update(account_id=identity["id"], account_name=identity["display_name"])
+        return 200, result, []
+
+    def budget_api(self, db, identity, method, match, query, record, session_hash=None):
+        scope = Scope(uuid(match[1]), uuid(match[2]), identity["id"])
+        if record is not None:
+            if match[3] is not None:
+                raise MaterialError(400, "Unexpected budget path")
+            return 201, budget.change(db, scope, record, session_hash=session_hash), []
+        if method != "GET":
+            raise MaterialError(405, "Unsupported")
+        route = match[3]
+        if route and route.startswith("commands/"):
+            if query:
+                raise MaterialError(400, "Unexpected query")
+            return 200, budget.command_status(db, scope, route.split("/")[1],
+                                              session_hash=session_hash), []
+        if query:
+            raise MaterialError(400, "Unexpected query")
+        result = budget.read(db, scope, session_hash=session_hash)
+        result.update(account_id=identity["id"], account_name=identity["display_name"])
+        return 200, result, []
+
+    def cashflow_api(self, db, identity, method, match, query, session_hash=None):
+        if method != "GET":
+            raise MaterialError(405, "Unsupported")
+        scope = Scope(uuid(match[1]), uuid(match[2]), identity["id"])
+        try:
+            fields = parse_qs(query, keep_blank_values=True, strict_parsing=True,
+                              max_num_fields=2)
+            if (set(fields) != {"from", "to"}
+                    or any(len(value) != 1 for value in fields.values())):
+                raise ValueError
+        except ValueError as error:
+            raise MaterialError(400, "Invalid cash-flow period") from error
+        result = cashflow.read(db, scope, date_from=fields["from"][0],
+                               date_to=fields["to"][0], session_hash=session_hash)
         result.update(account_id=identity["id"], account_name=identity["display_name"])
         return 200, result, []
 
