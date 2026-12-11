@@ -237,6 +237,7 @@ DECLARE
     parent_order uuid;
     line record;
     line_unit text;
+    updated_line uuid;
 BEGIN
     EXECUTE format($query$
         SELECT purchase_order_id FROM %1$I.delivery_receipts
@@ -274,9 +275,10 @@ BEGIN
         UPDATE %1$I.purchase_order_lines
         SET received_quantity = received_quantity + $5
         WHERE workspace_id=$1 AND project_id=$2 AND order_id=$3 AND id=$4
-    $query$, TG_TABLE_SCHEMA)
+        RETURNING id
+    $query$, TG_TABLE_SCHEMA) INTO updated_line
         USING NEW.workspace_id, NEW.project_id, NEW.order_id, NEW.order_line_id, NEW.quantity;
-    IF NOT FOUND THEN
+    IF updated_line IS NULL THEN
         RAISE EXCEPTION 'Receipt line could not raise the order received quantity'
             USING ERRCODE = '23514';
     END IF;

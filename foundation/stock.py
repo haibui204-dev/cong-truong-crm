@@ -196,6 +196,14 @@ def _available(db, project, site_id, version, item):
     return Decimal(row["closing"]) if row is not None else Decimal(0)
 
 
+def _lock_positions(db, scope, positions):
+    """Serialize balance withdrawals per site/pinned line without UPDATE on the ledger."""
+    for site_id, version, item in sorted(positions, key=str):
+        db.execute("""SELECT pg_advisory_xact_lock(hashtextextended(
+            current_schema() || '/stock-position/' || %s, 4711))""",
+                   (f"{scope.workspace}/{scope.project}/{site_id}/{version}/{item}",))
+
+
 def _create_site(db, scope, project, data, key, fingerprint):
     if db.execute("""SELECT 1 FROM stock_sites
             WHERE workspace_id=%s AND project_id=%s AND code=%s""",
@@ -292,6 +300,7 @@ def _issue(db, scope, project, data, key, fingerprint):
     if unit != data["unit"]:
         raise MaterialError(409, "Stock unit does not match the pinned BoQ line")
     site = _site(db, project, data["site_id"])
+    _lock_positions(db, scope, [(data["site_id"], data["boq_version"], data["boq_item_id"])])
     available = _available(db, project, data["site_id"], data["boq_version"],
                            data["boq_item_id"])
     if data["quantity"] > available:
@@ -315,6 +324,8 @@ def _transfer(db, scope, project, data, key, fingerprint):
         raise MaterialError(409, "Stock unit does not match the pinned BoQ line")
     source = _site(db, project, data["from_site_id"])
     target = _site(db, project, data["to_site_id"])
+    _lock_positions(db, scope, [(data["from_site_id"], data["boq_version"], data["boq_item_id"]),
+                                (data["to_site_id"], data["boq_version"], data["boq_item_id"])])
     available = _available(db, project, data["from_site_id"], data["boq_version"],
                            data["boq_item_id"])
     if data["quantity"] > available:
@@ -352,10 +363,15 @@ def _remaining(db, project, movement_id):
 
 
 def _reverse(db, scope, project, data, key, fingerprint):
+    # Serialize reversals of one movement; the ledger itself stays append-only and
+    # the runtime role has no UPDATE privilege, so no FOR UPDATE is possible.
+    db.execute("""SELECT pg_advisory_xact_lock(hashtextextended(
+        current_schema() || '/stock-reversal/' || %s, 4711))""",
+               (f"{scope.workspace}/{scope.project}/{data['movement_id']}",))
     original = db.execute("""SELECT id, kind, direction, quantity::text AS quantity, site_id,
             boq_version, boq_item_id, unit, transfer_id
         FROM stock_movements
-        WHERE workspace_id=%s AND project_id=%s AND id=%s FOR UPDATE""",
+        WHERE workspace_id=%s AND project_id=%s AND id=%s""",
                           (*project, data["movement_id"])).fetchone()
     if original is None:
         raise MaterialError(404, "Unknown stock movement")
@@ -367,10 +383,12 @@ def _reverse(db, scope, project, data, key, fingerprint):
                 boq_version, boq_item_id, unit, transfer_id
             FROM stock_movements
             WHERE workspace_id=%s AND project_id=%s AND transfer_id=%s
-            ORDER BY direction FOR UPDATE""",
+            ORDER BY direction""",
                           (*project, original["transfer_id"])).fetchall()
         if len(legs) != 2:
             raise MaterialError(409, "Transfer legs are incomplete")
+    _lock_positions(db, scope, [(leg["site_id"], leg["boq_version"], leg["boq_item_id"])
+                                for leg in legs])
     for leg in legs:
         remaining = Decimal(leg["quantity"]) - _remaining(db, project, leg["id"])
         if data["quantity"] > remaining:
