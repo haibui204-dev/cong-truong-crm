@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tiến độ thực tế · Công Trường CRM</title><link rel="stylesheet" href="/style.css"><script defer src="/progress.js"></script></head>
+<body class="progress"><header><strong>Công Trường CRM</strong><span class="tag">Môi trường giả lập</span></header><main>
+<div class="intro"><h1>Tiến độ thực tế</h1><a href="/">Chọn dự án / Đề xuất mua vật tư</a></div>
+<p id="notice" role="status" aria-live="polite" hidden></p><button id="retry-project" type="button" hidden>Tải lại dự án</button>
+<section id="workspace" hidden><div class="card toolbar"><strong id="context"></strong><span id="account"></span></div>
+<section class="card progress-card"><div class="row"><h2>Kế hoạch và thực tế theo hạng mục</h2><button id="reload" type="button">Tải bản mới nhất</button></div>
+<p id="summary"></p>
+<p class="hint">Khối lượng chỉ là % khối lượng BoQ line. Không có dữ liệu nghĩa là chưa có đo khối lượng đã duyệt — không phải 0% và không phải 100%.</p>
+<div id="items" role="list"></div>
+<section id="delays" aria-live="polite"><h3>Chậm tiến độ</h3><ul id="delay-list"></ul><p id="no-delay">Không có hạng mục chậm trong trang này.</p></section>
+<button id="more" type="button" hidden>Tải thêm hạng mục</button>
+<p id="empty" hidden>Chưa có kế hoạch tiến độ. Quản lý có thể lập kế hoạch gốc.</p></section>
+</section></main></body></html>

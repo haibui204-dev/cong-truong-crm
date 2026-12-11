@@ -15,6 +15,20 @@
 <form id="revision-picker"><label>Xem bản sửa<input id="revision" type="number" min="1" step="1" required></label><button type="submit">Xem bản</button></form>
 <div id="day-content"></div>
 <h3>Lịch sử xử lý</h3><ol id="history"></ol>
+<section id="quantities" hidden><h3>Khối lượng đã thi công</h3>
+<p class="hint">Khối lượng gắn với đúng bản nhật ký và dòng BoQ đã ghim; quản lý duyệt sau khi nhật ký được duyệt. Đơn vị không tự đổi.</p>
+<ul id="quantity-list" aria-label="Khối lượng đã thi công"></ul>
+<p id="quantity-total" class="hint"></p>
+<form id="quantity-form" hidden>
+<div class="diary-fields">
+<label>Khối lượng<input id="quantity-value" type="text" inputmode="decimal" required></label>
+<label>Đơn vị<input id="quantity-unit" type="text" readonly></label>
+<label>Tổ / đội<input id="quantity-crew" type="text" maxlength="100" required></label>
+<label>Vị trí<input id="quantity-location" type="text" maxlength="150" required></label>
+</div>
+<label>Minh chứng (mỗi dòng một tham chiếu)<textarea id="quantity-evidence" maxlength="1000"></textarea></label>
+<button id="quantity-record" class="primary" type="submit">Ghi khối lượng</button>
+</form></section>
 <section id="decision" class="recovery" hidden><h3 id="decision-title">Duyệt ngày</h3>
 <label id="decision-note-label">Ý kiến duyệt<textarea id="decision-note" maxlength="1000"></textarea></label>
 <div class="row"><button id="approve" class="primary" type="button">Duyệt ngày</button><button id="reopen" type="button">Mở lại để bổ sung</button></div></section>

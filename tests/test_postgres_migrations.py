@@ -1,8 +1,8 @@
-"""Real runner proofs for the Slice B migrations on disposable owned schemas.
+"""Real runner proofs for the Slice B/C migrations on disposable owned schemas.
 
-Proof A applies 001-010 to a fresh non-superuser-owned schema.
+Proof A applies 001-011 to a fresh non-superuser-owned schema.
 Proof B provisions the exact Slice A set 001-007 with its original ledger and
-then runs the Slice B runner against the same schema, applying only 008-010 and
+then runs the Slice B/C runner against the same schema, applying only 008-011 and
 leaving the 001-007 names and hashes byte-identical.
 """
 from hashlib import sha256
@@ -21,6 +21,7 @@ SLICE_A = ("001_material_requests.sql", "002_browser_sessions.sql",
            "007_project_files.sql")
 SLICE_B = ("008_work_breakdown_boq.sql", "009_construction_schedule.sql",
            "010_daily_diary.sql")
+SLICE_C = ("011_installed_quantities.sql",)
 
 
 class MigrationProofTests(unittest.TestCase):
@@ -36,11 +37,11 @@ class MigrationProofTests(unittest.TestCase):
             self.assertEqual(sha256(path.read_bytes()).hexdigest(), row["sha256"],
                              row["name"])
 
-    def test_fresh_owned_schema_applies_001_through_010_and_reruns_idempotently(self):
+    def test_fresh_owned_schema_applies_001_through_011_and_reruns_idempotently(self):
         fixture = PostgresFixture(self)
         fixture.migrate()
         rows = self.ledger(fixture.owner)
-        self.assertEqual(list(SLICE_A + SLICE_B), [row["name"] for row in rows])
+        self.assertEqual(list(SLICE_A + SLICE_B + SLICE_C), [row["name"] for row in rows])
         self.assert_hashes_match_files(rows)
         # Re-running the exact runner must not edit or duplicate the ledger.
         fixture.migrate()
@@ -53,7 +54,7 @@ class MigrationProofTests(unittest.TestCase):
         with self.assertRaises(errors.InsufficientPrivilege):
             runtime.execute("SELECT count(*) FROM schema_migrations").fetchone()
 
-    def test_slice_a_schema_applies_only_008_010_and_preserves_001_007_hashes(self):
+    def test_slice_a_schema_applies_only_008_011_and_preserves_001_007_hashes(self):
         fixture = PostgresFixture(self)
         with TemporaryDirectory(prefix="slice-a-migrations-") as directory:
             for path in sorted(MIGRATIONS.glob("[0-9][0-9][0-9]_*.sql")):
@@ -62,10 +63,10 @@ class MigrationProofTests(unittest.TestCase):
             fixture.migrate(Path(directory))
         before = self.ledger(fixture.owner)
         self.assertEqual(list(SLICE_A), [row["name"] for row in before])
-        # The real Slice B runner now runs against the same schema and ledger.
+        # The real Slice B/C runner now runs against the same schema and ledger.
         fixture.migrate()
         after = self.ledger(fixture.owner)
-        self.assertEqual(list(SLICE_A + SLICE_B), [row["name"] for row in after])
+        self.assertEqual(list(SLICE_A + SLICE_B + SLICE_C), [row["name"] for row in after])
         self.assertEqual(before, after[:len(before)])
         self.assert_hashes_match_files(after)
         fixture.migrate()
