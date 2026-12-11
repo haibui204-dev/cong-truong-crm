@@ -250,7 +250,7 @@ class RecoveryTests(unittest.TestCase):
                           "009_construction_schedule.sql", "010_daily_diary.sql",
                           "011_installed_quantities.sql", "012_counterparties_agreements.sql",
                           "013_allowances_purchases.sql", "014_deliveries_stock.sql",
-                          "015_site_attendance.sql"],
+                          "015_site_attendance.sql", "016_certification.sql"],
                          [row["name"] for row in migration_records])
         self.assertEqual([415_670_181, 415_670_183],
                          [row["estimate_vnd"] for row in before["material_revisions"]])

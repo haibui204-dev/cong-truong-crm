@@ -19,7 +19,7 @@ except ImportError:  # pragma: no cover - pool package always present in slice
     PoolTimeout = TooManyRequests = psycopg.OperationalError
 
 from .material_requests import MaterialError, Scope, _membership, _session, command, list_requests
-from . import attendance, boq, counterparties, diary, dossiers, progress, project_files, quantities, schedule, stock, supply, tasks
+from . import attendance, boq, certification, counterparties, diary, dossiers, progress, project_files, quantities, schedule, stock, supply, tasks
 from .runtime_roles import RuntimeRoleError, connect_runtime
 
 STATIC = Path(__file__).with_name("static")
@@ -42,6 +42,7 @@ STOCK_SITES = r"/api/workspaces/([^/]+)/projects/([^/]+)/stock-sites"
 DELIVERIES = r"/api/workspaces/([^/]+)/projects/([^/]+)/deliveries"
 STOCK = r"/api/workspaces/([^/]+)/projects/([^/]+)/stock"
 ATTENDANCE = r"/api/workspaces/([^/]+)/projects/([^/]+)/attendance"
+CERTIFICATIONS = r"/api/workspaces/([^/]+)/projects/([^/]+)/certifications(?:/(commands/[^/]+))?"
 DOSSIERS = r"/api/workspaces/([^/]+)/projects/([^/]+)/dossiers(?:/([^/]+))?"
 DOSSIER_FILES = r"/api/workspaces/([^/]+)/projects/([^/]+)/dossiers/([^/]+)/revisions/([^/]+)/files(?:/([^/]+))?"
 MESSAGES = {
@@ -149,6 +150,8 @@ class App:
                      "/stock.js":("stock.js","text/javascript"),
                      "/attendance":("attendance.html","text/html"),
                      "/attendance.js":("attendance.js","text/javascript"),
+                     "/certifications":("certifications.html","text/html"),
+                     "/certifications.js":("certifications.js","text/javascript"),
                      "/tasks":("tasks.html","text/html"), "/tasks.js":("tasks.js","text/javascript"),
                      "/dossiers":("dossiers.html","text/html"), "/dossiers.js":("dossiers.js","text/javascript"),
                      "/":("index.html","text/html"), "/app.js":("app.js","text/javascript"),
@@ -259,8 +262,9 @@ class App:
         delivery_match = re.fullmatch(DELIVERIES, path)
         stock_match = re.fullmatch(STOCK, path)
         attendance_match = re.fullmatch(ATTENDANCE, path)
+        certification_match = re.fullmatch(CERTIFICATIONS, path)
         file_match = re.fullmatch(DOSSIER_FILES,path)
-        if query and path != "/api/projects" and not re.fullmatch(ROOT + r"(?:/[^/]+)?", path) and not re.fullmatch(TASKS,path) and not dossier_match and not boq_match and not diary_match and not quantity_match and not progress_match and not counterparty_match and not agreement_match and not allowance_match and not purchase_order_match and not stock_site_match and not delivery_match and not stock_match and not attendance_match:
+        if query and path != "/api/projects" and not re.fullmatch(ROOT + r"(?:/[^/]+)?", path) and not re.fullmatch(TASKS,path) and not dossier_match and not boq_match and not diary_match and not quantity_match and not progress_match and not counterparty_match and not agreement_match and not allowance_match and not purchase_order_match and not stock_site_match and not delivery_match and not stock_match and not attendance_match and not certification_match:
             raise MaterialError(400,"Unexpected query")
         dossier_record = None
         if dossier_match and method == "POST" and dossier_match[3] is None:
@@ -328,6 +332,11 @@ class App:
             if query:
                 raise MaterialError(400, "Unexpected query")
             attendance_record = body(env, maximum=attendance.MAX_BODY)
+        certification_record = None
+        if certification_match and method == "POST":
+            if query:
+                raise MaterialError(400, "Unexpected query")
+            certification_record = body(env, maximum=certification.MAX_BODY)
         # Read task/material bodies before resolving identity: a logout,
         # rotation or expiry during the network read must deny with 401
         # before any authority check or write (same as dossier POST above).
@@ -443,6 +452,11 @@ class App:
                 return self.attendance_api(db, identity, method, attendance_match, query,
                                            attendance_record,
                                            session_hash=self.token_hash(env))
+            elif certification_match:
+                self.require_account(env, identity)
+                return self.certification_api(db, identity, method, certification_match, query,
+                                              certification_record,
+                                              session_hash=self.token_hash(env))
             elif dossier_match or file_match:
                 self.require_account(env, identity)
                 if file_match:
@@ -838,6 +852,32 @@ class App:
                             session_hash=session_hash)
         after = result["after"]
         result["after"] = self.cursor(binding, anchor=after.bytes if after else None)
+        result.update(account_id=identity["id"], account_name=identity["display_name"])
+        return 200, result, []
+
+    def certification_api(self, db, identity, method, match, query, record, session_hash=None):
+        scope = Scope(uuid(match[1]), uuid(match[2]), identity["id"])
+        if record is not None:
+            if match[3] is not None:
+                raise MaterialError(400, "Unexpected certification path")
+            return 201, certification.change(db, scope, record, session_hash=session_hash), []
+        if method != "GET":
+            raise MaterialError(405, "Unsupported")
+        route = match[3]
+        if route and route.startswith("commands/"):
+            if query:
+                raise MaterialError(400, "Unexpected query")
+            return 200, certification.command_status(db, scope, route.split("/")[1],
+                                                       session_hash=session_hash), []
+        try:
+            fields = parse_qs(query, keep_blank_values=True, strict_parsing=True, max_num_fields=1)
+            if (set(fields) != {"measurement_id"} or len(fields["measurement_id"]) != 1
+                    or not re.fullmatch(r"[0-9a-fA-F-]{36}", fields["measurement_id"][0])):
+                raise ValueError
+        except ValueError as error:
+            raise MaterialError(400, "Invalid certification page") from error
+        result = certification.read(db, scope, measurement_id=fields["measurement_id"][0],
+                                    session_hash=session_hash)
         result.update(account_id=identity["id"], account_name=identity["display_name"])
         return 200, result, []
 

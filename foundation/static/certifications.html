@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nghiệm thu khối lượng · Công Trường CRM</title><link rel="stylesheet" href="/style.css">
+<script defer src="/certifications.js"></script></head>
+<body class="certifications"><header><strong>Công Trường CRM</strong><span class="tag">Môi trường giả lập</span></header><main>
+<div class="intro"><h1>Nghiệm thu khối lượng (QS)</h1><a href="/">Chọn dự án</a></div>
+<p id="notice" role="status" aria-live="polite" hidden></p>
+<section id="workspace" hidden>
+<div class="card toolbar"><strong id="context"></strong><span id="account"></span><button id="reload" type="button">Tải bản mới nhất</button></div>
+<p class="hint">Sổ nghiệm thu tách khỏi khối lượng hiện trường: phân bổ giữ hạn mức theo từng bên (chủ đầu tư / nhà thầu phụ), chứng nhận là ảnh chụp bất biến. Khi bản đo được sửa và phát hành lại, cơ sở bị giữ cho đến khi QS ánh xạ lại; phần vượt giữ ở dạng ngoại lệ, không bao giờ âm hạn mức.</p>
+<div class="columns">
+<section class="card">
+  <h2>Tra cứu theo bản đo</h2>
+  <div class="row">
+    <label>Mã bản đo (UUID)<input id="measurement-id" required maxlength="36"></label>
+    <button id="load" type="button">Xem nghiệm thu</button>
+  </div>
+  <p id="summary"></p>
+</section>
+<section class="card">
+  <h2>Cơ sở hạn mức</h2>
+  <ul id="basis" aria-label="Cơ sở nghiệm thu"></ul>
+</section>
+</div>
+</section></main></body></html>
