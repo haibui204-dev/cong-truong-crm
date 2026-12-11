@@ -58,7 +58,7 @@ function preview(handle) {
           ? Promise.reject(new SyntaxError("invalid fixture JSON")) : outcome.data};
     }});
   vm.runInContext(source, ctx);
-  return {get,calls,advance:()=>ctx.recordAdvance(),settle:()=>ctx.recordSettlement(),
+  return {get,calls,generatedKeys:()=>keys,advance:()=>ctx.recordAdvance(),settle:()=>ctx.recordSettlement(),
     start:()=>documentEvents.get("DOMContentLoaded")(),
     click(name) {
       assert.match(html,new RegExp(`id="${name}"`));
@@ -330,4 +330,55 @@ test("initial definitive field rejection allows a corrected new command",async (
   await p.click("record-advance");
   assert.deepEqual(p.calls.filter(c=>c.method==="POST").map(c=>c.payload.key),["key-1","key-2"]);
   assert.match(p.get("notice").textContent,/Đã ghi tạm ứng/);
+});
+
+
+test("after auth loss and receipt 404, explicit retry outside the workspace submits only the original command",async ()=>{
+  for (const [button,retry,other,field,status] of [
+    ["record-advance","retry-advance","retry-settlement","advance-amount",401],
+    ["record-settlement","retry-settlement","retry-advance","settle-amount",403]
+  ]) {
+    let posts=0, receipts=0, authorized=true;
+    const p=preview((resource,method,payload)=>{
+      if (method==="POST") {
+        if (++posts===1) throw new Error("original POST never arrived");
+        if (!authorized) return {status,data:{message:"Chưa đủ quyền."}};
+        return savedReceipt(payload);
+      }
+      if (resource.startsWith("claims/commands/")) {
+        receipts++;
+        assert.equal(resource,"claims/commands/key-1");
+        return {status:authorized ? 404 : status,data:{message:"Chưa có biên nhận."}};
+      }
+      return 200;
+    });
+    await p.start();
+    assert.equal(p.get(retry).hidden,true);
+    await p.click(button);
+    assert.equal(p.get(retry).hidden,false);
+    assert.equal(p.get(other).hidden,true);
+    authorized=false;
+    await p.click(retry);
+    assert.equal(p.get("workspace").hidden,true);
+    assert.equal(p.get(retry).hidden,false);
+    await p.click("check-write");
+    assert.equal(p.get("workspace").hidden,true,"auth errors never reveal the workspace");
+    authorized=true;
+    await p.click("check-write");
+    assert.equal(receipts,2);
+    assert.equal(posts,2,"404 must not cause a new POST");
+    assert.equal(p.get("workspace").hidden,true,"a missing receipt alone must not reveal old details");
+    assert.equal(p.get(retry).hidden,false);
+    p.get(field).value="1500";
+    await p.click(retry);
+    const sent=p.calls.filter(c=>c.method==="POST").map(c=>c.payload);
+    assert.equal(p.generatedKeys(),1,"retry does not even allocate a replacement key");
+    assert.equal(sent.length,3);
+    assert.deepEqual(sent,[sent[0],sent[0],sent[0]]);
+    assert.equal(sent[0].amount_vnd,1000,"retry reuses the original data regardless of form edits");
+    assert.equal(p.get(field).value,"1500","an unsent later edit is not cleared");
+    assert.equal(p.get(retry).hidden,true);
+    assert.equal(p.get("workspace").hidden,false,"a confirmed write plus fresh authorized reads reveal the workspace");
+    assert.match(p.get("notice").textContent,/Đã ghi/);
+  }
 });

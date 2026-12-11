@@ -13,7 +13,7 @@ let accountId=null, busy=false;
 let claimsPage={filter:null, cursor:null, history:[], after:null, loaded:false, stale:false};
 const pendingWrites=new Map();
 const REJECTED_WRITE=[400,401,403,404,405,409,422];
-const PENDING_WRITE_NOTICE="Chưa xác nhận lệnh đã được ghi. Giữ nguyên nội dung và thử lại, hoặc bấm Kiểm tra kết quả ghi. Không tạo lệnh mới.";
+const PENDING_WRITE_NOTICE="Chưa xác nhận lệnh đã được ghi. Kiểm tra kết quả ghi hoặc gửi lại lệnh gốc trong thẻ này. Không tải lại trang hoặc tạo lệnh mới.";
 const money=value=>Number(value||0).toLocaleString("vi-VN");
 const LABEL={draft:"nháp", submitted:"đã gửi", returned:"bị trả lại", approved:"đã duyệt"};
 function notice(message="") { $("notice").textContent=message; $("notice").hidden=!message; }
@@ -44,6 +44,10 @@ function syncClaimControls() {
   $("claim-filter-clear").disabled=busy;
   $("check-write").hidden=pendingWrites.size===0;
   $("check-write").disabled=busy;
+  for (const [id,url] of [["retry-advance",advancesBase],["retry-settlement",settlementsBase]]) {
+    $(id).hidden=!pendingWrites.has(url);
+    $(id).disabled=busy;
+  }
 }
 async function run(fn) {
   if (busy) return;
@@ -228,13 +232,23 @@ async function saveWrite(url, payload, clearIds, success) {
   const pending=prior || {key:crypto.randomUUID(),fingerprint,payload,clearIds,success,
     inputs:[...formIds,...clearIds].map(id=>[id,$(id).value])};
   pendingWrites.set(url,pending);
+  await sendWrite(url,pending,Boolean(prior));
+}
+async function retryWrite(url) {
+  await run(async()=>{
+    const pending=pendingWrites.get(url);
+    if (pending) await sendWrite(url,pending,true);
+  });
+}
+async function sendWrite(url,pending,retrying) {
   try {
-    const result=await api(url,"POST",{...payload,key:pending.key});
-    if (!matchesWrite(result,payload)) throw new Error("Phản hồi ghi không hợp lệ.");
+    // Use the original command, not form fields that may have changed since the timeout.
+    const result=await api(url,"POST",{...pending.payload,key:pending.key});
+    if (!matchesWrite(result,pending.payload)) throw new Error("Phản hồi ghi không hợp lệ.");
   } catch (error) {
     // A subsequent rejection does not resolve an earlier lost response. In particular,
     // the server can reject authorization before checking any existing command receipt.
-    if (!prior && error.definitive) {
+    if (!retrying && error.definitive) {
       pendingWrites.delete(url);
       if ([401,403].includes(error.status)) hideIfAccessLost(error);
       notice(error.message);
@@ -242,7 +256,7 @@ async function saveWrite(url, payload, clearIds, success) {
     }
     if ([401,403].includes(error.status)) hideIfAccessLost(error);
     notice((error.status===401 || error.status===403
-      ? "Chưa đủ quyền kiểm tra. Khôi phục quyền rồi kiểm tra lại trong thẻ này. " : "")+PENDING_WRITE_NOTICE);
+      ? "Chưa đủ quyền kiểm tra. Khôi phục quyền rồi tiếp tục trong thẻ này. " : "")+PENDING_WRITE_NOTICE);
     return;
   }
   const message=finishWrite(url,pending);
@@ -281,6 +295,8 @@ document.addEventListener("DOMContentLoaded",()=>{
   $("load-claim").addEventListener("click",loadClaim);
   $("reload").addEventListener("click",loadAll);
   $("check-write").addEventListener("click",checkWrites);
+  $("retry-advance").addEventListener("click",()=>retryWrite(advancesBase));
+  $("retry-settlement").addEventListener("click",()=>retryWrite(settlementsBase));
   $("claims-filter").addEventListener("submit",applyClaimsFilter);
   $("claim-filter-clear").addEventListener("click",clearClaimsFilter);
   $("claim-prev").addEventListener("click",()=>stepClaims("prev"));
