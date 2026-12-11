@@ -24,9 +24,13 @@ from datetime import date
 from decimal import Decimal
 import csv
 from io import StringIO
+from pathlib import Path
+from urllib.request import urlopen
 from uuid import uuid4
 
 from test_postgres_budget import BudgetCashflowTests, boq_line, schedule_item
+
+BASE = Path(__file__).resolve().parent.parent / "foundation" / "static"
 
 
 class PortfolioReportsTests(BudgetCashflowTests):
@@ -302,6 +306,17 @@ class PortfolioReportsTests(BudgetCashflowTests):
         self.assertEqual("m3", sections["quantities"]["items"][0]["unit"])
         self.assertEqual(str(fixture["setup"]["item_id"]),
                          sections["quantities"]["items"][0]["work_item_id"])
+        print("S5-005 sums:", {
+            "alerts": after["counts"],
+            "quantities": sections["quantities"]["totals"],
+            "acceptance": sections["acceptance"]["totals"],
+            "claims": sections["claims"]["totals"],
+            "payments": sections["payments"]["totals"],
+            "stock_excess": stock["value_quantity"],
+            "delay_days": delay["value_days"],
+            "budget_actual_variance": (variance["budget_vnd"],
+                                       variance["actual_vnd"],
+                                       variance["variance_vnd"])})
 
         status, payload = self.report(manager, "2026-12-01", "2026-12-31", fmt="csv")
         self.assertEqual(200, status, payload)
@@ -366,6 +381,19 @@ class PortfolioReportsTests(BudgetCashflowTests):
         self.assertEqual([], foreign_report["sections"]["claims"]["items"])
         status, _ = self.http(manager, "GET", b_reports)
         self.assertEqual(404, status)
+
+    def test_portfolio_and_report_pages_are_served(self):
+        for asset, media, needle in (("/portfolio", "text/html", "Tổng quan danh mục"),
+                                     ("/portfolio.js", "text/javascript", "portfolioBase"),
+                                     ("/reports", "text/html", "Báo cáo khối lượng"),
+                                     ("/reports.js", "text/javascript", "reportsBase")):
+            with urlopen(self.primary + asset) as response:
+                self.assertEqual(media + "; charset=utf-8",
+                                 response.headers.get("Content-Type"))
+                self.assertIn(needle, response.read().decode("utf-8"))
+        index = (BASE / "index.html").read_text("utf-8")
+        self.assertIn("open-portfolio", index)
+        self.assertIn("open-reports", index)
 
     def test_invalid_queries_are_refused(self):
         manager = self.user(self.manager)
