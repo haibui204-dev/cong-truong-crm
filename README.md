@@ -1,8 +1,8 @@
-# Công Trường CRM (M0)
+# Công Trường CRM
 
 Bản thử CRM riêng cho quản lý xây dựng, tham khảo tài liệu công khai FastCons. Toàn bộ dữ liệu ban đầu là dữ liệu giả. Dự án độc lập với website Company59 và phiên theo dõi FastCons hiện tại.
 
-## Chạy thử
+## Chạy thử bản M0 (demo tĩnh)
 
 **Mở `site/index.html`** bằng Chrome hoặc Firefox trên máy tính. Không cần cài thư viện hay cung cấp khóa API. Nếu trình duyệt hạn chế lưu dữ liệu hoặc clipboard đối với tệp cục bộ, phục vụ thư mục `site` bằng máy chủ HTTP tĩnh trên địa chỉ loopback, rồi mở qua localhost. Bản Sites dùng địa chỉ riêng tư do chủ sở hữu kiểm soát.
 
@@ -24,6 +24,10 @@ Thử theo thứ tự:
 
 `foundation/` là bản pilot riêng trên PostgreSQL cho dữ liệu giả, tách khỏi bản M0 trong `site/`. Xem [thiết lập PostgreSQL](docs/postgres-setup.md), [Pilot 0.4](docs/pilot-0.4.md) và [Pilot 0.5](docs/pilot-0.5.md). Bản này cũng chỉ dùng dữ liệu giả và chưa phải hệ thống vận hành.
 
-## Không phải bản vận hành
+## Chưa dùng cho vận hành thật
 
-Nút đổi vai chỉ minh họa. Không có đăng nhập, phân quyền theo dự án trên máy chủ, đồng bộ, dữ liệu thật, upload chứng từ, sổ cái hay chuyển tiền. Không nhập dữ liệu thật. Bảo mật production, log/audit máy chủ, tệp riêng và khôi phục dữ liệu là điều kiện trước khi pilot. Qua được demo không đồng nghĩa đủ điều kiện triển khai ngoài công trường.
+- `site/`: demo tĩnh; nút đổi vai chỉ minh họa, không có đăng nhập hay phân quyền máy chủ.
+- `pilot/`: API SQLite chạy loopback để kiểm thử dữ liệu giả, không phục vụ tài nguyên tĩnh.
+- `foundation/`: pilot PostgreSQL có đăng nhập và phạm vi dự án trong sandbox; không phải hệ thống thanh toán hay môi trường production.
+
+Không nhập dữ liệu thật vào các bản thử. Xem [ma trận kiểm thử](tests/README.md) và [báo cáo rà soát hiện tại](docs/qa-review-2026-12-11.md) để biết phần nào đã kiểm chứng và phần nào còn thiếu.

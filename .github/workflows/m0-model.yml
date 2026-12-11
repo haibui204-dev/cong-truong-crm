@@ -1,0 +1,30 @@
+name: CRM M0 model and browser script syntax
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'site/**'
+      - 'foundation/static/**'
+      - 'tests/model.test.js'
+      - '.github/workflows/m0-model.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'site/**'
+      - 'foundation/static/**'
+      - 'tests/model.test.js'
+      - '.github/workflows/m0-model.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  model:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Run model tests and check browser script syntax
+        run: |
+          node --version
+          node --test tests/model.test.js
+          find site foundation/static -type f -name '*.js' -print0 | xargs -0 -r -n1 node --check
