@@ -19,7 +19,7 @@ except ImportError:  # pragma: no cover - pool package always present in slice
     PoolTimeout = TooManyRequests = psycopg.OperationalError
 
 from .material_requests import MaterialError, Scope, _membership, _session, command, list_requests
-from . import attendance, boq, certification, counterparties, diary, dossiers, progress, project_files, quantities, schedule, stock, supply, tasks
+from . import attendance, boq, certification, claims, counterparties, diary, dossiers, progress, project_files, quantities, schedule, stock, supply, tasks
 from .runtime_roles import RuntimeRoleError, connect_runtime
 
 STATIC = Path(__file__).with_name("static")
@@ -43,6 +43,9 @@ DELIVERIES = r"/api/workspaces/([^/]+)/projects/([^/]+)/deliveries"
 STOCK = r"/api/workspaces/([^/]+)/projects/([^/]+)/stock"
 ATTENDANCE = r"/api/workspaces/([^/]+)/projects/([^/]+)/attendance"
 CERTIFICATIONS = r"/api/workspaces/([^/]+)/projects/([^/]+)/certifications(?:/(commands/[^/]+))?"
+CLAIMS = r"/api/workspaces/([^/]+)/projects/([^/]+)/claims(?:/(commands/[^/]+|[0-9a-fA-F-]{36}))?"
+ADVANCES = r"/api/workspaces/([^/]+)/projects/([^/]+)/advances"
+SETTLEMENTS = r"/api/workspaces/([^/]+)/projects/([^/]+)/settlements"
 DOSSIERS = r"/api/workspaces/([^/]+)/projects/([^/]+)/dossiers(?:/([^/]+))?"
 DOSSIER_FILES = r"/api/workspaces/([^/]+)/projects/([^/]+)/dossiers/([^/]+)/revisions/([^/]+)/files(?:/([^/]+))?"
 MESSAGES = {
@@ -152,6 +155,8 @@ class App:
                      "/attendance.js":("attendance.js","text/javascript"),
                      "/certifications":("certifications.html","text/html"),
                      "/certifications.js":("certifications.js","text/javascript"),
+                     "/claims":("claims.html","text/html"),
+                     "/claims.js":("claims.js","text/javascript"),
                      "/tasks":("tasks.html","text/html"), "/tasks.js":("tasks.js","text/javascript"),
                      "/dossiers":("dossiers.html","text/html"), "/dossiers.js":("dossiers.js","text/javascript"),
                      "/":("index.html","text/html"), "/app.js":("app.js","text/javascript"),
@@ -263,8 +268,11 @@ class App:
         stock_match = re.fullmatch(STOCK, path)
         attendance_match = re.fullmatch(ATTENDANCE, path)
         certification_match = re.fullmatch(CERTIFICATIONS, path)
+        claims_match = re.fullmatch(CLAIMS, path)
+        advances_match = re.fullmatch(ADVANCES, path)
+        settlements_match = re.fullmatch(SETTLEMENTS, path)
         file_match = re.fullmatch(DOSSIER_FILES,path)
-        if query and path != "/api/projects" and not re.fullmatch(ROOT + r"(?:/[^/]+)?", path) and not re.fullmatch(TASKS,path) and not dossier_match and not boq_match and not diary_match and not quantity_match and not progress_match and not counterparty_match and not agreement_match and not allowance_match and not purchase_order_match and not stock_site_match and not delivery_match and not stock_match and not attendance_match and not certification_match:
+        if query and path != "/api/projects" and not re.fullmatch(ROOT + r"(?:/[^/]+)?", path) and not re.fullmatch(TASKS,path) and not dossier_match and not boq_match and not diary_match and not quantity_match and not progress_match and not counterparty_match and not agreement_match and not allowance_match and not purchase_order_match and not stock_site_match and not delivery_match and not stock_match and not attendance_match and not certification_match and not claims_match and not advances_match and not settlements_match:
             raise MaterialError(400,"Unexpected query")
         dossier_record = None
         if dossier_match and method == "POST" and dossier_match[3] is None:
@@ -337,6 +345,21 @@ class App:
             if query:
                 raise MaterialError(400, "Unexpected query")
             certification_record = body(env, maximum=certification.MAX_BODY)
+        claims_record = None
+        if claims_match and method == "POST":
+            if query:
+                raise MaterialError(400, "Unexpected query")
+            claims_record = body(env, maximum=claims.MAX_BODY)
+        advances_record = None
+        if advances_match and method == "POST":
+            if query:
+                raise MaterialError(400, "Unexpected query")
+            advances_record = body(env, maximum=claims.MAX_BODY)
+        settlements_record = None
+        if settlements_match and method == "POST":
+            if query:
+                raise MaterialError(400, "Unexpected query")
+            settlements_record = body(env, maximum=claims.MAX_BODY)
         # Read task/material bodies before resolving identity: a logout,
         # rotation or expiry during the network read must deny with 401
         # before any authority check or write (same as dossier POST above).
@@ -457,6 +480,19 @@ class App:
                 return self.certification_api(db, identity, method, certification_match, query,
                                               certification_record,
                                               session_hash=self.token_hash(env))
+            elif claims_match:
+                self.require_account(env, identity)
+                return self.claims_api(db, identity, method, claims_match, query, claims_record,
+                                       session_hash=self.token_hash(env))
+            elif advances_match:
+                self.require_account(env, identity)
+                return self.commercial_api(db, identity, method, "advance", advances_match, query,
+                                           advances_record, session_hash=self.token_hash(env))
+            elif settlements_match:
+                self.require_account(env, identity)
+                return self.commercial_api(db, identity, method, "settlement", settlements_match,
+                                           query, settlements_record,
+                                           session_hash=self.token_hash(env))
             elif dossier_match or file_match:
                 self.require_account(env, identity)
                 if file_match:
@@ -878,6 +914,65 @@ class App:
             raise MaterialError(400, "Invalid certification page") from error
         result = certification.read(db, scope, measurement_id=fields["measurement_id"][0],
                                     session_hash=session_hash)
+        result.update(account_id=identity["id"], account_name=identity["display_name"])
+        return 200, result, []
+
+    def claims_api(self, db, identity, method, match, query, record, session_hash=None):
+        scope = Scope(uuid(match[1]), uuid(match[2]), identity["id"])
+        if record is not None:
+            if match[3] is not None:
+                raise MaterialError(400, "Unexpected claim path")
+            return 201, claims.change(db, scope, record, session_hash=session_hash), []
+        if method != "GET":
+            raise MaterialError(405, "Unsupported")
+        route = match[3]
+        if route and route.startswith("commands/"):
+            if query:
+                raise MaterialError(400, "Unexpected query")
+            return 200, claims.command_status(db, scope, route.split("/")[1],
+                                              session_hash=session_hash), []
+        if route:
+            if query:
+                raise MaterialError(400, "Unexpected query")
+            result = claims.read(db, scope, route, session_hash=session_hash)
+            result.update(account_id=identity["id"], account_name=identity["display_name"])
+            return 200, result, []
+        try:
+            fields = parse_qs(query, keep_blank_values=True, strict_parsing=True,
+                              max_num_fields=2)
+            if fields and (set(fields) != {"party_type", "party_id"}
+                           or any(len(value) != 1 for value in fields.values())):
+                raise ValueError
+        except ValueError as error:
+            raise MaterialError(400, "Invalid claim page") from error
+        result = claims.list_claims(
+            db, scope, party_type=fields.get("party_type", [None])[0],
+            party_id=fields.get("party_id", [None])[0], session_hash=session_hash)
+        result.update(account_id=identity["id"], account_name=identity["display_name"])
+        return 200, result, []
+
+    def commercial_api(self, db, identity, method, kind, match, query, record, session_hash=None):
+        scope = Scope(uuid(match[1]), uuid(match[2]), identity["id"])
+        if record is not None:
+            if record.get("action") != kind:
+                raise MaterialError(400, "Unexpected commercial action")
+            return 201, claims.change(db, scope, record, session_hash=session_hash), []
+        if method != "GET":
+            raise MaterialError(405, "Unsupported")
+        try:
+            fields = parse_qs(query, keep_blank_values=True, strict_parsing=True,
+                              max_num_fields=1)
+            if fields and (set(fields) != {"counterparty_id"}
+                           or len(fields["counterparty_id"]) != 1
+                           or not re.fullmatch(r"[0-9a-fA-F-]{36}",
+                                               fields["counterparty_id"][0])):
+                raise ValueError
+        except ValueError as error:
+            raise MaterialError(400, "Invalid commercial page") from error
+        counterparty_id = fields.get("counterparty_id", [None])[0]
+        reader = claims.read_advances if kind == "advance" else claims.read_settlements
+        result = reader(db, scope, counterparty_id=counterparty_id,
+                        session_hash=session_hash)
         result.update(account_id=identity["id"], account_name=identity["display_name"])
         return 200, result, []
 
