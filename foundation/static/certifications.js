@@ -41,6 +41,10 @@ function basisCard(row) {
   for (const certificate of row.certificates || []) {
     li.append(el("p",`Chứng nhận ${certificate.id.slice(0,8)}…: ${certificate.quantity} ${certificate.uom} · ${certificate.decision} · phân bổ bản ${certificate.allocation_version} · đo bản ${certificate.measurement_version}`));
   }
+  for (const debit of row.debit_assignments || []) {
+    const where=debit.allocation_id ? `phân bổ ${debit.allocation_id.slice(0,8)}…` : "giữ chờ QS gán bản kế nhiệm";
+    li.append(el("p",`Nợ nghiệm thu ${debit.debit_id.slice(0,8)}…: ${debit.quantity} · ${where}`));
+  }
   for (const exception of row.exceptions || []) {
     li.append(el("p",`Ngoại lệ ${exception.state==="open"?"hiện tại":"đã xử lý"}: vượt ${exception.excess} (đã nghiệm thu ${exception.accepted_quantity} / phân bổ ${exception.eligible_quantity}) — QS cần xử lý, không tự điều chỉnh tiền.`));
   }
@@ -50,6 +54,10 @@ function render(result) {
   current=result;
   $("summary").textContent=`Bản đo ${result.measurement_id} · bản phát hành ${result.released_version} · ${result.released_quantity} ${result.uom}`;
   const list=$("basis"); list.replaceChildren();
+  for (const link of result.succession || []) {
+    const state=link.committed_at ? "đã chuyển giao" : "chờ phát hành bản kế nhiệm";
+    list.append(el("p",`Thay thế M1 ${link.predecessor_measurement_id.slice(0,8)}… → M2 ${link.successor_measurement_id.slice(0,8)}… · ${state}`));
+  }
   if (!result.basis.length) list.append(el("li","Chưa có phân bổ nào cho bản đo này."));
   for (const row of result.basis) list.append(basisCard(row));
 }
