@@ -1,0 +1,145 @@
+"""Prove the claims indexes append to the exact, populated Budget/Cashflow-first schema."""
+from pathlib import Path
+from shutil import copy
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+from urllib.parse import urlencode
+from uuid import uuid4
+
+from foundation.migrate import MIGRATIONS, apply
+from postgres_fixture import PostgresFixture
+import test_postgres_budget as budget_fixtures
+
+
+PAYABLES = "018_payables.sql"
+BUDGET = "019_budget_cashflow.sql"
+PAGINATION = "020_claim_list_indexes.sql"
+INDEXES = ("payment_claims_party_created", "payment_claims_project_created")
+
+
+def ledger(fixture):
+    return fixture.owner.execute(
+        "SELECT name,sha256,applied_at FROM schema_migrations ORDER BY name").fetchall()
+
+
+def through_019(test):
+    directory = Path(test.enterContext(TemporaryDirectory(prefix="crm-budget-first-")))
+    for path in MIGRATIONS.glob("[0-9][0-9][0-9]_*.sql"):
+        if int(path.name[:3]) <= 19:
+            copy(path, directory)
+    return directory
+
+
+def indexes(fixture):
+    rows = fixture.owner.execute("""SELECT c.relname, i.indisvalid, i.indisready
+        FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid
+        JOIN pg_namespace n ON n.oid=c.relnamespace
+        WHERE n.nspname=current_schema() AND c.relname=ANY(%s) ORDER BY c.relname""",
+        (list(INDEXES),)).fetchall()
+    return [(r["relname"],r["indisvalid"],r["indisready"]) for r in rows]
+
+
+def snapshot(fixture):
+    return {table: fixture.owner.execute(
+        f"SELECT to_jsonb(t) AS row FROM {table} t ORDER BY to_jsonb(t)").fetchall()
+        for table in ("payment_claims", "claim_revisions", "claim_decisions",
+                      "claim_certificate_links", "commercial_commands", "payables",
+                      "payment_evidence", "payable_allocations", "payable_adjustments",
+                      "budget_lines", "budget_line_versions", "purchase_orders",
+                      "purchase_order_lines")}
+
+
+def populated_019(test):
+    directory = through_019(test)
+    case = budget_fixtures.BudgetCashflowTests()
+    test.addCleanup(case.doCleanups)
+    # Exact owner filenames/bytes, not a 020 schema with indexes removed.
+    with patch("foundation.seed_browser.apply", side_effect=lambda db: apply(db, directory)):
+        case.setUp()
+    fixture = case.fixture
+    before = ledger(fixture)
+    test.assertEqual(19, len(before))
+    test.assertEqual([PAYABLES,BUDGET], [r["name"] for r in before[-2:]])
+    test.assertEqual([], indexes(fixture))
+    setup = case.finance_fixture()
+    caller = setup["manager"]
+    start, end = (d.isoformat() for d in case.period_of_fixture(setup))
+    evidence = case.evidence(caller, setup["party_id"], 10_000_000, "SYNTHETIC-KEYSET-20", start)
+    payable_id = setup["payable"]["payable_id"]
+    allocation = dict(action="allocate", key=str(uuid4()), evidence_id=evidence["evidence_id"],
+                      allocations=[dict(payable_id=payable_id, amount_vnd=10_000_000)])
+    status, receipt = case.http(caller, "POST", case.payables_path, allocation)
+    test.assertEqual(201, status, receipt)
+    for _ in range(53):
+        status, draft = case.http(caller, "POST", case.claims_path, dict(
+            action="create", key=str(uuid4()), party_type="owner", party_id=setup["party_id"],
+            amount_vnd=1, certificates=[dict(certificate_id=setup["certificate_id"],
+                                            amount_vnd=1)], note=None))
+        test.assertEqual(201, status, draft)
+    paths = (case.payables_path + "/" + payable_id, case.budget_path,
+             case.cashflow_path + "?" + urlencode({"from":start,"to":end}))
+    projections = [case.http(caller, "GET", url) for url in paths]
+    test.assertEqual([200,200,200], [s for s,_ in projections])
+    payable, budget, cashflow = (value for _,value in projections)
+    test.assertEqual(20_000_000, payable["remaining_vnd"])
+    # Preserve the owner's current report semantics, not business approval of those semantics.
+    test.assertEqual((100_000_000,55_000_000,45_000_000), tuple(
+        budget["totals"][k] for k in ("budget_vnd","actual_vnd","variance_vnd")))
+    test.assertEqual((55_000_000,10_000_000), tuple(
+        cashflow["totals"][k] for k in ("expected_vnd","recorded_vnd")))
+    rows = snapshot(fixture)
+    test.assertEqual((54,1,1,1), tuple(len(rows[k]) for k in (
+        "payment_claims","payable_allocations","budget_line_versions","purchase_orders")))
+    return case, caller, before, rows, paths, projections, allocation, receipt
+
+
+class PayablesKeysetUpgradeTests(unittest.TestCase):
+    def test_populated_budget_first_upgrade_preserves_books_and_projections(self):
+        case, caller, before, rows, paths, projections, allocation, receipt = populated_019(self)
+        fixture = case.fixture
+        fixture.migrate()
+        after = ledger(fixture)
+        self.assertEqual(before, after[:-1])  # Includes original filenames, hashes, timestamps.
+        self.assertEqual(PAGINATION, after[-1]["name"])
+        self.assertEqual([(name,True,True) for name in INDEXES], indexes(fixture))
+        self.assertEqual(rows, snapshot(fixture))
+        self.assertEqual(projections, [case.http(caller, "GET", url) for url in paths])
+        self.assertEqual((201,receipt), case.http(caller, "POST", case.payables_path, allocation))
+        self.assertEqual(rows, snapshot(fixture))
+
+        status, first = case.http(caller, "GET", case.claims_path)
+        self.assertEqual(200, status, first)
+        self.assertEqual(50, len(first["claims"]))
+        status, second = case.http(caller, "GET",
+            case.claims_path+"?"+urlencode({"after":first["after"]}))
+        self.assertEqual(200, status, second)
+        self.assertEqual(4, len(second["claims"]))
+        self.assertIsNone(second["after"])
+        actual = [row["claim_id"] for page in (first,second) for row in page["claims"]]
+        expected = fixture.owner.execute("SELECT id FROM payment_claims ORDER BY created_at,id").fetchall()
+        self.assertEqual([str(row["id"]) for row in expected], actual)
+
+        fixture.migrate()
+        self.assertEqual(after, ledger(fixture))
+        self.assertEqual(rows, snapshot(fixture))
+
+    def test_old_index_lineages_fail_closed_without_ledger_rewrites(self):
+        for version in (18,19):
+            with self.subTest(version=version):
+                fixture = PostgresFixture(self)
+                legacy = through_019(self)
+                (legacy/BUDGET).unlink()  # Modify temporary test inputs, never a real migration ledger.
+                if version==18:
+                    (legacy/PAYABLES).unlink()
+                name = f"{version:03}_claim_list_indexes.sql"
+                copy(MIGRATIONS/PAGINATION, legacy/name)
+                fixture.migrate(legacy)
+                before = ledger(fixture)
+                self.assertEqual(name, before[-1]["name"])
+                self.assertEqual([(i,True,True) for i in INDEXES], indexes(fixture))
+                with self.assertRaisesRegex(RuntimeError, "Unknown previously applied migration"):
+                    fixture.migrate()
+                self.assertEqual(before, ledger(fixture))
+                self.assertIsNone(fixture.owner.execute(
+                    "SELECT to_regclass('budget_lines') AS name").fetchone()["name"])

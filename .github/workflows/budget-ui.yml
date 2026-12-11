@@ -1,0 +1,26 @@
+name: CRM Budget UI regression
+on:
+  pull_request:
+    paths:
+      - 'foundation/static/budget.js'
+      - 'foundation/static/budget.html'
+      - 'tests/budget-ui.test.js'
+      - '.github/workflows/budget-ui.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'foundation/static/budget.js'
+      - 'foundation/static/budget.html'
+      - 'tests/budget-ui.test.js'
+      - '.github/workflows/budget-ui.yml'
+permissions:
+  contents: read
+jobs:
+  budget-ui:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - run: node --test tests/budget-ui.test.js
