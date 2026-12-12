@@ -382,7 +382,7 @@ def _allowance_rows(db, project, limit, after):
                                          = (rv.workspace_id, rv.project_id, rv.reverses_movement_id)
                                      WHERE rv.workspace_id=v.workspace_id AND rv.project_id=v.project_id
                                        AND rv.boq_version=v.boq_version AND rv.boq_item_id=v.boq_item_id
-                                       AND rv.unit=v.unit AND rv.kind='reversal' AND orig.kind='issue'), 0))::text
+                                       AND rv.unit=v.unit AND rv.kind='reversal' AND orig.kind='issue'), 0)))::text
                    AS stock_issued_quantity
         FROM supply_allowances a
         JOIN LATERAL (

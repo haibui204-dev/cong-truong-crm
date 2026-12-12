@@ -431,7 +431,7 @@ class BudgetCashflowTests(LoopbackProcessFixture, BrowserFixture):
                           client["expected_vnd"], client["recorded_vnd"],
                           client["net_position_vnd"]))
         supplier = parties[setup["supplier_id"]]
-        self.assertEqual((0, 25_000_000, -25_000_000, 0, 0, 0, 25_000_000,
+        self.assertEqual((0, 25_000_000, -25_000_000, 0, 0, 25_000_000,
                           25_000_000, 0, 0),
                          (supplier["expected_inflow_vnd"], supplier["expected_outflow_vnd"],
                           supplier["signed_expected_net_vnd"],
