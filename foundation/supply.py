@@ -2,9 +2,11 @@
 
 Row 13 keeps one material allowance per work item/BoQ line, expressed in the
 line's published unit with no conversion. Its limit is revisioned with a reason
-so previous terms stay readable; consumption is the released installed quantity
-of the exact pinned BoQ line (slice C) and the over-limit flag is computed on
-read, never clamped. Stock issues join the consumption later (S4-003).
+so previous terms stay readable; consumption is the effective installed quantity
+(shared selector: a committed successor replaces its predecessor) of the exact
+pinned BoQ line and the over-limit flag is computed on read, never clamped.
+Net stock issued on the same pin is exposed as a separate basis alongside
+installed consumption; the two are not added until Stores decides the basis.
 
 Row 14 keeps purchase orders issued to a project supplier against pinned BoQ
 lines, with ordered quantity, integer VND unit price and draft/issued/cancelled
@@ -20,6 +22,7 @@ from uuid import UUID, uuid4
 from psycopg.errors import UniqueViolation
 from psycopg.types.json import Jsonb
 
+from .effective_measurements import current_released
 from .material_requests import MaterialError, _membership, _session, _short
 from .tasks import identifier
 
@@ -358,7 +361,7 @@ def change(db, scope, record, session_hash=None):
 
 
 def _allowance_rows(db, project, limit, after):
-    rows = db.execute("""
+    rows = db.execute(f"""
         SELECT a.id AS allowance_id, v.version, v.supersedes_version, v.boq_version,
                v.boq_item_id, v.unit, v.limit_quantity::text AS limit_quantity, v.reason,
                v.created_at, COALESCE(c.display_name, 'Tài khoản cũ') AS actor,
@@ -366,8 +369,21 @@ def _allowance_rows(db, project, limit, after):
                (SELECT sum(q.quantity)::text FROM quantity_measurements q
                  WHERE q.workspace_id=v.workspace_id AND q.project_id=v.project_id
                    AND q.boq_version=v.boq_version AND q.boq_item_id=v.boq_item_id
-                   AND q.unit=v.unit AND q.direction='installed' AND q.state='released')
-                   AS installed_quantity
+                   AND q.unit=v.unit AND q.direction='installed'
+                   AND {current_released('q')})
+                   AS installed_quantity,
+               (SELECT (COALESCE((SELECT sum(m.quantity) FROM stock_movements m
+                                   WHERE m.workspace_id=v.workspace_id AND m.project_id=v.project_id
+                                     AND m.boq_version=v.boq_version AND m.boq_item_id=v.boq_item_id
+                                     AND m.unit=v.unit AND m.kind='issue'), 0)
+                        - COALESCE((SELECT sum(rv.quantity) FROM stock_movements rv
+                                      JOIN stock_movements orig
+                                        ON (orig.workspace_id, orig.project_id, orig.id)
+                                         = (rv.workspace_id, rv.project_id, rv.reverses_movement_id)
+                                     WHERE rv.workspace_id=v.workspace_id AND rv.project_id=v.project_id
+                                       AND rv.boq_version=v.boq_version AND rv.boq_item_id=v.boq_item_id
+                                       AND rv.unit=v.unit AND rv.kind='reversal' AND orig.kind='issue'), 0))::text
+                   AS stock_issued_quantity
         FROM supply_allowances a
         JOIN LATERAL (
             SELECT lv.* FROM supply_allowance_versions lv
@@ -403,9 +419,22 @@ def _allowance_rows(db, project, limit, after):
                      if row["installed_quantity"] is not None else Decimal(0))
         remaining = limit_quantity - installed
         row["limit_quantity"] = format(limit_quantity, ".3f")
+        stock_issued = (Decimal(row["stock_issued_quantity"])
+                        if row.get("stock_issued_quantity") is not None else Decimal(0))
+        # Bases are exposed separately and never silently conflated (A2):
+        # the allowance limit is judged on effective installed quantity only;
+        # net stock issued (issues minus reversals of issues, on the exact
+        # pinned line/unit) is reported alongside, NOT added in - whether
+        # Stores wants issued, installed or a consumption factor is an open
+        # Stores decision, so no combined figure is invented here.
+        # ``total_quantity`` is kept as a deprecated alias of the installed
+        # basis for existing consumers.
+        row["stock_issued_quantity"] = format(stock_issued, ".3f")
         row["consumption"] = {
+            "basis": "installed",
             "installed_quantity": format(installed, ".3f"),
-            "stock_issued_quantity": None,  # stock ledger arrives with S4-003
+            "stock_issued_quantity": format(stock_issued, ".3f"),
+            "stock_issued_basis": "net_issues_minus_issue_reversals",
             "total_quantity": format(installed, ".3f"),
         }
         row["remaining_quantity"] = format(remaining, ".3f")

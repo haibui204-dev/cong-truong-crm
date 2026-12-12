@@ -30,8 +30,8 @@ async function run(fn) {
 function allowanceRow(item) {
   const li=el("li","");
   li.append(el("strong",`${item.boq_code} — ${item.boq_name} · tối đa ${item.limit_quantity} ${item.unit} · v${item.version}`));
-  li.append(el("p",`Đã thi công ${item.consumption.installed_quantity} ${item.unit} · còn lại ${item.remaining_quantity} ${item.unit}`));
-  li.append(el("p",`Hạn mức đã dùng ${item.consumption.total_quantity} ${item.unit}`));
+  li.append(el("p",`Đã thi công (cơ sở định mức) ${item.consumption.installed_quantity} ${item.unit} · còn lại ${item.remaining_quantity} ${item.unit}`));
+  li.append(el("p",`Kho đã xuất ròng (cơ sở riêng, chưa cộng vào định mức) ${item.consumption.stock_issued_quantity ?? "chưa rõ"} ${item.unit}`));
   if (item.over_limit) li.append(el("p","⚠ Vượt định mức — đã gắn cờ, không tự cắt bớt."));
   else li.append(el("p","Trong định mức."));
   const history=el("ul","");

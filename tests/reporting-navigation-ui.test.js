@@ -41,13 +41,14 @@ function ui(file,{search="",time="2027-01-31T17:00:00.000Z",handle}={}) {
   return {ctx,get,calls};
 }
 function reports(call){
-  const record={items:[],totals:{quantity:"0.000",amount_vnd:0}};
+  const quantities={items:[],totals:{source_count:0,by_boq_version_unit:[]},by_boq_version_unit:[],by_work_item:[]};
+  const money={items:[],totals:{amount_vnd:0,recognized_vnd:0,verified_vnd:0,outstanding_vnd:0,unallocated_vnd:0,source_count:0,by_party:[]}};
   return [200,{account_id:account,date_from:call.query.from,date_to:call.query.to,
-    sections:{quantities:record,acceptance:record,claims:record,payments:record}}];
+    sections:{quantities,acceptance:quantities,claims:money,payments:money}}];
 }
 function portfolio(call) {
   return [200,{account_id:account,as_of:"2027-02-01",counts:{alerts:0,delay:0,stock_exception:0,cost_variance:0},
-    totals:{overdue_days:0,excess_quantity:0,budget_vnd:0,actual_vnd:0,variance_vnd:0},alerts:[],projects:[]}];
+    totals:{overdue_days:0,excess_by_unit:[],budget_vnd:0,recognized_cost_vnd:0,commitments_vnd:0,exposure_vnd:0,actual_vnd:0,variance_vnd:0,exposure_variance_vnd:0},alerts:[],projects:[]}];
 }
 const search=p=>"?"+new URLSearchParams({project:scope(p)+"materials",account});
 test("dashboard bound links start disabled, follow both project/workspace switches and clear on deselection/logout",async()=>{
@@ -103,6 +104,31 @@ test("Reports defaults use Vietnam civil month and day at UTC month/year/leap bo
     assert.deepEqual(p.calls,[{pathname:scope(fixtures[1])+"reports",query:{from,to},account,method:"GET"}]);
     assert.equal(p.get("csv").href,scope(fixtures[1])+"reports?from="+from+"&to="+to+"&format=csv");
   }
+});
+test("Reports keeps two units and two parties apart in the totals line (no 7.000 combined total)",async()=>{
+  const owner="11111111-1111-4111-8111-111111111111", sub="22222222-2222-4222-8222-222222222222";
+  const qItem=(unit,qty,extra={})=>Object.assign({key:"k-"+unit,work_item_id:owner,boq_version:1,unit,quantity:qty,amount_vnd:null,source_count:1,party_type:null,party_id:null},extra);
+  const p=ui("reports.js",{search:search(fixtures[0]),handle:c=>[200,{
+    account_id:account,date_from:c.query.from,date_to:c.query.to,effective_at:"2026-12-31T17:00:00.000Z",export_version:"reports-v2",
+    sections:{
+      quantities:{items:[qItem("m3","4.000"),qItem("kg","3.000")],
+        totals:{source_count:2,by_boq_version_unit:[{boq_version:1,unit:"m3",quantity:"4.000",source_count:1},{boq_version:1,unit:"kg",quantity:"3.000",source_count:1}]}},
+      acceptance:{items:[qItem("m3","4.000",{party_type:"owner",party_id:owner,agreement_id:owner,contract_version:1,direction:"installed"}),
+                        qItem("kg","3.000",{party_type:"subcontract",party_id:sub,agreement_id:sub,contract_version:1,direction:"installed"})],
+        totals:{source_count:2,by_boq_version_unit:[{boq_version:1,unit:"m3",quantity:"4.000",source_count:1},{boq_version:1,unit:"kg",quantity:"3.000",source_count:1}]}},
+      claims:{items:[{key:owner,amount_vnd:4000000,recognized_vnd:4000000,outstanding_vnd:4000000,party_type:"owner",party_id:owner,source_count:1}],
+        totals:{recognized_vnd:4000000,amount_vnd:4000000,outstanding_vnd:4000000,source_count:1,by_party:[]}},
+      payments:{items:[],totals:{verified_vnd:1000000,amount_vnd:1000000,unallocated_vnd:1000000,source_count:1,by_party:[]}}
+    }}]});
+  await wait();
+  const totals=p.get("reports-totals").textContent;
+  assert.match(totals,/4[.,]000 m3/); assert.match(totals,/3[.,]000 kg/);
+  assert.doesNotMatch(totals,/7[.,]000|11[.,]000/);
+  assert.match(totals,/đã ghi nhận 4\.000\.000 VND/);
+  assert.match(totals,/đã xác minh chi 1\.000\.000 VND/);
+  const acceptanceText=p.get("reports-acceptance").children.map(n=>n.textContent).join(" | ");
+  assert.match(acceptanceText,/owner/); assert.match(acceptanceText,/subcontract/);
+  assert.match(acceptanceText,/v1/);
 });
 test("Portfolio uses selected workspace (not one project or unsupported API query) and binds account on the first read",async()=>{
   for(const chosen of fixtures){

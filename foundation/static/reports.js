@@ -26,10 +26,21 @@ async function run(fn) {
   } finally { busy=false; }
 }
 function quantityRows(rows) {
-  return rows.map(row => el("li",`BoQ v${row.boq_version} · ${row.work_item_id.slice(0,8)}… · ${row.unit} · ${quantity(row.quantity)} (${row.source_count} dòng nguồn)`));
+  return rows.map(row => el("li",`BoQ v${row.boq_version} · ${row.work_item_id.slice(0,8)}… · ${row.unit} · ${quantity(row.quantity)} (${row.source_count} dòng nguồn)` +
+    (row.party_type ? ` · ${row.party_type} ${(row.party_id||"").slice(0,8)}… · hợp đồng ${row.agreement_id ? row.agreement_id.slice(0,8)+"…" : ""} v${row.contract_version ?? ""}` : "")));
 }
 function amountRows(rows,label) {
-  return rows.map(row => el("li",`${row.paid_on ? row.paid_on + " · " : ""}${label} ${row.key.slice(0,8)}… · ${money(row.amount_vnd)} VND`));
+  return rows.map(row => el("li",`${row.paid_on ? row.paid_on + " · " : ""}${label} ${row.key.slice(0,8)}… · ${money(row.amount_vnd)} VND` +
+    (row.party_type ? ` · ${row.party_type} ${(row.party_id||"").slice(0,8)}…` : "") +
+    (row.outstanding_vnd!==undefined ? ` · còn nợ ${money(row.outstanding_vnd)} VND` : "") +
+    (row.unallocated_vnd!==undefined ? ` · chưa phân bổ ${money(row.unallocated_vnd)} VND` : "")));
+}
+function quantityGroups(section) {
+  const groups=section.totals?.by_boq_version_unit || section.by_boq_version_unit;
+  if (Array.isArray(groups)) return groups.length
+    ? groups.map(g=>`BoQ v${g.boq_version} ${quantity(g.quantity)} ${g.unit}`).join(" · ")
+    : "không có";
+  return section.totals?.quantity!==undefined ? `${quantity(section.totals.quantity)} (gộp không theo đơn vị)` : "không có";
 }
 function fill(id,rows,empty) {
   const list=$(id); list.replaceChildren();
@@ -41,8 +52,12 @@ function render(result) {
   $("context").textContent=`Báo cáo ${result.date_from} → ${result.date_to}`;
   $("account").textContent=result.account_name || "";
   $("reports-totals").textContent =
-    `Khối lượng ${quantity(sections.quantities.totals.quantity)} · nghiệm thu ${quantity(sections.acceptance.totals.quantity)} · ` +
-    `đề nghị ${money(sections.claims.totals.amount_vnd)} VND · đã chi ${money(sections.payments.totals.amount_vnd)} VND.`;
+    `Khối lượng theo đơn vị: ${quantityGroups(sections.quantities)} · ` +
+    `nghiệm thu theo đơn vị: ${quantityGroups(sections.acceptance)} · ` +
+    `đã ghi nhận ${money(sections.claims.totals.recognized_vnd ?? sections.claims.totals.amount_vnd)} VND ` +
+    `(còn nợ ${money(sections.claims.totals.outstanding_vnd ?? sections.claims.totals.recognized_vnd ?? sections.claims.totals.amount_vnd)} VND) · ` +
+    `đã xác minh chi ${money(sections.payments.totals.verified_vnd ?? sections.payments.totals.amount_vnd)} VND.` +
+    (result.effective_at ? ` Hiệu lực đến ${result.effective_at}.` : "");
   fill("reports-quantities", quantityRows(sections.quantities.items), "Không có khối lượng trong kỳ.");
   fill("reports-acceptance", quantityRows(sections.acceptance.items), "Không có nghiệm thu trong kỳ.");
   fill("reports-claims", amountRows(sections.claims.items,"đề nghị"), "Không có đề nghị thanh toán trong kỳ.");
