@@ -1,10 +1,11 @@
 """HTTP/browser integration across two independent WSGI listeners and one PostgreSQL."""
 from contextlib import ExitStack, contextmanager
+from http.client import HTTPConnection
 from http.cookiejar import CookieJar
 import json
 from pathlib import Path
 from secrets import token_bytes, token_urlsafe
-from threading import Thread
+from threading import Event, Thread
 import unittest
 from urllib.error import HTTPError
 from urllib.request import HTTPCookieProcessor, Request, build_opener
@@ -20,6 +21,131 @@ from foundation.seed_browser import seed
 from postgres_fixture import PostgresFixture, historical_material, historical_snapshot
 
 VIEWPORTS = ({"width":1440,"height":900},{"width":390,"height":844})
+
+
+class _FixtureListener:
+    """One Waitress instance with a private socket map and bounded teardown."""
+
+    def __init__(self, app):
+        self.sockets = {}
+        self.server = create_server(app, host="127.0.0.1", port=0, threads=4,
+                                    map=self.sockets)
+        app.host = f"127.0.0.1:{self.server.effective_port}"
+        app.origin = "http://" + app.host
+        self.failure = None
+        self.closed = False
+        self.worker = Thread(target=self._run, daemon=True)
+
+    def _run(self):
+        try:
+            self.server.run()
+        except BaseException as error:
+            # Unittest otherwise only prints a background traceback and can pass.
+            self.failure = error
+
+    def stop(self):
+        if self.closed:
+            return
+        self.server.task_dispatcher.shutdown()
+        if self.worker.is_alive():
+            # Waitress executes the callback on the polling thread. Empty only
+            # this listener's map to end its loop, without invalidating any fd
+            # that select() may still be using. Keep-alive sockets are still
+            # owned by active_channels and are closed after the thread exits.
+            self.server.trigger.pull_trigger(self.sockets.clear)
+        self.worker.join(3)
+        if self.worker.is_alive():
+            raise AssertionError("Waitress listener did not stop")
+        try:
+            for channel in tuple(self.server.active_channels.values()):
+                channel.handle_close()
+        finally:
+            self.server.close()
+            self.closed = True
+        if self.failure is not None:
+            raise self.failure
+        if self.server.task_dispatcher.threads:
+            raise AssertionError("Waitress task threads did not stop")
+
+
+class FixtureListenerTests(unittest.TestCase):
+    def listener(self):
+        def respond(environ, start_response):
+            start_response("200 OK", [("Content-Length", "2")])
+            return [b"ok"]
+
+        listener = _FixtureListener(respond)
+        self.addCleanup(listener.stop)
+        return listener
+
+    def assert_stopped(self, listener):
+        listener.stop()
+        listener.stop()
+        self.assertFalse(listener.worker.is_alive())
+        self.assertFalse(listener.server.task_dispatcher.threads)
+        self.assertFalse(listener.server.active_channels)
+        self.assertFalse(listener.sockets)
+        self.assertIsNone(listener.server.socket)
+
+    def test_idle_listener_stops_independently(self):
+        first, second = self.listener(), self.listener()
+        first.worker.start()
+        second.worker.start()
+        self.assert_stopped(first)
+        self.assertTrue(second.worker.is_alive())
+        self.assert_stopped(second)
+
+    def test_stop_during_poll_keeps_descriptors_valid(self):
+        # Park Waitress while it assembles the descriptor list. A close
+        # from the caller here would leave select() with invalid fds.
+        listener = self.listener()
+        polling, resume = Event(), Event()
+        readable = listener.server.readable
+        wake = listener.server.trigger.pull_trigger
+
+        def before_select():
+            result = readable()
+            polling.set()
+            if not resume.wait(5):
+                raise AssertionError("Waitress was not woken during stop")
+            return result
+
+        def release(thunk=None):
+            wake(thunk)
+            resume.set()
+
+        listener.server.readable = before_select
+        listener.server.trigger.pull_trigger = release
+        listener.worker.start()
+        self.assertTrue(polling.wait(5))
+        self.assert_stopped(listener)
+
+    def test_keep_alive_connection_does_not_outlive_listener(self):
+        listener = self.listener()
+        listener.worker.start()
+        client = HTTPConnection("127.0.0.1", int(listener.server.effective_port), timeout=5)
+        self.addCleanup(client.close)
+        client.connect()
+        connection = client.sock
+        for _ in range(2):
+            client.request("GET", "/")
+            with client.getresponse() as response:
+                self.assertEqual(200, response.status)
+                self.assertEqual(b"ok", response.read())
+                self.assertIs(connection, client.sock)
+        self.assert_stopped(listener)
+        self.assertEqual(b"", connection.recv(1))
+
+    def test_listener_error_fails_cleanup(self):
+        def fail():
+            raise RuntimeError("fixture listener failed")
+
+        listener = self.listener()
+        listener.server.run = fail
+        listener.worker.start()
+        with self.assertRaisesRegex(RuntimeError, "fixture listener failed"):
+            listener.stop()
+        self.assert_stopped(listener)
 
 
 class BrowserFixture(unittest.TestCase):
@@ -44,19 +170,10 @@ class BrowserFixture(unittest.TestCase):
         return {}
 
     def start(self, app):
-        server = create_server(app, host="127.0.0.1",port=0,threads=4)
-        app.host = f"127.0.0.1:{server.effective_port}"
-        app.origin = "http://"+app.host
-        worker=Thread(target=server.run,daemon=True)
-        worker.start()
-        self.stack.callback(self.stop,server,worker)
+        listener = _FixtureListener(app)
+        listener.worker.start()
+        self.stack.callback(listener.stop)
         return app.origin
-
-    @staticmethod
-    def stop(server,worker):
-        server.task_dispatcher.shutdown()
-        server.close()
-        worker.join(3)
 
     def http(self, client, method, path, data=None, *, base=None, origin=None, headers=None):
         base=base or self.primary
