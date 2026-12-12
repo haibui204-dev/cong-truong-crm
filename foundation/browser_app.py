@@ -124,6 +124,7 @@ def json_default(value):
 
 class App:
     _claims_pilot = None
+    _payables_api_only = False
 
     def __init__(self, dsn, schema, origin, cursor_key, *, object_store=None):
         if not re.fullmatch(r"crm_(?:sandbox|test)_[a-z0-9_]{1,40}", schema):
@@ -182,7 +183,8 @@ class App:
                      "/dossiers":("dossiers.html","text/html"), "/dossiers.js":("dossiers.js","text/javascript"),
                      "/":("index.html","text/html"), "/app.js":("app.js","text/javascript"),
                      "/style.css":("style.css","text/css")}.get(path)
-            if asset and method == "GET" and self._claims_pilot is None:
+            if (asset and method == "GET" and self._claims_pilot is None
+                    and not self._payables_api_only):
                 filename, media = asset
                 status, payload, mime = 200, (STATIC / filename).read_bytes(), media + "; charset=utf-8"
             else:
@@ -1083,12 +1085,16 @@ class App:
         result.update(account_id=identity["id"], account_name=identity["display_name"])
         return 200, result, []
 
-    def payables_api(self, db, identity, method, match, query, record, session_hash=None):
+    def payables_api(self, db, identity, method, match, query, record, session_hash=None,
+                     *, pilot=None):
         scope = Scope(uuid(match[1]), uuid(match[2]), identity["id"])
+        if pilot is not None:
+            pilot.visible(scope)
         if record is not None:
             if match[3] is not None:
                 raise MaterialError(400, "Unexpected payable path")
-            return 201, payables.change(db, scope, record, session_hash=session_hash), []
+            return 201, payables.change(db, scope, record, session_hash=session_hash,
+                                        pilot=pilot), []
         if method != "GET":
             raise MaterialError(405, "Unsupported")
         route = match[3]
@@ -1096,11 +1102,11 @@ class App:
             if query:
                 raise MaterialError(400, "Unexpected query")
             return 200, payables.command_status(db, scope, route.split("/")[1],
-                                                session_hash=session_hash), []
+                                                session_hash=session_hash, pilot=pilot), []
         if route:
             if query:
                 raise MaterialError(400, "Unexpected query")
-            result = payables.read(db, scope, route, session_hash=session_hash)
+            result = payables.read(db, scope, route, session_hash=session_hash, pilot=pilot)
             result.update(account_id=identity["id"], account_name=identity["display_name"])
             return 200, result, []
         try:
@@ -1113,7 +1119,8 @@ class App:
             raise MaterialError(400, "Invalid payable page") from error
         result = payables.list_payables(
             db, scope, party_type=fields.get("party_type", [None])[0],
-            party_id=fields.get("party_id", [None])[0], session_hash=session_hash)
+            party_id=fields.get("party_id", [None])[0], session_hash=session_hash,
+            pilot=pilot)
         result.update(account_id=identity["id"], account_name=identity["display_name"])
         return 200, result, []
 
