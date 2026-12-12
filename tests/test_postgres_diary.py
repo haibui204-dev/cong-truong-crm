@@ -22,7 +22,8 @@ from foundation.diary import business_date
 from foundation.migrate import MIGRATIONS
 from foundation.runtime_roles import validate_runtime
 from foundation import schedule
-from postgres_fixture import (PostgresFixture, SplitBodyPost, app_body_read_post, held_membership,
+from postgres_fixture import (PostgresFixture, SplitBodyPost, app_body_read_post,
+                              arm_expiry_for_lock_wait, held_membership,
                               historical_material, historical_snapshot, session_token,
                               wait_until_blocked, wait_until_expired)
 from test_postgres_browser_app import BrowserFixture
@@ -807,10 +808,6 @@ class DiaryTests(LoopbackProcessFixture, BrowserFixture):
                     ON CONFLICT (workspace_id,project_id,account_id) DO UPDATE SET role='member'""",
                                 (workspace, project, account))
                 member = self.user(self.author)
-                if scenario == "expiry":
-                    self.db.execute("""UPDATE sandbox_sessions
-                        SET expires_at=clock_timestamp()+make_interval(secs=>2)
-                        WHERE account_id=%s""", (account,))
                 outcome = {}
 
                 def run():
@@ -822,6 +819,8 @@ class DiaryTests(LoopbackProcessFixture, BrowserFixture):
 
                 with held_membership(self.fixture, workspace, project, account) as blocker:
                     worker = Thread(target=run, daemon=True)
+                    if scenario == "expiry":
+                        arm_expiry_for_lock_wait(self.db, account)
                     worker.start()
                     wait_until_blocked(self.db, blocker.info.backend_pid,
                                        "diary read never blocked on the held membership lock")
@@ -856,10 +855,6 @@ class DiaryTests(LoopbackProcessFixture, BrowserFixture):
                                 (workspace, project, account))
                 manager = self.user(self.manager)
                 payload = decision("approve", "2026-12-02", 1, 2, note="Duyệt khi chờ khóa")
-                if scenario == "expiry":
-                    self.db.execute("""UPDATE sandbox_sessions
-                        SET expires_at=clock_timestamp()+make_interval(secs=>2)
-                        WHERE account_id=%s""", (account,))
                 outcome = {}
 
                 def run():
@@ -875,6 +870,8 @@ class DiaryTests(LoopbackProcessFixture, BrowserFixture):
                         "SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || '/' || %s, 4709))",
                         (f"{workspace}/{project}",))
                     worker = Thread(target=run, daemon=True)
+                    if scenario == "expiry":
+                        arm_expiry_for_lock_wait(self.db, account)
                     worker.start()
                     wait_until_blocked(self.db, blocker.info.backend_pid,
                                        "diary decision never blocked on the held project lock")
