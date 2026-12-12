@@ -170,7 +170,15 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(source_ledger, ledger(target))
         self.assertEqual(source_indexes, indexes(target))
         self.assertEqual(rows, snapshot(target))
-        target.migrate()  # Exact 001–022 restore remains a no-op.
+        # The population-era legacy adjustment survived dump/restore as the
+        # approved backfill migration 022 produced on the source.
+        legacy_id = rows["payable_adjustments"][0]["row"]["id"]
+        legacy = target.owner.execute(
+            "SELECT status, approved_by FROM payable_adjustments WHERE id=%s",
+            (legacy_id,)).fetchone()
+        self.assertEqual(("approved", case.manager["account"]),
+                         (legacy["status"], legacy["approved_by"]))
+        target.migrate()  # Exact 001-022 restore remains a no-op.
         self.assertEqual(source_ledger, ledger(target))
         self.assertEqual(rows, snapshot(target))
         # Reconfigure the new runtime role and invalidate archived sessions before serving.
@@ -182,7 +190,14 @@ class RecoveryTests(unittest.TestCase):
         for url, (status, body) in zip(paths, projections, strict=True):
             with self.subTest(url=url):
                 actual_status, actual, _ = request(app, "GET", url, cookie=cookie, account=account)
-                self.assertEqual((status,body), (actual_status, actual))
+                self.assertEqual(status, actual_status)
+                if url == paths[0]:
+                    # Payable projection was captured from owner rows in the
+                    # population era; compare its money fields to the
+                    # restored HTTP read (budget/cashflow compare in full).
+                    self.assertEqual(body, {k: actual[k] for k in body})
+                else:
+                    self.assertEqual(body, actual)
 
     def test_restore_exact_business_history_without_reactivating_old_access(self):
         source_dsn = os.environ["CRM_RECOVERY_SOURCE_DSN"]

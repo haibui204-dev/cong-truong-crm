@@ -16,7 +16,8 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from foundation.migrate import MIGRATIONS, apply
-from test_postgres_payables_keyset_upgrade import APPROVAL, PAGINATION, ledger, pre_022_runtime_columns
+from test_postgres_payables_keyset_upgrade import (
+    APPROVAL, PAGINATION, ledger, payable_money, pre_022_runtime_columns)
 import test_postgres_budget as budget_fixtures
 
 
@@ -42,28 +43,44 @@ class PayableAdjustmentUpgradeTests(unittest.TestCase):
             before = ledger(fixture)
             self.assertEqual(21, len(before))
             self.assertEqual(PAGINATION, before[-1]["name"])
-            setup = case.finance_fixture()
-            manager, allocator = setup["manager"], setup["allocator"]
-            payable_id = setup["payable"]["payable_id"]
+            # Population-era books (schema through 021): certified basis and
+            # claim approval run over HTTP (tables 022 does not alter);
+            # recognition, allocation and the legacy adjustment are owner-SQL
+            # inserts in their pre-022 shape because current payables service
+            # SQL reads the 022 status column. Actors stay distinct:
+            # manager recognizes/verifies, allocator allocates.
+            setup = case.certified_basis()
+            manager = setup["manager"]
+            claim_id = case.approved_claim(setup, 30_000_000)
+            workspace, project = case.author["workspace"], case.author["project"]
+            payable_id = uuid4()
+            owner.execute(
+                """INSERT INTO payables (workspace_id, project_id, id, claim_id,
+                   claim_revision, party_type, party_id, amount_vnd, recognized_by)
+                   VALUES (%s,%s,%s,%s,1,'owner',%s,30000000,%s)""",
+                (workspace, project, payable_id, claim_id, setup["party_id"],
+                 case.manager["account"]))
+            allocator_account, allocator = case.extra_manager(
+                "allocator", "Người phân bổ")
             evidence = case.evidence(manager, setup["party_id"], 10_000_000,
                                      "SYNTHETIC-022-LEGACY", "2026-12-03")
-            status, allocation = case.http(allocator, "POST", case.payables_path, dict(
-                action="allocate", key=str(uuid4()),
-                evidence_id=evidence["evidence_id"],
-                allocations=[dict(payable_id=payable_id, amount_vnd=10_000_000)]))
-            self.assertEqual(201, status, allocation)
+            owner.execute(
+                """INSERT INTO payable_allocations (workspace_id, project_id, id,
+                   evidence_id, payable_id, amount_vnd, actor_id)
+                   VALUES (%s,%s,%s,%s,%s,10000000,%s)""",
+                (workspace, project, uuid4(), evidence["evidence_id"], payable_id,
+                 allocator_account["account"]))
             # One adjustment in the exact pre-022 single-step shape.
             legacy = owner.execute(
                 """INSERT INTO payable_adjustments
                    (workspace_id, project_id, id, payable_id, delta_vnd, reason, actor_id)
                    VALUES (%s,%s,%s,%s,-5000000,'Legacy một bước',%s)
                    RETURNING id, adjusted_at""",
-                (case.author["workspace"], case.author["project"], uuid4(),
+                (workspace, project, uuid4(),
                  payable_id, case.manager["account"])).fetchone()
-            status, detail = case.http(manager, "GET", case.payables_path + "/" + payable_id)
-            self.assertEqual(200, status, detail)
+            money = payable_money(fixture, payable_id)
             self.assertEqual((-5_000_000, 15_000_000),
-                             (detail["adjustment_vnd"], detail["remaining_vnd"]))
+                             (money["adjustment_vnd"], money["remaining_vnd"]))
 
         fixture.migrate()
         after = ledger(fixture)
@@ -79,7 +96,7 @@ class PayableAdjustmentUpgradeTests(unittest.TestCase):
         self.assertEqual(row["actor_id"], row["approved_by"])
         self.assertEqual(row["adjusted_at"], row["approved_at"])
 
-        status, detail = case.http(manager, "GET", case.payables_path + "/" + payable_id)
+        status, detail = case.http(manager, "GET", case.payables_path + "/" + str(payable_id))
         self.assertEqual(200, status, detail)
         self.assertEqual((-5_000_000, 15_000_000),
                          (detail["adjustment_vnd"], detail["remaining_vnd"]))
@@ -91,7 +108,7 @@ class PayableAdjustmentUpgradeTests(unittest.TestCase):
         # and proposer are both forbidden approvers; a third manager lands it.
         approver_account, approver = case.extra_manager("approver", "Người phê duyệt")
         status, proposed = case.http(allocator, "POST", case.payables_path, dict(
-            action="propose_adjustment", key=str(uuid4()), payable_id=payable_id,
+            action="propose_adjustment", key=str(uuid4()), payable_id=str(payable_id),
             delta_vnd=-5_000_000, reason="Sau nâng cấp 022"))
         self.assertEqual(201, status, proposed)
         self.assertEqual("pending", proposed["status"])
