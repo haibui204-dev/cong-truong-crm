@@ -619,12 +619,13 @@ class PortfolioReportsTests(BudgetCashflowTests):
             "SELECT allocation_id FROM certification_certificates WHERE id=%s",
             (setup["certificate_id"],)).fetchone()["allocation_id"]
         key = str(uuid4())
-        cert_dec = self.certify_at(manager, allocation_id, "2.000",
+        _, certifier = self.qs_callers()
+        cert_dec = self.certify_at(certifier, allocation_id, "2.000",
                                    "2026-12-31T23:30:00+07:00", key=key)
         original = datetime(2026, 12, 31, 16, 30, tzinfo=timezone.utc)
         self.assertEqual(original, self.certificate_audit_time(cert_dec))
         self.assertEqual(original, datetime.fromisoformat(cert_dec["decided_at"]))
-        replay = self.certify_at(manager, allocation_id, "2.000",
+        replay = self.certify_at(certifier, allocation_id, "2.000",
                                  "2027-01-01T00:15:00+07:00", key=key)
         self.assertEqual(cert_dec, replay)
         self.assertEqual(original, self.certificate_audit_time(replay))
