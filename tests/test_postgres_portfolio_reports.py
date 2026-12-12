@@ -20,7 +20,7 @@ Executed fixtures against real PostgreSQL through the HTTP API:
 * An empty period returns zero totals and no rows, never an error and never
   another project's rows.
 """
-from datetime import date
+from datetime import date, datetime, timezone
 from decimal import Decimal
 import csv
 from io import StringIO
@@ -28,6 +28,7 @@ from pathlib import Path
 from urllib.request import urlopen
 from uuid import uuid4
 
+from foundation.progress import business_today
 from test_postgres_budget import BudgetCashflowTests, boq_line, schedule_item
 
 BASE = Path(__file__).resolve().parent.parent / "foundation" / "static"
@@ -72,14 +73,24 @@ class PortfolioReportsTests(BudgetCashflowTests):
         self.assertEqual(201, status, receipt)
         return receipt
 
-    def portfolio(self, caller, as_of="2026-12-20"):
-        status, result = self.http(caller, "GET", self.portfolio_path + f"?as_of={as_of}")
+    def as_of(self):
+        """Deterministic portfolio cut-off: PO issuance and stock receipts
+        stamp the database clock, so the as-of must cover both the fixed
+        December-2026 schedule and the runtime day whenever the test runs."""
+        if getattr(self, "_portfolio_as_of", None) is None:
+            self._portfolio_as_of = max(date(2026, 12, 20), business_today())
+        return self._portfolio_as_of
+
+    def portfolio(self, caller, as_of=None):
+        status, result = self.http(
+            caller, "GET", self.portfolio_path + f"?as_of={as_of or self.as_of()}")
         self.assertEqual(200, status, result)
         return result
 
-    def drill(self, caller, alert_id, as_of="2026-12-20"):
+    def drill(self, caller, alert_id, as_of=None):
         status, result = self.http(
-            caller, "GET", f"{self.portfolio_path}/alerts/{alert_id}?as_of={as_of}")
+            caller, "GET",
+            f"{self.portfolio_path}/alerts/{alert_id}?as_of={as_of or self.as_of()}")
         self.assertEqual(200, status, result)
         return result
 
@@ -127,14 +138,19 @@ class PortfolioReportsTests(BudgetCashflowTests):
             manager, "POST", self.certifications_path, dict(
                 action="certify", key=str(uuid4()),
                 allocation_id=allocation["allocation_id"], allocation_version=1,
-                quantity="30.000", evidence=["biên bản nghiệm thu"], note=None))
+                quantity="30.000", evidence=["biên bản nghiệm thu"], note=None,
+                decided_at="2026-12-15T09:00:00+07:00"))
         self.assertEqual(201, status, certificate)
+        self.assertEqual(datetime(2026, 12, 15, 2, 0, tzinfo=timezone.utc),
+                         datetime.fromisoformat(certificate["decided_at"]))
         setup = {"manager": manager, "member": member, "party_id": party_id,
                  "agreement_id": agreement_id, "line_id": line_id,
                  "certificate_id": certificate["certificate_id"],
                  "boq_version": version, "item_id": item_id, "boq_ids": ids}
-        claim_id = self.approved_claim(setup, 30_000_000)
-        payable = self.recognize(manager, claim_id)
+        claim_id = self.approved_claim(setup, 30_000_000,
+                                       decided_at="2026-12-15T10:00:00+07:00")
+        payable = self.recognize(manager, claim_id,
+                                 recognized_at="2026-12-15T11:00:00+07:00")
         supplier_id = self.supplier(manager, "Nhà cung cấp B")
         order = self.issued_order(manager, supplier_id, version, item_id,
                                   quantity="25.000")
@@ -175,27 +191,49 @@ class PortfolioReportsTests(BudgetCashflowTests):
         text = payload.decode("utf-8") if isinstance(payload, bytes) else payload
         return list(csv.DictReader(StringIO(text)))
 
-    def assert_section_sums(self, section, quantity=False):
+    def assert_section_sums(self, section, quantity=False, stage=None):
         if quantity:
-            total = sum((Decimal(item["quantity"]) for item in section["items"]),
-                        Decimal(0))
-            self.assertEqual(Decimal(section["totals"]["quantity"]), total)
-            by_item = {}
-            by_unit = {}
+            # No scalar cross-unit total (A1): groups sum only within their
+            # own (BoQ version, unit) / (BoQ version, line, unit) dimension.
+            self.assertNotIn("quantity", section["totals"])
+            by_version_unit, by_item = {}, {}
             for item in section["items"]:
-                by_item[item["work_item_id"]] = (
-                    by_item.get(item["work_item_id"], Decimal(0))
-                    + Decimal(item["quantity"]))
-                by_unit[item["unit"]] = by_unit.get(item["unit"], Decimal(0)) + Decimal(item["quantity"])
-            self.assertEqual({row["work_item_id"]: Decimal(row["quantity"])
+                qty = Decimal(item["quantity"])
+                key_vu = (item["boq_version"], item["unit"])
+                by_version_unit[key_vu] = by_version_unit.get(key_vu, Decimal(0)) + qty
+                key_item = (item["boq_version"], item["work_item_id"], item["unit"])
+                by_item[key_item] = by_item.get(key_item, Decimal(0)) + qty
+            self.assertEqual({(row["boq_version"], row["unit"]): Decimal(row["quantity"])
+                              for row in section["totals"]["by_boq_version_unit"]},
+                             by_version_unit)
+            self.assertEqual({(row["boq_version"], row["work_item_id"], row["unit"]):
+                              Decimal(row["quantity"])
                               for row in section["by_work_item"]}, by_item)
-            self.assertEqual({row["unit"]: Decimal(row["quantity"])
-                              for row in section["by_unit"]}, by_unit)
-            self.assertEqual(sum(by_item.values(), Decimal(0)), total)
-            self.assertEqual(sum(by_unit.values(), Decimal(0)), total)
+            self.assertEqual(section["totals"]["source_count"],
+                             sum(item["source_count"] for item in section["items"]))
+        elif stage == "claims":
+            totals = section["totals"]
+            self.assertEqual(totals["recognized_vnd"],
+                             sum(item["recognized_vnd"] for item in section["items"]))
+            self.assertEqual(totals["amount_vnd"], totals["recognized_vnd"])
+            self.assertEqual(totals["allocated_vnd"],
+                             sum(item["allocated_vnd"] for item in section["items"]))
+            self.assertEqual(totals["outstanding_vnd"],
+                             totals["recognized_vnd"] + totals["adjustment_vnd"]
+                             - totals["allocated_vnd"])
+            by_party = {(row["party_type"], row["party_id"]): row["recognized_vnd"]
+                        for row in totals["by_party"]}
+            self.assertEqual(len(by_party), len(totals["by_party"]))
+            for item in section["items"]:
+                party = (item["party_type"], item["party_id"])
+                self.assertIn(party, by_party)
         else:
-            self.assertEqual(section["totals"]["amount_vnd"],
-                             sum(item["amount_vnd"] for item in section["items"]))
+            totals = section["totals"]
+            self.assertEqual(totals["verified_vnd"],
+                             sum(item["verified_vnd"] for item in section["items"]))
+            self.assertEqual(totals["amount_vnd"], totals["verified_vnd"])
+            self.assertEqual(totals["unallocated_vnd"],
+                             totals["verified_vnd"] - totals["allocated_vnd"])
 
     def test_portfolio_alerts_and_period_reports(self):
         fixture = self.fixture_a()
@@ -222,6 +260,13 @@ class PortfolioReportsTests(BudgetCashflowTests):
         after = self.portfolio(manager)
         self.assertEqual(before["counts"], after["counts"])
         self.assertEqual(before["totals"], after["totals"])
+        # Stock excess is grouped by unit, never summed across units (A4),
+        # and every kind is aligned to the same as-of basis.
+        self.assertNotIn("excess_quantity", after["totals"])
+        self.assertEqual([{"unit": "m3", "excess_quantity": "14.875", "alerts": 1}],
+                         after["totals"]["excess_by_unit"])
+        self.assertEqual({"delay": "as_of", "stock_exception": "as_of",
+                          "cost_variance": "as_of"}, after["basis"])
         self.assertNotIn(str(project_b), [row["project_id"] for row in after["projects"]])
         self.assertNotIn(str(project_b),
                          [row["project_id"] for row in after["alerts"]])
@@ -239,7 +284,8 @@ class PortfolioReportsTests(BudgetCashflowTests):
         self.assertEqual(1, len(detail["sources"]))
         self.assertEqual(str(fixture["task"]["id"]), detail["sources"][0]["id"])
         self.assertEqual(detail["value_days"], sum(row["days"] for row in detail["sources"]))
-        self.assertEqual(15, detail["value_days"])  # 2026-12-05 -> 2026-12-20
+        self.assertEqual((self.as_of() - date(2026, 12, 5)).days,
+                         detail["value_days"])  # planned finish 2026-12-05
 
         # --- drill-down: stock exception ----------------------------------
         stock = next(item for item in after["alerts"] if item["kind"] == "stock_exception")
@@ -268,14 +314,24 @@ class PortfolioReportsTests(BudgetCashflowTests):
         variance = next(item for item in after["alerts"]
                         if item["kind"] == "cost_variance")
         detail = self.drill(manager, variance["alert_id"])
-        self.assertEqual(Decimal("45000000"), Decimal(detail["variance_vnd"]))
-        self.assertEqual(55_000_000, detail["actual_vnd"])
+        # Recognized cost and commitments are separate (A3): variance is
+        # against recognized cost; exposure variance against both.
+        self.assertEqual(30_000_000, detail["recognized_cost_vnd"])
+        self.assertEqual(25_000_000, detail["commitments_vnd"])
+        self.assertEqual(55_000_000, detail["exposure_vnd"])
+        self.assertEqual(30_000_000, detail["actual_vnd"])  # deprecated alias
+        self.assertEqual(Decimal("70000000"), Decimal(detail["variance_vnd"]))
+        self.assertEqual(Decimal("45000000"),
+                         Decimal(detail["exposure_variance_vnd"]))
         self.assertEqual(100_000_000, detail["budget_vnd"])
         self.assertEqual(55_000_000,
                          sum(row["amount_vnd"] for row in detail["sources"]))
         self.assertEqual(55_000_000, detail["source_total_vnd"])
-        self.assertEqual(detail["budget_vnd"] - detail["source_total_vnd"],
+        self.assertEqual(detail["budget_vnd"] - detail["recognized_cost_vnd"],
                          detail["variance_vnd"])
+        self.assertEqual(detail["budget_vnd"] - detail["source_total_vnd"],
+                         detail["exposure_variance_vnd"])
+        self.assertEqual("as_of", detail["basis"])
         kinds = {row["kind"] for row in detail["sources"]}
         self.assertEqual({"payable", "purchase_order_line"}, kinds)
         payable_source = next(row for row in detail["sources"] if row["kind"] == "payable")
@@ -295,14 +351,27 @@ class PortfolioReportsTests(BudgetCashflowTests):
         sections = report["sections"]
         self.assert_section_sums(sections["quantities"], quantity=True)
         self.assert_section_sums(sections["acceptance"], quantity=True)
-        self.assert_section_sums(sections["claims"])
-        self.assert_section_sums(sections["payments"])
-        self.assertEqual(Decimal("32.000"),
-                         Decimal(sections["quantities"]["totals"]["quantity"]))
-        self.assertEqual(Decimal("30.000"),
-                         Decimal(sections["acceptance"]["totals"]["quantity"]))
+        self.assert_section_sums(sections["claims"], stage="claims")
+        self.assert_section_sums(sections["payments"], stage="payments")
+        self.assertEqual([{"boq_version": fixture["setup"]["boq_version"], "unit": "m3",
+                           "quantity": "32.000", "source_count": 1}],
+                         sections["quantities"]["totals"]["by_boq_version_unit"])
+        self.assertEqual([{"boq_version": fixture["setup"]["boq_version"], "unit": "m3",
+                           "quantity": "30.000", "source_count": 1}],
+                         sections["acceptance"]["totals"]["by_boq_version_unit"])
         self.assertEqual(30_000_000, sections["claims"]["totals"]["amount_vnd"])
+        self.assertEqual(30_000_000, sections["claims"]["totals"]["recognized_vnd"])
+        self.assertEqual(30_000_000, sections["claims"]["totals"]["outstanding_vnd"])
         self.assertEqual(10_000_000, sections["payments"]["totals"]["amount_vnd"])
+        self.assertEqual(10_000_000, sections["payments"]["totals"]["verified_vnd"])
+        self.assertEqual(10_000_000, sections["payments"]["totals"]["unallocated_vnd"])
+        # No cross-stage/cross-unit grand totals (A1); scope is carried (A4).
+        self.assertNotIn("quantity", report["totals"])
+        self.assertNotIn("amount_vnd", report["totals"])
+        self.assertEqual(str(project_a), report["project_id"])
+        self.assertEqual("reports-v2", report["export_version"])
+        self.assertEqual({"from": "2026-12-01", "to": "2026-12-31"}, report["period"])
+        self.assertEqual("2027-01-01T00:00:00+07:00", report["effective_at"])
         self.assertEqual("m3", sections["quantities"]["items"][0]["unit"])
         self.assertEqual(str(fixture["setup"]["item_id"]),
                          sections["quantities"]["items"][0]["work_item_id"])
@@ -323,13 +392,31 @@ class PortfolioReportsTests(BudgetCashflowTests):
         rows = self.parse_csv(payload)
         self.assertEqual(
             ["section", "key", "work_item_id", "boq_version", "unit", "party_type",
-             "party_id", "quantity", "amount_vnd", "source_count"],
+             "party_id", "quantity", "amount_vnd", "source_count",
+             "project_id", "date_from", "date_to", "effective_at", "export_version",
+             "source_ids", "revision", "direction", "agreement_id", "contract_version",
+             "recognized_vnd", "adjustment_vnd", "allocated_vnd", "outstanding_vnd",
+             "verified_vnd", "unallocated_vnd"],
             list(rows[0].keys()))
+        # Every CSV row carries the same scope as the JSON result (A4).
+        for row in rows:
+            self.assertEqual(str(project_a), row["project_id"])
+            self.assertEqual("2026-12-01", row["date_from"])
+            self.assertEqual("2026-12-31", row["date_to"])
+            self.assertEqual(report["effective_at"], row["effective_at"])
+            self.assertEqual("reports-v2", row["export_version"])
         for name in ("quantities", "acceptance", "claims", "payments"):
             section = sections[name]
             section_rows = [row for row in rows if row["section"] == name]
-            self.assertEqual(len(section["items"]) + 1, len(section_rows))
-            for item, row in zip(section["items"], section_rows):
+            item_rows = [row for row in section_rows if row["key"] != "TOTAL"]
+            total_rows = [row for row in section_rows if row["key"] == "TOTAL"]
+            self.assertEqual(len(section["items"]), len(item_rows))
+            # TOTAL rows are per group, never across units or stages.
+            expected_groups = (len(section["totals"]["by_boq_version_unit"])
+                               if name in ("quantities", "acceptance")
+                               else len(section["totals"]["by_party"]))
+            self.assertEqual(expected_groups, len(total_rows))
+            for item, row in zip(section["items"], item_rows):
                 self.assertEqual(name, row["section"])
                 self.assertEqual(item["key"], row["key"])
                 self.assertEqual(item["work_item_id"] or "", row["work_item_id"])
@@ -342,35 +429,53 @@ class PortfolioReportsTests(BudgetCashflowTests):
                 self.assertEqual("" if item["amount_vnd"] is None
                                  else str(item["amount_vnd"]), row["amount_vnd"])
                 self.assertEqual(str(item["source_count"]), row["source_count"])
-            total_row = section_rows[-1]
-            self.assertEqual("TOTAL", total_row["key"])
+                self.assertEqual(";".join(item["source_ids"]), row["source_ids"])
+                for field in ("recognized_vnd", "adjustment_vnd", "allocated_vnd",
+                              "outstanding_vnd", "verified_vnd", "unallocated_vnd"):
+                    self.assertEqual("" if item.get(field) is None else str(item[field]),
+                                     row[field], field)
             if name in ("quantities", "acceptance"):
-                self.assertEqual(section["totals"]["quantity"], total_row["quantity"])
+                self.assertEqual(
+                    {(str(g["boq_version"]), g["unit"], g["quantity"])
+                     for g in section["totals"]["by_boq_version_unit"]},
+                    {(row["boq_version"], row["unit"], row["quantity"])
+                     for row in total_rows})
             else:
-                self.assertEqual(str(section["totals"]["amount_vnd"]),
-                                 total_row["amount_vnd"])
+                amount_field = "recognized_vnd" if name == "claims" else "verified_vnd"
+                self.assertEqual(
+                    {(g["party_type"] or "", g["party_id"], str(g[amount_field]))
+                     for g in section["totals"]["by_party"]},
+                    {(row["party_type"], row["party_id"], row["amount_vnd"])
+                     for row in total_rows})
 
         # --- empty period: headers, zero totals, no other project's rows --
         status, empty = self.report(manager, "2020-01-01", "2020-01-31")
         self.assertEqual(200, status, empty)
         for name in ("quantities", "acceptance", "claims", "payments"):
             self.assertEqual([], empty["sections"][name]["items"])
-        self.assertEqual("0.000", empty["sections"]["quantities"]["totals"]["quantity"])
-        self.assertEqual("0.000", empty["sections"]["acceptance"]["totals"]["quantity"])
-        self.assertEqual(0, empty["sections"]["claims"]["totals"]["amount_vnd"])
-        self.assertEqual(0, empty["sections"]["payments"]["totals"]["amount_vnd"])
+        self.assertEqual([], empty["sections"]["quantities"]["totals"]
+                         ["by_boq_version_unit"])
+        self.assertEqual([], empty["sections"]["acceptance"]["totals"]
+                         ["by_boq_version_unit"])
+        self.assertEqual(0, empty["sections"]["claims"]["totals"]["recognized_vnd"])
+        self.assertEqual(0, empty["sections"]["payments"]["totals"]["verified_vnd"])
         status, payload = self.report(manager, "2020-01-01", "2020-01-31", fmt="csv")
         self.assertEqual(200, status, payload)
         rows = self.parse_csv(payload)
+        # One fallback TOTAL row per empty section, scope still carried.
         self.assertEqual(4, len(rows))
         for name in ("quantities", "acceptance", "claims", "payments"):
             total_row = next(row for row in rows if row["section"] == name)
             self.assertEqual("TOTAL", total_row["key"])
             self.assertEqual("", total_row["work_item_id"])
+            self.assertEqual(str(project_a), total_row["project_id"])
+            self.assertEqual("reports-v2", total_row["export_version"])
         self.assertEqual("0.000", next(row for row in rows
                                        if row["section"] == "quantities")["quantity"])
         self.assertEqual("0", next(row for row in rows
                                    if row["section"] == "claims")["amount_vnd"])
+        self.assertEqual("0", next(row for row in rows
+                                   if row["section"] == "claims")["recognized_vnd"])
 
         # --- project B never leaks into project A's report ----------------
         b_reports = (f"/api/workspaces/{self.author['workspace']}/projects/{project_b}"
@@ -381,6 +486,189 @@ class PortfolioReportsTests(BudgetCashflowTests):
         self.assertEqual([], foreign_report["sections"]["claims"]["items"])
         status, _ = self.http(manager, "GET", b_reports)
         self.assertEqual(404, status)
+
+    # --- A1/A4-adjacent fixtures -------------------------------------------
+    def record_and_release(self, member, manager, day, quantity, unit="m3"):
+        status, draft = self.http(member, "POST", self.quantities_path,
+                                  self.record_payload(day, 1, quantity, unit))
+        self.assertEqual(201, status, draft)
+        status, released = self.http(manager, "POST", self.quantities_path, dict(
+            action="release", key=str(uuid4()),
+            measurement_id=draft["measurement_id"], expected_version=1,
+            diary_revision=1, diary_approval_version=3, note=None))
+        self.assertEqual(201, status, released)
+        return draft["measurement_id"]
+
+    def allocate_certify(self, manager, measurement, party_type, party,
+                         agreement, line, quantity, decided_at):
+        status, allocation = self.http(manager, "POST", self.certifications_path, dict(
+            action="allocate", key=str(uuid4()), measurement_id=measurement,
+            party_type=party_type, party_id=party, agreement_id=agreement,
+            line_id=line, quantity=quantity, note=None))
+        self.assertEqual(201, status, allocation)
+        status, certificate = self.http(manager, "POST", self.certifications_path, dict(
+            action="certify", key=str(uuid4()),
+            allocation_id=allocation["allocation_id"], allocation_version=1,
+            quantity=quantity, evidence=["biên bản nghiệm thu"], note=None,
+            decided_at=decided_at))
+        self.assertEqual(201, status, certificate)
+        return certificate
+
+    def test_reports_two_units_two_parties_never_cross_total(self):
+        """A1 card: 4 m3 + 3 kg installed, owner + subcontract acceptance.
+
+        JSON, CSV (and the Node UI fixture) must keep units and parties
+        apart: no 7.000 combined physical total, no 11.000 stage sum, and
+        no claimed+paid money grand total.
+        """
+        manager = self.user(self.manager)
+        member = self.user(self.author)
+        version, ids = self.publish_boq(
+            manager, boq_line("MONG"), boq_line("THEP", unit="kg", quantity="1000"))
+        item_m3, item_kg = str(ids["MONG"]), str(ids["THEP"])
+        task_m3 = schedule_item("Đổ bê tông móng", kind="task", boq_id=item_m3,
+                                start="2026-12-01", finish="2026-12-31")
+        task_kg = schedule_item("Lắp thép", kind="task", boq_id=item_kg,
+                                start="2026-12-01", finish="2026-12-31")
+        self.publish_schedule(manager, version, task_m3, task_kg)
+        self.approved_day(member, manager, task_m3["id"], "2026-12-02")
+        m3_measurement = self.record_and_release(member, manager, "2026-12-02", "4.000")
+        self.approved_day(member, manager, task_kg["id"], "2026-12-03")
+        kg_measurement = self.record_and_release(member, manager, "2026-12-03",
+                                                 "3.000", unit="kg")
+        party_o, agreement_o, line_o = self.counterparty(
+            manager, "client", "Chủ đầu tư A", code="C1", kind="owner",
+            boq_version=version, item_id=item_m3, quantity="4.000")
+        cert_o = self.allocate_certify(manager, m3_measurement, "owner", party_o,
+                                       agreement_o, line_o, "4.000",
+                                       "2026-12-15T09:00:00+07:00")
+        party_s, agreement_s, line_s = self.counterparty(
+            manager, "subcontractor", "Nhà thầu phụ B", code="S1", kind="subcontract",
+            boq_version=version, item_id=item_kg, quantity="1000", unit="kg",
+            rate="2000")
+        cert_s = self.allocate_certify(manager, kg_measurement, "subcontract",
+                                       party_s, agreement_s, line_s, "3.000",
+                                       "2026-12-15T09:30:00+07:00")
+        claim_o = self.approved_claim(
+            {"manager": manager, "party_id": party_o,
+             "certificate_id": cert_o["certificate_id"]},
+            4_000_000, decided_at="2026-12-15T10:00:00+07:00")
+        self.recognize(manager, claim_o, recognized_at="2026-12-15T11:00:00+07:00")
+        claim_s = self.approved_claim(
+            {"manager": manager, "party_id": party_s,
+             "certificate_id": cert_s["certificate_id"]},
+            6_000, decided_at="2026-12-15T10:30:00+07:00",
+            party_type="subcontract", party_id=party_s)
+        self.recognize(manager, claim_s, recognized_at="2026-12-15T11:30:00+07:00")
+        self.evidence(manager, party_o, 1_000_000, "UNC-TWO-1", "2026-12-10")
+
+        status, report = self.report(manager, "2026-12-01", "2026-12-31")
+        self.assertEqual(200, status, report)
+        sections = report["sections"]
+        self.assertEqual({(version, "m3", "4.000"), (version, "kg", "3.000")},
+                         {(g["boq_version"], g["unit"], g["quantity"])
+                          for g in sections["quantities"]["totals"]
+                          ["by_boq_version_unit"]})
+        self.assertEqual({4_000_000, 6_000},
+                         {row["recognized_vnd"] for row in sections["claims"]["items"]})
+        self.assertEqual({("owner", party_o, 4_000_000),
+                          ("subcontract", party_s, 6_000)},
+                         {(row["party_type"], row["party_id"], row["recognized_vnd"])
+                          for row in sections["claims"]["totals"]["by_party"]})
+        self.assertEqual(4_006_000, sections["claims"]["totals"]["outstanding_vnd"])
+        self.assertEqual(1_000_000, sections["payments"]["totals"]["verified_vnd"])
+        self.assertEqual({(version, "m3", "owner", str(agreement_o), 1),
+                          (version, "kg", "subcontract", str(agreement_s), 1)},
+                         {(row["boq_version"], row["unit"], row["party_type"],
+                           row["agreement_id"], row["contract_version"])
+                          for row in sections["acceptance"]["items"]})
+        self.assertNotIn("quantity", report["totals"])
+        self.assertNotIn("amount_vnd", report["totals"])
+
+        status, payload = self.report(manager, "2026-12-01", "2026-12-31", fmt="csv")
+        self.assertEqual(200, status, payload)
+        rows = self.parse_csv(payload)
+        physical = [row for row in rows if row["section"] in ("quantities", "acceptance")]
+        self.assertNotIn("7.000", [row["quantity"] for row in physical])
+        self.assertNotIn("11.000", [row["quantity"] for row in physical])
+        self.assertEqual({("m3", "TOTAL", "4.000"), ("kg", "TOTAL", "3.000")},
+                         {(row["unit"], row["key"], row["quantity"])
+                          for row in rows if row["section"] == "quantities"
+                          and row["key"] == "TOTAL"})
+        claim_rows = [row for row in rows if row["section"] == "claims"
+                      and row["key"] != "TOTAL"]
+        self.assertEqual({"owner", "subcontract"},
+                         {row["party_type"] for row in claim_rows})
+        for row in rows:
+            self.assertEqual(str(self.author["project"]), row["project_id"])
+            self.assertEqual("reports-v2", row["export_version"])
+            self.assertTrue(row["source_ids"], row)
+
+    def test_reports_vietnam_month_year_boundaries_are_deterministic(self):
+        """A4-adjacent card: explicit decided/recognized instants pin the
+        Vietnam business date - Dec 31 23:xx (+07) is in December, Jan 1
+        00:xx (+07) is not - regardless of the runtime clock."""
+        setup = self.certified_basis()
+        manager = setup["manager"]
+        allocation_id = self.db.execute(
+            "SELECT allocation_id FROM certification_certificates WHERE id=%s",
+            (setup["certificate_id"],)).fetchone()["allocation_id"]
+        status, cert_dec = self.http(manager, "POST", self.certifications_path, dict(
+            action="certify", key=str(uuid4()), allocation_id=str(allocation_id),
+            allocation_version=1, quantity="2.000",
+            evidence=["biên bản nghiệm thu"], note=None,
+            decided_at="2026-12-31T23:30:00+07:00"))
+        self.assertEqual(201, status, cert_dec)
+        self.assertEqual(datetime(2026, 12, 31, 16, 30, tzinfo=timezone.utc),
+                         datetime.fromisoformat(cert_dec["decided_at"]))
+        # Naive timestamps are refused, never guessed from the session zone.
+        status, error = self.http(manager, "POST", self.certifications_path, dict(
+            action="certify", key=str(uuid4()), allocation_id=str(allocation_id),
+            allocation_version=1, quantity="1.000",
+            evidence=["biên bản nghiệm thu"], note=None,
+            decided_at="2026-12-31T23:30:00"))
+        self.assertEqual(400, status, error)
+        claim_dec = self.approved_claim(
+            setup, 30_000_000, decided_at="2026-12-31T23:45:00+07:00")
+        self.recognize(manager, claim_dec,
+                       recognized_at="2026-12-31T23:50:00+07:00")
+        claim_jan = self.approved_claim(
+            setup, 2_000_000, decided_at="2027-01-01T00:30:00+07:00",
+            certificate_id=cert_dec["certificate_id"])
+        self.recognize(manager, claim_jan,
+                       recognized_at="2027-01-01T00:45:00+07:00")
+
+        status, december = self.report(manager, "2026-12-01", "2026-12-31")
+        self.assertEqual(200, status, december)
+        dec_acceptance = {source for item in december["sections"]["acceptance"]["items"]
+                          for source in item["source_ids"]}
+        self.assertIn(cert_dec["certificate_id"], dec_acceptance)
+        dec_claims = {item["key"] for item in december["sections"]["claims"]["items"]}
+        self.assertEqual({claim_dec}, dec_claims)
+
+        status, january = self.report(manager, "2027-01-01", "2027-01-31")
+        self.assertEqual(200, status, january)
+        jan_acceptance = {source for item in january["sections"]["acceptance"]["items"]
+                          for source in item["source_ids"]}
+        self.assertNotIn(cert_dec["certificate_id"], jan_acceptance)
+        jan_claims = {item["key"] for item in january["sections"]["claims"]["items"]}
+        self.assertEqual({claim_jan}, jan_claims)
+
+        # Cash-flow dates expected claims by the approval decision too.
+        december_cash = self.read_cashflow(manager, "2026-12-01", "2026-12-31")
+        self.assertIn(claim_dec, {row["source_id"] for row in
+                                  december_cash["expected_rows"]
+                                  if row["kind"] == "claim"})
+        self.assertNotIn(claim_jan, {row["source_id"] for row in
+                                     december_cash["expected_rows"]
+                                     if row["kind"] == "claim"})
+        january_cash = self.read_cashflow(manager, "2027-01-01", "2027-01-31")
+        self.assertIn(claim_jan, {row["source_id"] for row in
+                                  january_cash["expected_rows"]
+                                  if row["kind"] == "claim"})
+        self.assertNotIn(claim_dec, {row["source_id"] for row in
+                                     january_cash["expected_rows"]
+                                     if row["kind"] == "claim"})
 
     def test_portfolio_and_report_pages_are_served(self):
         for asset, media, needle in (("/portfolio", "text/html", "Tổng quan danh mục"),
