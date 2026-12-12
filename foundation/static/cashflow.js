@@ -26,7 +26,7 @@ async function run(fn) {
 function renderParty(row) {
   const li=el("li","");
   li.append(el("strong",`${row.name || row.counterparty_id.slice(0,8)} · ${row.role || "đối tác"}`));
-  li.append(el("p",`Dự kiến ${money(row.expected_vnd)} VND · thực tế ${money(row.recorded_vnd)} VND · vị thế ${money(row.net_position_vnd)} VND`));
+  li.append(el("p",`Thu dự kiến ${money(row.expected_inflow_vnd ?? 0)} VND · chi dự kiến ${money(row.expected_outflow_vnd ?? 0)} VND · dòng tiền ròng ${money(row.signed_net_movement_vnd ?? row.net_position_vnd)} VND · tổng ghi nhận ${money(row.gross_recorded_volume_vnd ?? row.recorded_vnd)} VND`));
   li.append(el("p",`Đề nghị đã duyệt ${money(row.expected_claims_vnd)} · đơn mua ${money(row.expected_purchase_orders_vnd)} · đã nhận ${money(row.receipts_vnd)} · đã chi ${money(row.disbursements_vnd)}`));
   return li;
 }
@@ -49,10 +49,11 @@ function render(result) {
   for (const row of result.recorded_rows) recorded.append(renderRow(row));
   const totals=result.totals;
   $("cashflow-totals").textContent =
-    `Kỳ ${result.period.from} → ${result.period.to} · dự kiến ${money(totals.expected_vnd)} VND ` +
+    `Kỳ ${result.period.from} → ${result.period.to} · thu dự kiến ${money(totals.expected_inflow_vnd ?? 0)} VND · chi dự kiến ${money(totals.expected_outflow_vnd ?? 0)} VND ` +
     `(đề nghị ${money(totals.expected_claims_vnd)} + đơn mua ${money(totals.expected_purchase_orders_vnd)}) · ` +
-    `thực tế ${money(totals.recorded_vnd)} VND (nhận ${money(totals.receipts_vnd)} + chi ${money(totals.disbursements_vnd)}) · ` +
-    `vị thế ${money(totals.net_position_vnd)} VND`;
+    `đã nhận ${money(totals.receipts_vnd)} VND · đã chi ${money(totals.disbursements_vnd)} VND · ` +
+    `dòng tiền ròng ${money(totals.signed_net_movement_vnd ?? totals.net_position_vnd)} VND · ` +
+    `tổng ghi nhận ${money(totals.gross_recorded_volume_vnd ?? totals.recorded_vnd)} VND`;
 }
 async function loadPeriod() {
   const from=$("from").value, to=$("to").value;

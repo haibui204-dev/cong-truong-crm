@@ -14,6 +14,7 @@ import re
 from uuid import UUID, uuid4
 
 from .certification import commit_succession, lock_measurement
+from .effective_measurements import released_at_or_before_nullable
 from .material_requests import MaterialError, _membership, _session, _short
 from .tasks import identifier
 
@@ -398,18 +399,13 @@ def _baseline_read(db, project, version, limit, after, as_of=None):
                           (*project, version)).fetchone()
     if baseline is None:
         raise MaterialError(404, "Unknown BoQ baseline")
-    rows = db.execute("""SELECT l.position, l.work_item_id, w.code, l.name,
+    rows = db.execute(f"""SELECT l.position, l.work_item_id, w.code, l.name,
             nullif(l.unit, '') AS unit, l.quantity::text AS quantity,
             COALESCE((SELECT sum(q.quantity) FROM quantity_measurements q
                 WHERE q.workspace_id=l.workspace_id AND q.project_id=l.project_id
                   AND q.boq_version=l.version AND q.boq_item_id=l.work_item_id
                   AND q.unit=l.unit AND q.direction='installed' AND q.state='released'
-                  AND (%s::timestamptz IS NULL OR q.released_at <= %s)
-                  AND NOT EXISTS (SELECT 1 FROM measurement_replacements r
-                      WHERE r.workspace_id=q.workspace_id AND r.project_id=q.project_id
-                        AND r.predecessor_measurement_id=q.id
-                        AND r.committed_at IS NOT NULL
-                        AND (%s::timestamptz IS NULL OR r.committed_at <= %s))), 0)::text
+                  AND {released_at_or_before_nullable('q')}), 0)::text
                 AS installed_quantity
         FROM boq_lines l JOIN boq_work_items w
           ON (w.workspace_id, w.project_id, w.id) = (l.workspace_id, l.project_id, l.work_item_id)

@@ -139,11 +139,16 @@ class SupplyTests(LoopbackProcessFixture, BrowserFixture):
         self.assertEqual((1, "5.000", "m3"),
                          (allowance["version"], allowance["limit_quantity"], allowance["unit"]))
         row = self.allowance_by_item(member, items["MONG"]["id"])
-        self.assertEqual(("5.000", "6.000", "6.000", None, "-1.000", True, "over_limit"),
+        self.assertEqual(("5.000", "6.000", "6.000", "0.000", "-1.000", True, "over_limit"),
                          (row["limit_quantity"], row["consumption"]["installed_quantity"],
                           row["consumption"]["total_quantity"],
                           row["consumption"]["stock_issued_quantity"],
                           row["remaining_quantity"], row["over_limit"], row["status"]))
+        # Bases are explicit and separate (A2): the limit is judged on the
+        # installed basis; net stock issued is reported alongside, not added.
+        self.assertEqual("installed", row["consumption"]["basis"])
+        self.assertEqual("net_issues_minus_issue_reversals",
+                         row["consumption"]["stock_issued_basis"])
         # The breach is a computed flag, not a clamp: raising the limit clears it.
         revise_payload = dict(action="revise_allowance", key=str(uuid4()),
                               allowance_id=allowance["allowance_id"], expected_version=1,

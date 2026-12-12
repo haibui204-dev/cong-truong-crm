@@ -13,7 +13,7 @@ const work="10000000-0000-4000-8000-000000000003";
 const line="10000000-0000-4000-8000-000000000004";
 const base="/api/workspaces/"+scope+"/projects/"+scope+"/";
 const stamp={approved_by:account,approved_at:"2026-12-11T10:00:00.234567+00:00"};
-const totals={budget_vnd:15000,actual_vnd:7000,recognized_payables_vnd:4000,committed_purchase_orders_vnd:3000,variance_vnd:8000};
+const totals={budget_vnd:15000,actual_vnd:4000,recognized_cost_vnd:4000,commitments_vnd:3000,exposure_vnd:7000,recognized_payables_vnd:4000,committed_purchase_orders_vnd:3000,variance_vnd:11000,exposure_variance_vnd:8000};
 function fixtureReceipt(p,changes={}) {
   if (p.action==="budget") return {action:"budget",budget_line_id:line,work_item_id:p.work_item_id.toLowerCase(),
     boq_version:p.boq_version,version:1,supersedes_version:null,amount_vnd:p.amount_vnd,reason:null,...stamp,...changes};

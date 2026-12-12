@@ -44,6 +44,7 @@ from datetime import date, datetime, time, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from zoneinfo import ZoneInfo
 
+from .effective_measurements import released_before
 from .material_requests import MaterialError, _membership, _session
 
 VIETNAM = ZoneInfo("Asia/Ho_Chi_Minh")
@@ -118,7 +119,8 @@ def _rows(db, project, selected, limit, after, cutoff, as_of):
     # Cross-ID predecessors stay current until the shared switch is before the cutoff.
     # LEFT JOINs keep items without a line visible (their quantity is
     # unlinked/unmeasured, not zero).
-    return db.execute("""
+    effective = released_before("q")
+    return db.execute(f"""
         SELECT i.position, i.id AS schedule_item_id, i.title, i.kind, i.boq_item_id,
                d.start_on, d.finish_on,
                w.code AS boq_code, l.name AS boq_name, nullif(l.unit, '') AS boq_unit,
@@ -128,19 +130,13 @@ def _rows(db, project, selected, limit, after, cutoff, as_of):
                    AND q.boq_version=i.boq_version AND q.boq_item_id=i.boq_item_id
                    AND q.direction='installed' AND q.unit=l.unit
                    AND q.diary_date <= %s
-                   AND q.released_at < %s
-                   AND NOT EXISTS (SELECT 1 FROM measurement_replacements r
-                       WHERE r.workspace_id=q.workspace_id AND r.project_id=q.project_id
-                         AND r.predecessor_measurement_id=q.id AND r.committed_at < %s)) AS released_versions,
+                   AND {effective}) AS released_versions,
                (SELECT sum(q.quantity) FROM quantity_measurements q
                  WHERE q.workspace_id=i.workspace_id AND q.project_id=i.project_id
                    AND q.boq_version=i.boq_version AND q.boq_item_id=i.boq_item_id
                    AND q.direction='installed' AND q.unit=l.unit
                    AND q.diary_date <= %s
-                   AND q.released_at < %s
-                   AND NOT EXISTS (SELECT 1 FROM measurement_replacements r
-                       WHERE r.workspace_id=q.workspace_id AND r.project_id=q.project_id
-                         AND r.predecessor_measurement_id=q.id AND r.committed_at < %s)
+                   AND {effective}
                    AND q.version = (SELECT max(q2.version) FROM quantity_measurements q2
                         WHERE q2.workspace_id=q.workspace_id AND q2.project_id=q.project_id
                           AND q2.id=q.id AND q2.released_at < %s))::text AS installed_quantity

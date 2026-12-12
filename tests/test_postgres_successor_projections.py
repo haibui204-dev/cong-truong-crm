@@ -4,6 +4,7 @@ from decimal import Decimal
 from unittest import TestCase
 from unittest.mock import patch
 from urllib.parse import urlencode
+from uuid import uuid4
 
 from foundation.progress import VIETNAM, business_today
 import test_postgres_certification as fixtures
@@ -57,12 +58,36 @@ class SuccessorProjectionTests(TestCase):
             [item] = reply["items"]
             self.assertEqual("5.000", item["quantity"]["line_quantity"])
             return item["quantity"]["installed_quantity"], item["completion"]
+        def quantity_totals(section, quantity):
+            # Grouped totals only: no cross-unit/scalar quantity total (A1).
+            self.assertNotIn("quantity", section["totals"])
+            return {"source_count":1,
+                    "by_boq_version_unit":[{"boq_version":boq,"unit":"m3",
+                                            "quantity":quantity,"source_count":1}]}
+        # Allowance against limit 5 on the same pinned line (A2): the shared
+        # effective-measurement selector must agree with BoQ/Progress/Reports.
+        status, allowance = case.http(manager, "POST", case.project_path + "/allowances",
+            dict(action="allowance", key=str(uuid4()), boq_version=boq,
+                 boq_item_id=str(row["boq_item_id"]), unit="m3", limit_quantity="5.000"))
+        self.assertEqual(201, status, allowance)
+        def allowance_row():
+            status, reply = case.http(member, "GET",
+                                      case.project_path + "/allowances?limit=100")
+            self.assertEqual(200, status, reply)
+            [item] = reply["items"]
+            return item
         provisional = report()
-        self.assertEqual({"quantity":"4.000","source_count":1}, provisional["quantities"]["totals"])
+        self.assertEqual(quantity_totals(provisional["quantities"], "4.000"),
+                         provisional["quantities"]["totals"])
         self.assertEqual([first], provisional["quantities"]["items"][0]["source_ids"])
-        self.assertEqual({"quantity":"4.000","source_count":1}, provisional["acceptance"]["totals"])
+        self.assertEqual(quantity_totals(provisional["acceptance"], "4.000"),
+                         provisional["acceptance"]["totals"])
         self.assertEqual([cert["certificate_id"]], provisional["acceptance"]["items"][0]["source_ids"])
         self.assertEqual(("4.000","unverified"), progress())
+        pending_row = allowance_row()
+        self.assertEqual(("4.000","1.000",False),
+                         (pending_row["consumption"]["installed_quantity"],
+                          pending_row["remaining_quantity"], pending_row["over_limit"]))
 
         status, released = case.release(manager, second, 1)
         self.assertEqual(201, status, released)
@@ -85,10 +110,18 @@ class SuccessorProjectionTests(TestCase):
             self.assertEqual(Decimal("3.000"), case.installed(member, boq))
         current = report()
         with self.subTest(check="current report uses successor only"):
-            self.assertEqual({"quantity":"3.000","source_count":1}, current["quantities"]["totals"])
+            self.assertEqual(quantity_totals(current["quantities"], "3.000"),
+                             current["quantities"]["totals"])
             self.assertEqual([second], current["quantities"]["items"][0]["source_ids"])
         with self.subTest(check="current progress does not falsely complete plan 5"):
             self.assertEqual(("3.000","unverified"), progress())
+        with self.subTest(check="allowance follows committed successor, no false breach"):
+            committed_row = allowance_row()
+            self.assertEqual(("3.000","0.000","2.000",False,"within_limit"),
+                             (committed_row["consumption"]["installed_quantity"],
+                              committed_row["consumption"]["stock_issued_quantity"],
+                              committed_row["remaining_quantity"],
+                              committed_row["over_limit"], committed_row["status"]))
         # Change only the clock parameter in the test. Production takes the
         # exclusive cutoff from the next Vietnam midnight; no DB timestamps are edited.
         with self.subTest(check="progress cutoff excludes exact switch, includes one microsecond later"):

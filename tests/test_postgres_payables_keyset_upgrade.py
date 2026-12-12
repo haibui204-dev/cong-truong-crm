@@ -88,7 +88,10 @@ def populated_020(test):
     payable, budget, cashflow = (value for _,value in projections)
     test.assertEqual(20_000_000, payable["remaining_vnd"])
     # Preserve the owner's current report semantics, not business approval of those semantics.
-    test.assertEqual((100_000_000,55_000_000,45_000_000), tuple(
+    # A3 (PR #59): actual_vnd is now recognized cost only (30m), variance is
+    # budget - recognized (70m); the 25m issued PO is commitments/exposure,
+    # no longer conflated into actuals.
+    test.assertEqual((100_000_000,30_000_000,70_000_000), tuple(
         budget["totals"][k] for k in ("budget_vnd","actual_vnd","variance_vnd")))
     test.assertEqual((55_000_000,10_000_000), tuple(
         cashflow["totals"][k] for k in ("expected_vnd","recorded_vnd")))
