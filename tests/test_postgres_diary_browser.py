@@ -119,6 +119,38 @@ class DiaryBrowserTests(BrowserFixture):
                     expect(manager.locator('#history')).to_contain_text('Bản 2 · Duyệt')
                     self.assertTrue(manager.evaluate('document.documentElement.scrollWidth <= innerWidth'))
 
+    def test_older_history_preserves_draft_and_historical_selection(self):
+        member = self.user(self.author)
+        for n in range(21):
+            draft = dict(action="save", key=str(uuid4()), diary_date="2026-12-02",
+                         base_revision=n, version=n, schedule_item_id=self.work_item,
+                         crew="Tổ A", work_done=f"Bản {n + 1}", weather="sunny", temperature_c=28,
+                         conditions_note=None, labor=[], materials=[])
+            self.assertEqual(201, self.http(member, "POST", self.path, draft)[0])
+        with self.chromium() as browser:
+            for viewport in VIEWPORTS:
+                with self.subTest(viewport=viewport), browser.new_context(viewport=viewport) as context:
+                    page = context.new_page()
+                    self.open_diary(page, self.author)
+                    history = page.locator("#history li")
+                    older = page.locator("#older-history")
+                    expect(history).to_have_count(20)
+                    page.locator("#work-done").fill("Đang sửa")
+                    older.click()
+                    expect(history).to_have_count(21)
+                    expect(history.last).to_have_attribute("data-version", "1")
+                    expect(older).to_be_hidden()
+                    expect(page.locator("#work-done")).to_have_value("Đang sửa")
+                    page.locator("#revision").fill("1")
+                    page.locator("#revision-picker button").click()
+                    expect(history).to_have_count(20)
+                    older.click()
+                    expect(history).to_have_count(21)
+                    expect(page.locator("#revision")).to_have_value("1")
+                    expect(page.locator("#day-heading")).to_contain_text("bản 1")
+                    expect(page.locator("#editor")).to_be_hidden()
+                    expect(page.locator("#decision")).to_be_hidden()
+
     def test_lost_receipt_retries_the_same_day_command_once(self):
         with self.chromium() as browser, browser.new_context(viewport=VIEWPORTS[1]) as context:
             page = context.new_page()

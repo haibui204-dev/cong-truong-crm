@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import re
 from secrets import token_urlsafe
+from struct import Struct
 from urllib.parse import parse_qs
 from uuid import UUID
 
@@ -34,7 +35,9 @@ ROOT = r"/api/workspaces/([^/]+)/projects/([^/]+)/materials"
 TASKS = r"/api/workspaces/([^/]+)/projects/([^/]+)/tasks(?:/([^/]+))?"
 BOQ = r"/api/workspaces/([^/]+)/projects/([^/]+)/boq(?:/(preview|imports/[^/]+|[1-9][0-9]{0,9}))?"
 SCHEDULE = r"/api/workspaces/([^/]+)/projects/([^/]+)/schedule(?:/(commands/[^/]+|[1-9][0-9]{0,9}))?"
-DIARY = r"/api/workspaces/([^/]+)/projects/([^/]+)/diary(?:/(commands/[^/]+|[0-9]{4}-[0-9]{2}-[0-9]{2}))?"
+DIARY = r"/api/workspaces/([^/]+)/projects/([^/]+)/diary(?:/(commands/[^/]+|[0-9]{4}-[0-9]{2}-[0-9]{2}(?:/history)?))?"
+DIARY_HISTORY = Struct(">IIH")  # snapshot version, exclusive boundary, project role
+DIARY_ROLES = {"member": 1, "manager": 2}
 QUANTITIES = r"/api/workspaces/([^/]+)/projects/([^/]+)/quantities(?:/(commands/[^/]+))?"
 PROGRESS = r"/api/workspaces/([^/]+)/projects/([^/]+)/progress"
 COUNTERPARTIES = r"/api/workspaces/([^/]+)/projects/([^/]+)/counterparties"
@@ -715,17 +718,43 @@ class App:
             return 200, diary.command_status(db, scope, uuid(route.split("/")[1]),
                                              session_hash=session_hash), []
         if route:
+            if session_hash is None:
+                raise MaterialError(401, "Session required")
+            day = route.removesuffix("/history")
+            more = day != route
             revision = None
-            if query:
+            if query or more:
                 try:
-                    fields = parse_qs(query, keep_blank_values=True, strict_parsing=True, max_num_fields=1)
+                    fields = parse_qs(query, keep_blank_values=True, strict_parsing=True, max_num_fields=2)
                 except ValueError as error:
                     raise MaterialError(400, "Invalid diary revision page") from error
+                expected = {"revision", "after"} if more else {"revision"}
                 size = fields.get("revision", [""])[0]
-                if set(fields) != {"revision"} or not re.fullmatch(r"[1-9][0-9]{0,9}", size):
+                if (set(fields) != expected or any(len(v) != 1 for v in fields.values())
+                        or not re.fullmatch(r"[1-9][0-9]{0,9}", size)):
                     raise MaterialError(400, "Invalid diary revision page")
                 revision = int(size)
-            result = diary.read(db, scope, route, revision, session_hash=session_hash)
+
+            # The session is signed context only, never bytes in the cursor.
+            def history_binding(selected):
+                return (f"diary-history/v1/{scope.workspace}/{scope.project}/{scope.actor}/"
+                        f"{session_hash.hex()}/{day}/{selected}/version-desc/{diary.HISTORY_SIZE}/")
+
+            if more:
+                raw = self.cursor(history_binding(revision), token=fields["after"][0],
+                                  size=DIARY_HISTORY.size)
+                upper, before, marker = DIARY_HISTORY.unpack(raw)
+                role = next((k for k, v in DIARY_ROLES.items() if v == marker), None)
+                result = diary.read_history(db, scope, day, revision, upper, before, role,
+                                            session_hash=session_hash)
+            else:
+                result = diary.read(db, scope, day, revision, session_hash=session_hash)
+            result["history_after"] = None
+            if result["history_truncated"]:
+                anchor = DIARY_HISTORY.pack(result["history_upper_version"],
+                                            result["history"][-1]["version"], DIARY_ROLES[result["role"]])
+                result["history_after"] = self.cursor(history_binding(result["selected_revision"]),
+                                                      anchor=anchor)
         else:
             try:
                 fields = parse_qs(query, keep_blank_values=True, strict_parsing=True, max_num_fields=2)
