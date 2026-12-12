@@ -7,11 +7,10 @@ const attendanceBase=base ? base.replace(/materials$/, "attendance") : null;
 let accountId=null, busy=false, after=null, loadedRange=null, correcting=null;
 function notice(message="") { $("notice").textContent=message; $("notice").hidden=!message; }
 function el(tag,text) { const node=document.createElement(tag); if (text!==undefined) node.textContent=text; return node; }
-function localDay(offset=0) {
-  const moment=new Date(); moment.setDate(moment.getDate()+offset);
-  const pad=value=>String(value).padStart(2,"0");
-  return `${moment.getFullYear()}-${pad(moment.getMonth()+1)}-${pad(moment.getDate())}`;
-}
+const vietnamDate=new Intl.DateTimeFormat("en-GB",{
+  timeZone:"Asia/Ho_Chi_Minh",calendar:"gregory",numberingSystem:"latn",
+  year:"numeric",month:"2-digit",day:"2-digit"
+});
 async function api(url,method="GET",payload=null) {
   const options={cache:"no-store",signal:AbortSignal.timeout(9000),headers:{},method};
   if (accountId) options.headers["X-CRM-Account"]=accountId;
@@ -100,9 +99,15 @@ async function load(append=false) {
   }
 }
 function prefillDates() {
-  if (!$("range-from").value) $("range-from").value=localDay(-6);
-  if (!$("range-to").value) $("range-to").value=localDay(0);
-  if (!$("record-date").value) $("record-date").value=localDay(0);
+  const {year,month,day}=Object.fromEntries(
+    vietnamDate.formatToParts(new Date()).map(({type,value})=>[type,value]));
+  const today=`${year}-${month}-${day}`;
+  // UTC is used only for calendar arithmetic on the Vietnam date.
+  const start=new Date(today+"T00:00:00Z");
+  start.setUTCDate(start.getUTCDate()-6);
+  if (!$("range-from").value) $("range-from").value=start.toISOString().slice(0,10);
+  if (!$("range-to").value) $("range-to").value=today;
+  if (!$("record-date").value) $("record-date").value=today;
 }
 $("reload").onclick=()=>run(()=>load(false));
 $("range-load").onclick=()=>run(()=>load(false));

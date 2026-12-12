@@ -488,3 +488,92 @@ def test_browser_pagination_keeps_the_loaded_attendance_range():
         expect(more).to_be_hidden()
         assert calls == [(initial, None), (applied, None), (applied, None), (initial, cursor_a),
                          (applied, None), (applied, cursor_b)]
+
+
+def test_browser_attendance_defaults_to_vietnam_business_day():
+    from datetime import datetime
+    from pathlib import Path
+    from urllib.parse import parse_qs, urlencode, urlsplit
+
+    from playwright.sync_api import expect, sync_playwright
+
+    assets = Path(__file__).resolve().parents[1] / "foundation" / "static"
+    origin = "http://127.0.0.1"
+    project = "/api/workspaces/11111111-1111-4111-8111-111111111111/projects/22222222-2222-4222-8222-222222222222"
+    cases = (
+        ("2026-12-31T16:59:59+00:00", "2026-12-25", "2026-12-31"),
+        ("2026-12-31T17:00:00+00:00", "2026-12-26", "2027-01-01"),
+    )
+
+    def verify(page, instant, start, end):
+        reads, writes = [], []
+
+        def serve(route):
+            request = route.request
+            url = urlsplit(request.url)
+            if url.path == "/attendance":
+                route.fulfill(path=assets / "attendance.html", content_type="text/html; charset=utf-8")
+            elif url.path == "/attendance.js":
+                route.fulfill(path=assets / "attendance.js", content_type="text/javascript; charset=utf-8")
+            elif url.path == "/style.css":
+                route.fulfill(body="", content_type="text/css")
+            elif url.path == project + "/attendance" and request.method == "POST":
+                writes.append(request.post_data_json)
+                route.fulfill(status=201, json={})
+            elif url.path == project + "/attendance":
+                query = parse_qs(url.query)
+                reads.append((query["from"][0], query["to"][0]))
+                route.fulfill(json={
+                    "account_id": "55555555-5555-4555-8555-555555555555",
+                    "account_name": "Tài khoản mẫu", "project_name": "Công trường mẫu",
+                    "totals": [], "active_entries": 0, "active_hours_total": "0.00",
+                    "after": None, "items": [],
+                })
+            else:
+                route.abort()
+
+        page.clock.set_fixed_time(datetime.fromisoformat(instant))
+        page.route("**/*", serve)
+        page.goto(origin + "/attendance?" + urlencode({"project": project + "/materials"}))
+        range_from, range_to, record_date = (
+            page.locator(selector) for selector in ("#range-from", "#range-to", "#record-date")
+        )
+        expect(page.locator("#loaded-range")).to_have_text(f"Đang xem: {start} → {end}")
+        expect(range_from).to_have_value(start)
+        expect(range_to).to_have_value(end)
+        expect(record_date).to_have_value(end)
+        assert reads == [(start, end)]
+
+        for selector, value in (
+            ("#record-crew", "Đội mẫu"),
+            ("#record-member", "Người mẫu"),
+            ("#record-role", "Thợ"),
+            ("#record-hours", "8"),
+        ):
+            page.locator(selector).fill(value)
+
+        # Reloading must use the user's entered range and must not replace the draft's date.
+        edited_start, edited_end, edited_record = "2026-12-21", "2026-12-24", "2026-12-23"
+        range_from.fill(edited_start)
+        range_to.fill(edited_end)
+        record_date.fill(edited_record)
+        page.locator("#range-load").click()
+        expect(page.locator("#loaded-range")).to_have_text(f"Đang xem: {edited_start} → {edited_end}")
+        expect(record_date).to_have_value(edited_record)
+        page.get_by_role("button", name="Lưu ngày công").click()
+        expect(record_date).to_have_value(end)
+        expect(range_from).to_have_value(edited_start)
+        expect(range_to).to_have_value(edited_end)
+        assert len(writes) == 1
+        assert writes[0]["business_date"] == edited_record
+        page.wait_for_function("!busy")
+        assert reads == [(start, end), (edited_start, edited_end), (edited_start, edited_end)]
+
+    with sync_playwright() as playwright, playwright.chromium.launch() as browser:
+        for timezone in ("UTC", "Asia/Ho_Chi_Minh"):
+            for instant, start, end in cases:
+                page = browser.new_page(timezone_id=timezone)
+                try:
+                    verify(page, instant, start, end)
+                finally:
+                    page.close()
