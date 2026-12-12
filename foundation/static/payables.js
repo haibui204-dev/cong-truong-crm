@@ -73,7 +73,14 @@ function renderPayable(result) {
   }
   const adjustments=$("payable-adjustments"); adjustments.replaceChildren();
   for (const row of result.adjustments || []) {
-    adjustments.append(el("li",`Điều chỉnh ${money(row.delta_vnd)} VND · ${row.reason} · ${row.status==="pending" ? "chờ phê duyệt" : "đã duyệt"}`));
+    const detail=`${money(row.delta_vnd)} VND · ${row.reason}`;
+    if (row.status==="approved" && row.legacy_single_step===true) {
+      adjustments.append(el("li",`Điều chỉnh lịch sử (trước quy trình hai bước) · ${detail}`));
+      continue;
+    }
+    const status=row.status==="pending" ? "chờ phê duyệt" :
+      row.status==="approved" ? "đã duyệt" : "chưa rõ trạng thái";
+    adjustments.append(el("li",`Điều chỉnh ${detail} · ${status}`));
   }
 }
 function resetDetail(message="") {

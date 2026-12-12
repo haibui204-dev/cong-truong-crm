@@ -424,8 +424,13 @@ def read(db, scope, payable_id, session_hash=None, *, pilot=None):
                = (x.workspace_id, x.project_id, x.evidence_id)
             WHERE x.workspace_id=%s AND x.project_id=%s AND x.payable_id=%s
             ORDER BY x.allocated_at, x.id""", (*project, payable_id)).fetchall()
+        # Migration 022 copied the original actor and timestamp to both steps.
+        # New approvals cannot reuse the proposer account. Absence of this
+        # exact backfill signature says nothing about person-level identity.
         adjustments = db.execute("""SELECT id, delta_vnd, reason, actor_id, adjusted_at,
-                status, proposed_by, approved_by, approved_at
+                status, proposed_by, approved_by, approved_at,
+                (status = 'approved' AND proposed_by = actor_id AND approved_by = actor_id
+                 AND approved_at = adjusted_at) AS legacy_single_step
             FROM payable_adjustments
             WHERE workspace_id=%s AND project_id=%s AND payable_id=%s
             ORDER BY adjusted_at, id""", (*project, payable_id)).fetchall()
@@ -452,6 +457,7 @@ def read(db, scope, payable_id, session_hash=None, *, pilot=None):
                                  "proposed_at": row["adjusted_at"].isoformat(),
                                  "approved_at": None if row["approved_at"] is None
                                  else row["approved_at"].isoformat(),
+                                 **({"legacy_single_step": True} if row["legacy_single_step"] else {}),
                                  **({"preexisting_at_start": pilot.preexisting_at_start(row["id"])}
                                     if pilot is not None else {})}
                                 for row in adjustments]}
