@@ -71,7 +71,7 @@ function preview({role="member",handle=()=>undefined,prompts=[]}={}) {
   for (const id of ["workspace","quantity-pending-panel","notice","retry-project"]) get(id).hidden=true;
   class Option { constructor(text,value){ this.textContent=text; this.value=value; } }
   vm.runInNewContext(source,{
-    URLSearchParams,AbortSignal,Intl,Option,
+    URLSearchParams,AbortSignal,Intl,Option,TextEncoder,
     crypto:{randomUUID:()=>"key-"+(++keys)},
     location:{search:"?project="+encodeURIComponent(base+"materials")},
     window:{prompt(message){ promptCalls.push(message); return prompts.length?prompts.shift():null; }},
@@ -91,8 +91,8 @@ function preview({role="member",handle=()=>undefined,prompts=[]}={}) {
       else if (call.path.startsWith("diary?")||call.path==="diary") routed=[200,{account_id:account,account_name:"Kiểm tra",project_name:"Dự án thử",today:"2026-12-12",items:[{diary_date:"2026-12-02",state:role==="manager"?"approved":"draft",version:role==="manager"?3:1,revision:1,crew:"Tổ A",work_done:"Đổ móng"}],after:null}];
       else if (call.path.startsWith("diary/")) routed=[200,detailFixture(role)];
       else routed=[200,{account_id:account,items:[],current_revision:1}];
-      const [status,data]=routed;
-      return {status,ok:status>=200 && status<300,json:async()=>{
+      const [status,data,mime="application/json; charset=utf-8"]=routed;
+      return {status,ok:status>=200 && status<300,headers:{get:name=>name==="content-type"?mime:null},json:async()=>{
         if (data===undefined) throw new SyntaxError("non-JSON fixture response");
         return data;
       }};
@@ -272,4 +272,194 @@ test("confirmed write with a 401 refreshing its list keeps a standalone read-onl
  await p.click("retry-project"); await p.start();
  assert.equal(p.get("workspace").hidden,false);
  assert.equal(p.calls.filter(x=>x.method==="POST").length,1);
+});
+
+function fixtureDayReceipt(record,mutate={}) {
+  const save=record.action==="save";
+  const revision=save ? record.base_revision+1 : record.revision;
+  const state=save ? "draft" : {submit:"submitted",approve:"approved",reopen:"reopened"}[record.action];
+  return {diary_date:record.diary_date,version:record.version+1,revision,state,action:record.action,
+    occurred_at:"2026-12-12T00:00:00Z",...mutate};
+}
+function dayPosts(p) { return p.calls.filter(call=>call.method==="POST" && call.path==="diary"); }
+test("ordinary diary recovery and refresh panels are outside the private workspace",()=>{
+  const workspace=markup.indexOf('id="workspace"');
+  for (const id of ["retry-panel","check-day-write","saved-panel","refresh-saved"])
+    assert.ok(markup.indexOf('id="'+id+'"')>=0 && markup.indexOf('id="'+id+'"')<workspace,id);
+});
+test("ordinary diary save can check only its original receipt after authentication interruption",async()=>{
+  let original,stage="initial";
+  const p=await startPreview({handle:call=>{
+    if (call.method==="POST" && call.path==="diary") { original=call.body; return [201,undefined]; }
+    if (call.path==="diary/commands/key-1") {
+      assert.equal(call.headers["X-CRM-Account"],account);
+      assert.equal(call.method,"GET");
+      if (stage==="expired") return [401,{message:"Hãy đăng nhập."}];
+      if (stage==="other") return [403,{message:"Phiên không khớp."}];
+      if (stage==="missing") return [404,{message:"Chưa có biên nhận."}];
+      if (stage==="wrong") return [200,fixtureDayReceipt(original,{version:original.version+2})];
+      return [200,fixtureDayReceipt(original)];
+    }
+    if (stage==="other" && call.path.startsWith("diary?"))
+      return [200,{...detailFixture("member"),account_id:"different",items:[]}];
+  }});
+  await p.submit("editor");
+  assert.equal(p.get("retry-panel").hidden,false);
+  assert.equal(dayPosts(p).length,1);
+  p.get("work-done").value="Nội dung không được gửi lần hai";
+  stage="expired";
+  await p.click("check-day-write");
+  assert.equal(p.get("workspace").hidden,true);
+  assert.equal(p.get("retry-panel").hidden,false);
+  assert.equal(p.get("retry").disabled,true);
+  assert.equal(p.get("day-receipt-only").hidden,false);
+  stage="other";
+  await p.click("retry-project");
+  assert.equal(p.get("workspace").hidden,true,"wrong account cannot reopen");
+  await p.click("check-day-write");
+  assert.equal(p.get("retry-panel").hidden,false,"wrong account cannot clear pending");
+  stage="missing";
+  await p.click("retry-project");
+  assert.equal(p.get("workspace").hidden,false);
+  const before=p.calls.length;
+  p.get("diary-date").value="";
+  await p.click("check-day-write");
+  assert.deepEqual(p.calls.slice(before).map(c=>c.path),["diary/commands/key-1"],"only bound GET, independent of form state");
+  assert.equal(p.get("retry-panel").hidden,false);
+  assert.equal(p.get("retry").disabled,true);
+  await p.click("retry");
+  await p.submit("editor");
+  assert.equal(dayPosts(p).length,1);
+  assert.equal(p.keyCount(),1);
+  stage="wrong";
+  await p.click("check-day-write");
+  assert.equal(p.get("retry-panel").hidden,false,"wrong version stays pending");
+  stage="match";
+  await p.click("check-day-write");
+  assert.equal(p.get("retry-panel").hidden,true);
+  assert.equal(p.get("saved-panel").hidden,false);
+  await p.click("refresh-saved");
+  assert.equal(p.get("saved-panel").hidden,true);
+  assert.equal(dayPosts(p).length,1);
+});
+test("ordinary diary submit keeps same-key retry in an uninterrupted session only",async()=>{
+  let posted=0;
+  const p=await startPreview({handle:call=>{
+    if (call.method==="POST" && call.path==="diary")
+      return ++posted===1 ? [201,fixtureDayReceipt(call.body,{state:"approved"})] : [201,fixtureDayReceipt(call.body)];
+  }});
+  await p.click("submit");
+  assert.equal(p.get("retry-panel").hidden,false,"wrong submitted state does not confirm");
+  assert.equal(p.get("retry").disabled,false);
+  await p.click("retry");
+  assert.equal(p.get("retry-panel").hidden,true);
+  assert.equal(p.get("saved-panel").hidden,true);
+  assert.deepEqual(dayPosts(p).map(c=>c.body),[dayPosts(p)[0].body,dayPosts(p)[0].body]);
+  assert.equal(p.keyCount(),1);
+});
+test("ordinary diary confirmed write retains an accessible read-only refresh after a later 401",async()=>{
+  let committed=false,renewed=false;
+  const p=await startPreview({handle:call=>{
+    if (call.method==="POST" && call.path==="diary") {
+      committed=true;
+      return [201,fixtureDayReceipt(call.body)];
+    }
+    if (committed && !renewed && call.path.startsWith("diary?")) return [401,{message:"Hãy đăng nhập."}];
+  }});
+  await p.submit("editor");
+  assert.equal(p.get("workspace").hidden,true);
+  assert.equal(p.get("retry-panel").hidden,true);
+  assert.equal(p.get("saved-panel").hidden,false);
+  assert.equal(p.get("refresh-saved").disabled,false,"button is outside the hidden workspace");
+  renewed=true;
+  await p.click("refresh-saved");
+  assert.equal(p.get("workspace").hidden,false);
+  assert.equal(p.get("saved-panel").hidden,true);
+  assert.equal(dayPosts(p).length,1);
+});
+test("ordinary diary denied manual retry switches to read-only reconciliation without discarding receipt reference",async()=>{
+  let original,requests=0;
+  const p=await startPreview({handle:call=>{
+    if (call.method==="POST" && call.path==="diary") {
+      if (++requests===1) { original=call.body; return [201,undefined]; }
+      assert.deepEqual(call.body,original);
+      return [403,{message:"Hãy đăng nhập."}];
+    }
+    if (call.path==="diary/commands/key-1") return [200,fixtureDayReceipt(original)];
+  }});
+  await p.submit("editor");
+  await p.click("retry");
+  assert.equal(p.get("workspace").hidden,true);
+  assert.equal(p.get("retry-panel").hidden,false);
+  assert.equal(p.get("retry").disabled,true);
+  await p.click("check-day-write");
+  assert.equal(p.get("retry-panel").hidden,true);
+  assert.equal(p.get("saved-panel").hidden,false);
+  assert.equal(requests,2,"one original and one deliberately denied retry, no further POST");
+});
+
+test("quantity Check remains read-only and reachable even when an ordinary diary command remains unknown",async()=>{
+  let quantity,day;
+  const p=await startPreview({handle:call=>{
+    if (call.method==="POST" && call.path==="quantities") { quantity=call.body; return [201,undefined]; }
+    if (call.method==="POST" && call.path==="diary") { day=call.body; return [201,undefined]; }
+    if (call.path==="diary/commands/"+day?.key) return [404,{message:"Không tìm thấy hồ sơ hoặc dự án."}];
+    if (call.path==="quantities/commands/"+quantity?.key) return [200,fixtureReceipt(quantity)];
+  }});
+  await p.submit("quantity-form");
+  assert.equal(p.get("quantity-pending-panel").hidden,false);
+  await p.submit("editor");
+  assert.ok(day,"ordinary diary save can coexist with unresolved quantity");
+  await p.click("check-day-write");
+  assert.equal(p.get("retry-panel").hidden,false);
+  assert.equal(p.get("quantity-retry-write").disabled,true);
+  const before=p.calls.length;
+  await p.click("quantity-check-write");
+  assert.deepEqual(p.calls.slice(before).map(c=>[c.method,c.path]),[["GET","quantities/commands/"+quantity.key]]);
+  assert.equal(p.get("quantity-pending-panel").hidden,true);
+  assert.equal(p.get("retry-panel").hidden,false,"resolving quantities cannot clear the diary day");
+  assert.equal(p.calls.filter(c=>c.method==="POST").length,2);
+});
+test("ordinary diary permits correcting only a first proven application-side size rejection",async()=>{
+  let posts=0;
+  const p=await startPreview({handle:call=>{
+    if (call.method!=="POST" || call.path!=="diary") return;
+    if (++posts===1) {
+      assert.ok(Buffer.byteLength(JSON.stringify(call.body),"utf8")>65536);
+      return [413,{message:"Dữ liệu gửi vượt giới hạn."}];
+    }
+    return [201,fixtureDayReceipt(call.body)];
+  }});
+  p.get("work-done").value="界".repeat(22000);
+  await p.submit("editor");
+  assert.equal(p.get("retry-panel").hidden,true);
+  assert.match(p.get("notice").textContent,/vượt giới hạn/);
+  p.get("work-done").value="Đã rút gọn";
+  await p.submit("editor");
+  assert.deepEqual(dayPosts(p).map(c=>c.body.key),["key-1","key-2"]);
+  assert.equal(p.get("retry-panel").hidden,true);
+});
+test("ordinary diary does not discard an unknown attempt on non-app 413 or a later exact retry 413",async()=>{
+  const message={message:"Dữ liệu gửi vượt giới hạn."};
+  for (const scenario of ["non-app","smaller","after-unknown"]) {
+    let posts=0;
+    const p=await startPreview({handle:call=>{
+      if (call.method!=="POST" || call.path!=="diary") return;
+      posts++;
+      if (scenario==="non-app") return [413,message,"text/html"];
+      if (scenario==="after-unknown" && posts===1) return [201,undefined];
+      return [413,message];
+    }});
+    if (scenario!=="smaller") p.get("work-done").value="界".repeat(22000);
+    await p.submit("editor");
+    assert.equal(p.get("retry-panel").hidden,false,scenario);
+    if (scenario==="after-unknown") {
+      await p.click("retry");
+      assert.equal(p.get("retry-panel").hidden,false,scenario);
+      assert.deepEqual(dayPosts(p).map(c=>c.body.key),["key-1","key-1"]);
+    }
+    await p.submit("editor");
+    assert.equal(dayPosts(p).length,scenario==="after-unknown"?2:1,scenario);
+    assert.equal(p.keyCount(),1,scenario);
+  }
 });
