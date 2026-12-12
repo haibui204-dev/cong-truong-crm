@@ -145,6 +145,138 @@ class RecoveryTests(unittest.TestCase):
         self.assertNotEqual(*cluster_ids)
         return source_dsn, target_dsn, source_container, target_container
 
+    def test_restore_diary_history_and_authorized_replay_after_resubmit(self):
+        """#27: same submitted revision, different workflow version after reopening."""
+        from test_postgres_diary import boq_line, decision, diary_save, schedule_baseline, schedule_item
+
+        source_dsn, target_dsn, source_container, target_container = self.verified_clusters()
+        source = self.fixture_for(source_dsn)
+        author, manager, outside = seed(source.owner, source.schema)
+        source.configure()
+        # Hold the signing key constant so rotation cannot mask a missing session binding.
+        cursor_key = token_bytes(32)
+        app = App(source.runtime_dsn, source.schema, ORIGIN, cursor_key)
+        writer, reviewer = self.login(app, author), self.login(app, manager)
+        base = f"/api/workspaces/{author['workspace']}/projects/{author['project']}"
+        path, day = base + "/diary", "2026-12-02"
+
+        def post(route, cookie, payload, expected=201):
+            status, result, _ = request(app, "POST", route, payload, cookie=cookie)
+            self.assertEqual(expected, status, result)
+            return result
+
+        post(base + "/boq", reviewer, dict(key=str(uuid4()), base_version=0, rows=[boq_line("MONG")]))
+        status, boq, _ = request(app, "GET", base + "/boq/1", cookie=reviewer)
+        self.assertEqual(200, status)
+        task = schedule_item(boq_id=boq["items"][0]["id"])
+        post(base + "/schedule", reviewer, schedule_baseline(1, task))
+
+        # 19 saves + 7 submit/approve/reopen cycles + resubmission: 20 + 20 + 1 events.
+        first = diary_save(task["id"], day=day)
+        saved = post(path, writer, first)
+        for version in range(1, 19):
+            post(path, writer, diary_save(task["id"], day=day, base_revision=version,
+                                          version=version, crew="Tổ móng B"))
+        for version in range(19, 40, 3):
+            post(path, writer, decision("submit", day, 19, version), 200)
+            approval = decision("approve", day, 19, version + 1)
+            approved = post(path, reviewer, approval, 200)
+            post(path, reviewer, decision("reopen", day, 19, version + 2, reason="Bổ sung"), 200)
+        post(path, writer, decision("submit", day, 19, 40), 200)
+
+        def snapshot(db):
+            # Include actor, command key, fingerprint, original time and every child row.
+            return {
+                "day": db.execute("SELECT * FROM diary_days ORDER BY diary_date").fetchall(),
+                "revisions": db.execute("SELECT * FROM diary_revisions ORDER BY revision").fetchall(),
+                "labor": db.execute("SELECT * FROM diary_labor ORDER BY revision, position").fetchall(),
+                "materials": db.execute("SELECT * FROM diary_materials ORDER BY revision, position").fetchall(),
+                "events": db.execute("SELECT * FROM diary_events ORDER BY version").fetchall(),
+            }
+
+        detail = f"{path}/{day}?revision=1"
+        history = f"{path}/{day}/history?revision=1&after="
+
+        def traverse(current, cookie):
+            status, head, _ = request(current, "GET", path + "/" + day, cookie=cookie)
+            self.assertEqual(200, status, head)
+            self.assertEqual((19, 41, ["approve"]), (head["selected_revision"], head["version"], head["actions"]))
+            status, page, _ = request(current, "GET", detail, cookie=cookie)
+            self.assertEqual(200, status, page)
+            self.assertEqual((19, 41, "submitted", 19, [], first["crew"]),
+                             (page["revision"], page["version"], page["state"], page["approved_revision"],
+                              page["actions"], page["revision_detail"]["crew"]))
+            cursor = page["history_after"]
+            events = []
+            for size in (20, 20, 1):
+                self.assertEqual((day, 1, 41, size),
+                                 (page["diary_date"], page["selected_revision"],
+                                  page["history_upper_version"], len(page["history"])))
+                events.extend(page["history"])
+                if size == 1:
+                    self.assertFalse(page["history_truncated"])
+                    self.assertIsNone(page["history_after"])
+                    break
+                self.assertTrue(page["history_truncated"])
+                status, page, _ = request(current, "GET", history + page["history_after"], cookie=cookie)
+                self.assertEqual(200, status, page)
+                self.assertFalse({"actions", "revision_detail", "version"} & page.keys())
+            self.assertEqual(list(range(41, 0, -1)), [event["version"] for event in events])
+            self.assertFalse(any({"command_key", "fingerprint", "actor_id"} & e.keys() for e in events))
+            return events, cursor
+
+        rows = snapshot(source.owner)
+        self.assertEqual((1, 19, 38, 38, 41), tuple(map(len, rows.values())))
+        events, prior_cursor = traverse(app, reviewer)
+        target = self.fixture_for(target_dsn)
+        target.schema = source.schema
+        target.owner = target.migration()
+        self.assertIsNone(target.owner.execute(
+            "SELECT to_regnamespace(%s) AS oid", (target.schema,)).fetchone()["oid"])
+        with TemporaryFile() as archive:
+            docker(source_container, "pg_dump", "--format=custom", "--strict-names",
+                   "--schema=" + source.schema, stdout=archive)
+            self.assertGreater(archive.tell(), 0)
+            archive.seek(0)
+            docker(target_container, "pg_restore", "--single-transaction", "--exit-on-error",
+                   "--no-owner", "--no-acl", "--role=" + target.owner_role, stdin=archive)
+        self.assertEqual(rows, snapshot(target.owner))
+        target.migrate()
+        with target.owner.transaction():
+            target.configure()
+            self.assertEqual(2, target.owner.execute("DELETE FROM sandbox_sessions").rowcount)
+        restored = App(target.runtime_dsn, target.schema, ORIGIN, cursor_key)
+        self.assertEqual(401, request(restored, "GET", detail, cookie=reviewer)[0])
+        self.assertEqual(401, request(restored, "POST", path, first, cookie=writer)[0])
+        writer, reviewer = self.login(restored, author), self.login(restored, manager)
+        self.assertEqual(400, request(restored, "GET", history + prior_cursor, cookie=reviewer)[0])
+        self.assertEqual(404, request(restored, "GET", detail, cookie=self.login(restored, outside))[0])
+        self.assertEqual(events, traverse(restored, reviewer)[0])
+
+        # The last committed approval used the same content (19) but workflow 38, not 41.
+        for cookie, payload, receipt, code in ((writer, first, saved, 201), (reviewer, approval, approved, 200)):
+            lookup = path + "/commands/" + payload["key"]
+            self.assertEqual((200, receipt), request(restored, "GET", lookup, cookie=cookie)[:2])
+            self.assertEqual((code, receipt), request(restored, "POST", path, payload, cookie=cookie)[:2])
+        stale = dict(approval, key=str(uuid4()))
+        self.assertEqual(409, request(restored, "POST", path, stale, cookie=reviewer)[0])
+        self.assertEqual(404, request(restored, "GET", path + "/commands/" + stale["key"], cookie=reviewer)[0])
+        # Now try a valid current decision with the old key. Only a fingerprint conflict should reject it.
+        changed = dict(approval, version=41)
+        self.assertEqual(409, request(restored, "POST", path, changed, cookie=reviewer)[0])
+        self.assertEqual(404, request(restored, "GET", path + "/commands/" + approval["key"], cookie=writer)[0])
+
+        runtime = target.runtime()
+        for statement in ("UPDATE diary_days SET author_id=author_id", "UPDATE diary_revisions SET crew=crew",
+                          "UPDATE diary_labor SET trade=trade", "UPDATE diary_materials SET name=name",
+                          "UPDATE diary_events SET reason=reason"):
+            with self.subTest(statement=statement):
+                with self.assertRaises(psycopg.errors.InsufficientPrivilege), runtime.transaction():
+                    runtime.execute(statement)
+                with self.assertRaises(psycopg.errors.CheckViolation), target.owner.transaction():
+                    target.owner.execute(statement)
+        self.assertEqual(rows, snapshot(target.owner))
+
     def test_restore_late_verified_payment_preserves_original_and_restatement_once(self):
         source_dsn, target_dsn, source_container, target_container = self.verified_clusters()
 
