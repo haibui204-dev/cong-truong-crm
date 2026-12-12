@@ -182,8 +182,11 @@ class BudgetCashflowTests(LoopbackProcessFixture, BrowserFixture):
         self.assertEqual(201, status, submitted)
         approve = dict(action="approve", key=str(uuid4()), claim_id=claim_id,
                        revision=1, note="Đã duyệt")
+        # OD-3: approval must come from a manager independent of the
+        # creator/submitter above.
+        reviewer, _ = self.independent_manager()
         with self.fixture.fixed_audit_default("claim_decisions", "decided_at", decided_at):
-            status, approved = self.http(setup["manager"], "POST", self.claims_path, approve)
+            status, approved = self.http(reviewer, "POST", self.claims_path, approve)
         self.assertEqual(201, status, approved)
         return claim_id
 
@@ -549,7 +552,8 @@ class BudgetCashflowTests(LoopbackProcessFixture, BrowserFixture):
             action="submit", key=str(uuid4()), claim_id=returned["claim_id"],
             revision=1))
         self.assertEqual(201, status, submitted)
-        status, returned = self.http(manager, "POST", self.claims_path, dict(
+        reviewer, _ = self.independent_manager()
+        status, returned = self.http(reviewer, "POST", self.claims_path, dict(
             action="return", key=str(uuid4()), claim_id=returned["claim_id"],
             revision=1, reason="Thiếu chứng từ"))
         self.assertEqual(201, status, returned)
