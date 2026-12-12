@@ -359,7 +359,7 @@ def _return(db, scope, project, data, key, fingerprint, pilot=None):
     decisions = _decisions_of(db, project, data["claim_id"], data["revision"])
     if _state(decisions) != "submitted":
         raise MaterialError(409, "Only a submitted claim revision can be returned")
-<    _require_independent_decider(db, scope, project, data["claim_id"])
+    _require_independent_decider(db, scope, project, data["claim_id"])
     if pilot is not None:
         pilot.require_independent(scope, (claim["created_by"], row["actor_id"],
             *(item["actor_id"] for item in decisions if item["action"] == "submit")))
@@ -407,7 +407,7 @@ def _approve(db, scope, project, data, key, fingerprint, pilot=None):
     decisions = _decisions_of(db, project, data["claim_id"], data["revision"])
     if _state(decisions) != "submitted":
         raise MaterialError(409, "Only a submitted claim revision can be approved")
-<    _require_independent_decider(db, scope, project, data["claim_id"])
+    _require_independent_decider(db, scope, project, data["claim_id"])
     if pilot is not None:
         pilot.require_independent(scope, (claim["created_by"], row["actor_id"],
             *(item["actor_id"] for item in decisions if item["action"] == "submit")))
