@@ -3,9 +3,10 @@
 Every scenario runs against real PostgreSQL through the HTTP API with the
 service's own runtime connections. The executed card fixture is:
 
-* budget 100,000,000 on work item MONG; recognized payable 30,000,000 plus
-  issued purchase-order commitment 25,000,000 -> actual 55,000,000, variance
-  +45,000,000 explained by exactly those two source components;
+* budget 100,000,000 on work item MONG; recognized cost 30,000,000 plus
+  issued purchase-order commitments 25,000,000 reported separately ->
+  variance vs recognized +70,000,000, exposure variance +45,000,000,
+  explained by exactly those two source components;
 * a replacement budget keeps revision 1 readable with its approval actor/time
   while the current revision is unambiguous and actuals stay bound to source
   rows;
@@ -165,27 +166,33 @@ class BudgetCashflowTests(LoopbackProcessFixture, BrowserFixture):
                 "certificate_id": certificate["certificate_id"],
                 "boq_version": boq_version, "item_id": item_id, "boq_ids": ids}
 
-    def approved_claim(self, setup, amount=30_000_000):
+    def approved_claim(self, setup, amount=30_000_000, *, decided_at=None,
+                       certificate_id=None, party_type="owner", party_id=None):
         status, draft = self.http(
             setup["manager"], "POST", self.claims_path,
-            dict(action="create", key=str(uuid4()), party_type="owner",
-                 party_id=setup["party_id"], amount_vnd=amount,
-                 certificates=[dict(certificate_id=setup["certificate_id"],
+            dict(action="create", key=str(uuid4()), party_type=party_type,
+                 party_id=party_id or setup["party_id"], amount_vnd=amount,
+                 certificates=[dict(certificate_id=certificate_id
+                                    or setup["certificate_id"],
                                     amount_vnd=amount)], note=None))
         self.assertEqual(201, status, draft)
         claim_id = draft["claim_id"]
         status, submitted = self.http(setup["manager"], "POST", self.claims_path, dict(
             action="submit", key=str(uuid4()), claim_id=claim_id, revision=1))
         self.assertEqual(201, status, submitted)
-        status, approved = self.http(setup["manager"], "POST", self.claims_path, dict(
-            action="approve", key=str(uuid4()), claim_id=claim_id, revision=1,
-            note="Đã duyệt"))
+        approve = dict(action="approve", key=str(uuid4()), claim_id=claim_id,
+                       revision=1, note="Đã duyệt")
+        if decided_at is not None:
+            approve["decided_at"] = decided_at
+        status, approved = self.http(setup["manager"], "POST", self.claims_path, approve)
         self.assertEqual(201, status, approved)
         return claim_id
 
-    def recognize(self, manager, claim_id):
-        status, payable = self.http(manager, "POST", self.payables_path, dict(
-            action="recognize", key=str(uuid4()), claim_id=claim_id, revision=1))
+    def recognize(self, manager, claim_id, *, recognized_at=None):
+        payload = dict(action="recognize", key=str(uuid4()), claim_id=claim_id, revision=1)
+        if recognized_at is not None:
+            payload["recognized_at"] = recognized_at
+        status, payable = self.http(manager, "POST", self.payables_path, payload)
         self.assertEqual(201, status, payable)
         return payable
 
@@ -288,9 +295,15 @@ class BudgetCashflowTests(LoopbackProcessFixture, BrowserFixture):
         self.assertEqual(100_000_000, line["budget_vnd"])
         self.assertEqual(30_000_000, line["recognized_payables_vnd"])
         self.assertEqual(25_000_000, line["committed_purchase_orders_vnd"])
-        self.assertEqual(55_000_000, line["actual_vnd"])
-        self.assertEqual(45_000_000, line["variance_vnd"])
-        # The breakdown has exactly two distinct components that sum to actual.
+        # Recognized cost and commitments are separate measures (A3):
+        # commitments never inflate actual cost.
+        self.assertEqual(30_000_000, line["recognized_cost_vnd"])
+        self.assertEqual(25_000_000, line["commitments_vnd"])
+        self.assertEqual(55_000_000, line["exposure_vnd"])
+        self.assertEqual(30_000_000, line["actual_vnd"])  # deprecated alias
+        self.assertEqual(70_000_000, line["variance_vnd"])
+        self.assertEqual(45_000_000, line["exposure_variance_vnd"])
+        # The breakdown has exactly two distinct components summing to exposure.
         self.assertEqual(1, len(line["sources"]["recognized_payables"]))
         self.assertEqual(1, len(line["sources"]["committed_purchase_orders"]))
         payables = line["sources"]["recognized_payables"]
@@ -301,15 +314,25 @@ class BudgetCashflowTests(LoopbackProcessFixture, BrowserFixture):
         self.assertEqual(setup["order"]["purchase_order_id"],
                          orders[0]["purchase_order_id"])
         self.assertEqual(25_000_000, orders[0]["amount_vnd"])
-        self.assertEqual(line["actual_vnd"],
-                         sum(row["amount_vnd"] for row in payables)
-                         + sum(row["amount_vnd"] for row in orders))
-        self.assertEqual(line["budget_vnd"] - line["actual_vnd"], line["variance_vnd"])
+        self.assertEqual(line["recognized_cost_vnd"],
+                         sum(row["amount_vnd"] for row in payables))
+        self.assertEqual(line["commitments_vnd"],
+                         sum(row["amount_vnd"] for row in orders))
+        self.assertEqual(line["exposure_vnd"],
+                         line["recognized_cost_vnd"] + line["commitments_vnd"])
+        self.assertEqual(line["budget_vnd"] - line["recognized_cost_vnd"],
+                         line["variance_vnd"])
+        self.assertEqual(line["budget_vnd"] - line["exposure_vnd"],
+                         line["exposure_variance_vnd"])
         self.assertEqual({"budget_vnd": 100_000_000,
                           "recognized_payables_vnd": 30_000_000,
                           "committed_purchase_orders_vnd": 25_000_000,
-                          "actual_vnd": 55_000_000,
-                          "variance_vnd": 45_000_000}, result["totals"])
+                          "recognized_cost_vnd": 30_000_000,
+                          "commitments_vnd": 25_000_000,
+                          "exposure_vnd": 55_000_000,
+                          "actual_vnd": 30_000_000,
+                          "variance_vnd": 70_000_000,
+                          "exposure_variance_vnd": 45_000_000}, result["totals"])
 
         # Re-running the report is stable: no derived row is stored or mutated.
         self.assertEqual(result, self.read_budget(manager))
@@ -348,8 +371,11 @@ class BudgetCashflowTests(LoopbackProcessFixture, BrowserFixture):
         self.assertEqual(str(self.manager["account"]), history[0]["approved_by"])
         self.assertTrue(history[0]["approved_at"])
         # Actuals keep rolling up from the same source rows, not from budgets.
-        self.assertEqual(55_000_000, line["actual_vnd"])
-        self.assertEqual(65_000_000, line["variance_vnd"])
+        self.assertEqual(30_000_000, line["actual_vnd"])
+        self.assertEqual(30_000_000, line["recognized_cost_vnd"])
+        self.assertEqual(55_000_000, line["exposure_vnd"])
+        self.assertEqual(90_000_000, line["variance_vnd"])
+        self.assertEqual(65_000_000, line["exposure_variance_vnd"])
         self.assertEqual(setup["payable"]["payable_id"],
                          line["sources"]["recognized_payables"][0]["payable_id"])
         self.assertEqual(setup["order"]["purchase_order_id"],
@@ -391,35 +417,62 @@ class BudgetCashflowTests(LoopbackProcessFixture, BrowserFixture):
 
         parties = {row["counterparty_id"]: row for row in result["counterparties"]}
         self.assertEqual(2, len(parties))
+        # Signed/gross measures (A3): owner claim is expected inflow, the
+        # supplier PO expected outflow; signed movement is receipts - paid.
         client = parties[setup["party_id"]]
-        self.assertEqual((30_000_000, 10_000_000, -20_000_000),
-                         (client["expected_vnd"], client["recorded_vnd"],
+        self.assertEqual((30_000_000, 0, 30_000_000, 0, 10_000_000, -10_000_000,
+                          10_000_000, -40_000_000, 30_000_000, 10_000_000,
+                          -10_000_000),
+                         (client["expected_inflow_vnd"], client["expected_outflow_vnd"],
+                          client["signed_expected_net_vnd"], client["receipts_vnd"],
+                          client["disbursements_vnd"], client["signed_net_movement_vnd"],
+                          client["gross_recorded_volume_vnd"],
+                          client["recorded_vs_expected_variance_vnd"],
+                          client["expected_vnd"], client["recorded_vnd"],
                           client["net_position_vnd"]))
         supplier = parties[setup["supplier_id"]]
-        self.assertEqual((25_000_000, 0, -25_000_000),
-                         (supplier["expected_vnd"], supplier["recorded_vnd"],
+        self.assertEqual((0, 25_000_000, -25_000_000, 0, 0, 0, 25_000_000,
+                          25_000_000, 0, 0),
+                         (supplier["expected_inflow_vnd"], supplier["expected_outflow_vnd"],
+                          supplier["signed_expected_net_vnd"],
+                          supplier["signed_net_movement_vnd"],
+                          supplier["gross_recorded_volume_vnd"],
+                          supplier["recorded_vs_expected_variance_vnd"],
+                          supplier["expected_vnd"], supplier["recorded_vnd"],
                           supplier["net_position_vnd"]))
         totals = result["totals"]
         self.assertEqual((30_000_000, 25_000_000, 55_000_000),
                          (totals["expected_claims_vnd"],
                           totals["expected_purchase_orders_vnd"],
                           totals["expected_vnd"]))
+        self.assertEqual((30_000_000, 25_000_000, 5_000_000),
+                         (totals["expected_inflow_vnd"], totals["expected_outflow_vnd"],
+                          totals["signed_expected_net_vnd"]))
         self.assertEqual((0, 10_000_000, 10_000_000),
                          (totals["receipts_vnd"], totals["disbursements_vnd"],
                           totals["recorded_vnd"]))
-        self.assertEqual(-45_000_000, totals["net_position_vnd"])
+        self.assertEqual((-10_000_000, 10_000_000, -15_000_000, -10_000_000),
+                         (totals["signed_net_movement_vnd"],
+                          totals["gross_recorded_volume_vnd"],
+                          totals["recorded_vs_expected_variance_vnd"],
+                          totals["net_position_vnd"]))
         # Reproduce the sums from the source rows inside the test.
         expected_sum = sum(row["amount_vnd"] for row in expected)
         recorded_sum = sum(row["amount_vnd"] for row in result["recorded_rows"])
         self.assertEqual(expected_sum, totals["expected_vnd"])
+        self.assertEqual(recorded_sum, totals["gross_recorded_volume_vnd"])
         self.assertEqual(recorded_sum, totals["recorded_vnd"])
+        self.assertEqual(totals["receipts_vnd"] - totals["disbursements_vnd"],
+                         totals["signed_net_movement_vnd"])
         self.assertEqual(expected_sum,
                          sum(row["expected_vnd"] for row in result["counterparties"]))
         self.assertEqual(recorded_sum,
                          sum(row["recorded_vnd"] for row in result["counterparties"]))
-        self.assertEqual(totals["net_position_vnd"],
-                         sum(row["net_position_vnd"]
+        self.assertEqual(totals["signed_net_movement_vnd"],
+                         sum(row["signed_net_movement_vnd"]
                              for row in result["counterparties"]))
+        self.assertEqual(totals["net_position_vnd"],
+                         totals["signed_net_movement_vnd"])
         # Exclusions are explicit, not silently dropped.
         self.assertEqual({"claims_not_approved_in_period": 0,
                           "claims_without_decision": 0,
@@ -441,19 +494,48 @@ class BudgetCashflowTests(LoopbackProcessFixture, BrowserFixture):
                           for row in result["recorded_rows"]])
         party = next(row for row in result["counterparties"]
                      if row["counterparty_id"] == setup["party_id"])
-        self.assertEqual((0, 5_000_000, 5_000_000, 5_000_000),
+        self.assertEqual((0, 5_000_000, 5_000_000, 5_000_000, 5_000_000),
                          (party["expected_vnd"], party["receipts_vnd"],
-                          party["recorded_vnd"], party["net_position_vnd"]))
+                          party["recorded_vnd"], party["signed_net_movement_vnd"],
+                          party["net_position_vnd"]))
         self.assertEqual(5_000_000, result["totals"]["receipts_vnd"])
+        self.assertEqual(5_000_000, result["totals"]["gross_recorded_volume_vnd"])
 
         empty = self.read_cashflow(manager, "2020-01-01", "2020-01-31")
         self.assertEqual([], empty["expected_rows"])
         self.assertEqual([], empty["recorded_rows"])
         self.assertEqual([], empty["counterparties"])
         self.assertEqual({"expected_claims_vnd": 0, "expected_purchase_orders_vnd": 0,
-                          "expected_vnd": 0, "receipts_vnd": 0,
-                          "disbursements_vnd": 0, "recorded_vnd": 0,
+                          "expected_inflow_vnd": 0, "expected_outflow_vnd": 0,
+                          "signed_expected_net_vnd": 0, "receipts_vnd": 0,
+                          "disbursements_vnd": 0, "signed_net_movement_vnd": 0,
+                          "gross_recorded_volume_vnd": 0,
+                          "recorded_vs_expected_variance_vnd": 0,
+                          "expected_vnd": 0, "recorded_vnd": 0,
                           "net_position_vnd": 0}, empty["totals"])
+
+    def test_cashflow_ten_in_ten_out_signed_zero_gross_twenty(self):
+        """A3 card: VND 10m in + 10m out -> signed movement 0, gross 20m."""
+        setup = self.finance_fixture()
+        manager = setup["manager"]
+        status, advance = self.http(manager, "POST", self.advances_path, dict(
+            action="advance", key=str(uuid4()), counterparty_id=setup["party_id"],
+            agreement_id=setup["agreement_id"], amount_vnd=10_000_000,
+            received_on="2026-12-01", note=None))
+        self.assertEqual(201, status, advance)
+        self.evidence(manager, setup["party_id"], 10_000_000, "UNC-10-10",
+                      "2026-12-01")
+        result = self.read_cashflow(manager, "2026-12-01", "2026-12-01")
+        party = next(row for row in result["counterparties"]
+                     if row["counterparty_id"] == setup["party_id"])
+        self.assertEqual((10_000_000, 10_000_000, 0, 20_000_000, 0),
+                         (party["receipts_vnd"], party["disbursements_vnd"],
+                          party["signed_net_movement_vnd"],
+                          party["gross_recorded_volume_vnd"],
+                          party["net_position_vnd"]))
+        self.assertEqual((0, 20_000_000),
+                         (result["totals"]["signed_net_movement_vnd"],
+                          result["totals"]["gross_recorded_volume_vnd"]))
 
     def test_cashflow_excludes_unapproved_and_draft_rows_explicitly(self):
         setup = self.certified_basis()
@@ -515,8 +597,11 @@ class BudgetCashflowTests(LoopbackProcessFixture, BrowserFixture):
         self.assertEqual(200, status, other)
         self.assertEqual([], other["lines"])
         self.assertEqual({"budget_vnd": 0, "recognized_payables_vnd": 0,
-                          "committed_purchase_orders_vnd": 0, "actual_vnd": 0,
-                          "variance_vnd": 0}, other["totals"])
+                          "committed_purchase_orders_vnd": 0,
+                          "recognized_cost_vnd": 0, "commitments_vnd": 0,
+                          "exposure_vnd": 0, "actual_vnd": 0,
+                          "variance_vnd": 0, "exposure_variance_vnd": 0},
+                         other["totals"])
         start, end = self.period_of_fixture(setup)
         status, other = self.http(
             outsider, "GET",
@@ -636,7 +721,9 @@ class BudgetCashflowTests(LoopbackProcessFixture, BrowserFixture):
         status, result = self.http(manager, "GET", self.budget_path)
         self.assertEqual(200, status, result)
         for row in result["lines"]:
-            for field in ("budget_vnd", "actual_vnd", "variance_vnd"):
+            for field in ("budget_vnd", "actual_vnd", "variance_vnd",
+                          "recognized_cost_vnd", "commitments_vnd", "exposure_vnd",
+                          "exposure_variance_vnd"):
                 self.assertIsInstance(row[field], int)
         with self.assertRaises(MaterialError) as caught:
             budget_module.change(connection, scope, dict(

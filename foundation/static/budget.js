@@ -52,8 +52,8 @@ async function run(fn) {
 function renderLine(row) {
   const li=el("li","");
   li.append(el("strong",`${row.work_item_code || row.work_item_id.slice(0,8)} · ${row.work_item_name || "Hạng mục"} · ${row.unit || ""}`));
-  li.append(el("p",`Ngân sách ${money(row.budget_vnd)} VND · thực tế ${money(row.actual_vnd)} VND · chênh lệch ${money(row.variance_vnd)} VND`));
-  li.append(el("p",`Công nợ đã ghi nhận ${money(row.recognized_payables_vnd)} VND · đơn mua đã phát hành ${money(row.committed_purchase_orders_vnd)} VND`));
+  li.append(el("p",`Ngân sách ${money(row.budget_vnd)} VND · chi phí đã ghi nhận ${money(row.recognized_cost_vnd ?? row.actual_vnd)} VND · chênh lệch ${money(row.variance_vnd)} VND`));
+  li.append(el("p",`Công nợ đã ghi nhận ${money(row.recognized_payables_vnd)} VND · đơn mua đã phát hành (cam kết, chưa phải chi phí) ${money(row.committed_purchase_orders_vnd)} VND · phần đã ghi nhận + cam kết ${money(row.exposure_vnd ?? ((row.recognized_cost_vnd ?? row.actual_vnd ?? 0)+(row.committed_purchase_orders_vnd || 0)))} VND`));
   if (row.current_version) {
     li.append(el("p",`Bản hiện tại ${row.current_version.version} · duyệt bởi ${row.current_version.approved_by.slice(0,8)}… · ${row.current_version.approved_at}`));
   } else {
@@ -73,8 +73,9 @@ function render(result) {
   if (!nodes.length) nodes.push(el("li","Chưa có dòng ngân sách nào."));
   $("budget-list").replaceChildren(...nodes);
   $("budget-totals").textContent =
-    `Ngân sách ${money(totals.budget_vnd)} VND · thực tế ${money(totals.actual_vnd)} VND ` +
-    `(công nợ ${money(totals.recognized_payables_vnd)} + đơn mua ${money(totals.committed_purchase_orders_vnd)}) ` +
+    `Ngân sách ${money(totals.budget_vnd)} VND · chi phí đã ghi nhận ${money(totals.recognized_cost_vnd ?? totals.actual_vnd)} VND ` +
+    `(công nợ ${money(totals.recognized_payables_vnd)} · đơn mua đã phát hành ${money(totals.committed_purchase_orders_vnd)} · ` +
+    `ghi nhận + cam kết ${money(totals.exposure_vnd ?? ((totals.recognized_cost_vnd ?? totals.actual_vnd ?? 0)+(totals.committed_purchase_orders_vnd || 0)))}) ` +
     `· chênh lệch ${money(totals.variance_vnd)} VND`;
 }
 async function refreshWorkspace() {
