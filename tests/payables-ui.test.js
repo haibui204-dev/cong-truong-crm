@@ -80,6 +80,29 @@ function preview(handle=()=>undefined) {
     if (!target.disabled && !target.hidden) return target.events.get("click")();
   }};
 }
+test("only explicit legacy approvals get the pre-two-step label on payable detail",async()=>{
+  const detail=row();
+  const original=detail.adjustments[0];
+  detail.adjustments=[
+    {...original,legacy_single_step:true},
+    {...original,approved_by:target},
+    {...original,status:"pending",approved_by:null,legacy_single_step:true},
+    original, // An older API's matching account IDs do not by themselves prove provenance.
+    {...original,legacy_single_step:"true"},
+    {...original,status:"unknown",legacy_single_step:true}
+  ];
+  const p=preview(c=>c.path==="payables/"+target?[200,detail]:undefined);
+  await p.start();
+  await p.click("load-payable");
+  const labels=p.get("payable-adjustments").children.map(item=>item.textContent);
+  const ordinary="Điều chỉnh -900 VND · Điều chỉnh thử · ";
+  assert.deepEqual(labels,[
+    "Điều chỉnh lịch sử (trước quy trình hai bước) · -900 VND · Điều chỉnh thử",
+    ordinary+"đã duyệt",ordinary+"chờ phê duyệt",ordinary+"đã duyệt",ordinary+"đã duyệt",
+    ordinary+"chưa rõ trạng thái"
+  ]);
+  assert.ok(p.calls.every(c=>c.method==="GET"));
+});
 test("all five exact receipt shapes confirm, refresh and clear the repeat-write fields",async()=>{
   for (const [button,field] of [["recognize","recognize-claim"],["record-evidence","evidence-reference"],
         ["allocate","allocate-amount"],["propose-adjustment","adjust-delta"],

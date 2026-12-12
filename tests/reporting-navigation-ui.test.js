@@ -138,3 +138,26 @@ test("Portfolio uses selected workspace (not one project or unsupported API quer
     assert.equal(p.get("workspace").hidden,false);
   }
 });
+
+test("Portfolio distinguishes current plan and approved budget from dated figures",async()=>{
+  const project_id=fixtures[0].id;
+  const [,data]=portfolio();
+  const cost={budget_vnd:100000000,recognized_cost_vnd:30000000,commitments_vnd:25000000,variance_vnd:70000000};
+  data.counts={alerts:2,delay:1,stock_exception:0,cost_variance:1};
+  Object.assign(data.totals,cost,{overdue_days:4,actual_vnd:30000000,exposure_vnd:55000000,exposure_variance_vnd:45000000});
+  data.alerts=[
+    {kind:"delay",project_id,schedule_item_id:project_id,value_days:4,reasons:["no_diary_activity"],
+      sources:[{kind:"schedule_item",id:project_id,days:4,planned_finish_on:"2027-01-28"}]},
+    {kind:"cost_variance",project_id,work_item_code:"MONG",...cost,sources:[]}
+  ];
+  const p=ui("portfolio.js",{search:search(fixtures[0]),handle:()=>[200,data]});
+  await wait();
+  const totals=p.get("portfolio-totals").textContent;
+  const [delay,variance]=p.get("portfolio-alerts").children;
+  assert.match(totals,/tính đến 2027-02-01 · trễ 4 ngày so với kế hoạch hiện hành/);
+  assert.match(totals,/ngân sách được duyệt mới nhất .*không phải bản chốt cuối kỳ/);
+  assert.match(delay.children[1].textContent,/trễ 4 ngày .*kế hoạch hiện hành: 2027-01-28/);
+  for(const text of [totals,variance.children[1].textContent]){
+    assert.match(text,/ngân sách hiện hành 100\.000\.000 VND · đã ghi nhận 30\.000\.000 VND · cam kết 25\.000\.000 VND · chênh lệch 70\.000\.000 VND/);
+  }
+});
