@@ -7,8 +7,14 @@ const attendanceBase=base ? base.replace(/materials$/, "attendance") : null;
 const UUID=/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 const REJECTED_WRITE=[400,401,403,404,405,409,422];
 const PENDING_WRITE_NOTICE="Chưa xác nhận lệnh đã được ghi. Kiểm tra kết quả ghi hoặc gửi lại lệnh gốc trong thẻ này. Không tải lại trang hoặc tạo lệnh mới.";
+function pendingWriteNotice() { return receiptOnly ? "Chưa xác nhận lệnh. Chỉ kiểm tra biên nhận; không gửi lại hoặc tạo lệnh mới." : PENDING_WRITE_NOTICE; }
 let accountId=null, busy=false, after=null, loadedRange=null, correcting=null;
 const pendingWrites=new Map();
+let receiptOnly=false;
+function hideProject() {
+  if (pendingWrites.size) receiptOnly=true;
+  $("workspace").hidden=true;
+}
 function notice(message="") { $("notice").textContent=message; $("notice").hidden=!message; }
 function el(tag,text) { const node=document.createElement(tag); if (text!==undefined) node.textContent=text; return node; }
 const vietnamDate=new Intl.DateTimeFormat("en-GB",{
@@ -35,8 +41,8 @@ async function api(url,method="GET",payload=null) {
 async function run(fn) {
   if (busy) return; busy=true; syncPaging(); notice();
   try { await fn(); } catch (error) {
-    if ([401,403,404].includes(error.status)) { $("workspace").hidden=true; }
-    notice((error.message || "Không kết nối được. Vui lòng thử lại.")+(pendingWrites.size ? " "+PENDING_WRITE_NOTICE : ""));
+    if ([401,403,404].includes(error.status)) { hideProject(); }
+    notice((error.message || "Không kết nối được. Vui lòng thử lại.")+(pendingWrites.size ? " "+pendingWriteNotice() : ""));
   } finally { busy=false; syncPaging(); }
 }
 function entryRow(item) {
@@ -50,7 +56,7 @@ function entryRow(item) {
   if (item.state==="active") {
     const correct=el("button","Sửa ngày công"); correct.type="button";
     correct.onclick=()=>{
-      if (pendingWrites.has("correct")) { notice(PENDING_WRITE_NOTICE); return; }
+      if (pendingWrites.has("correct")) { notice(pendingWriteNotice()); return; }
       correcting={item};
       $("correct-target").textContent=`${item.business_date} · ${item.crew} · ${item.member} (bản ${item.version})`;
       $("correct-role").value=item.role; $("correct-hours").value=item.hours; $("correct-reason").value="";
@@ -79,13 +85,17 @@ function syncPaging() {
   const more=$("more");
   more.hidden=!after;
   more.disabled=busy || hasUnappliedRange();
+  if (!pendingWrites.size) receiptOnly=false;
   $("pending-panel").hidden=pendingWrites.size===0;
   $("check-write").disabled=busy;
-  $("retry-write").disabled=busy;
+  $("retry-write").disabled=busy || receiptOnly || $("workspace").hidden;
+  $("receipt-only").hidden=!receiptOnly;
+  $("project-recovery").hidden=!accountId || !$("workspace").hidden;
+  $("refresh-project").disabled=busy;
 }
-async function load(append=false) {
+async function load(append=false, recoveryRange=null) {
   if (append && (!after || hasUnappliedRange())) return;
-  const {from,to}=append ? loadedRange : readRange();
+  const {from,to}=append ? loadedRange : recoveryRange || readRange();
   const query=`?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`
     +(append ? `&after=${encodeURIComponent(after)}` : "");
   const result=await api(attendanceBase+query);
@@ -176,7 +186,7 @@ async function refreshAfterWrite(message) {
   } catch (error) {
     // The write itself is confirmed; only the refresh failed. This is a
     // saved outcome, distinct from an unknown pending outcome.
-    if ([401,403,404].includes(error.status)) $("workspace").hidden=true;
+    if ([401,403,404].includes(error.status)) hideProject();
     $("list-stale").hidden=false;
     notice(message+" Chưa tải lại được dữ liệu. Bấm Tải bản mới nhất, không ghi lại lệnh đã xác nhận.");
   }
@@ -192,23 +202,24 @@ async function sendWrite(slot,pending,retrying) {
     // existing command receipt.
     if (!retrying && error.definitive) {
       pendingWrites.delete(slot); syncPaging();
-      if ([401,403,404].includes(error.status)) $("workspace").hidden=true;
+      if ([401,403,404].includes(error.status)) hideProject();
       notice(error.message);
       return;
     }
-    if ([401,403].includes(error.status)) $("workspace").hidden=true;
-    notice(([401,403].includes(error.status) ? "Khôi phục quyền rồi tiếp tục trong thẻ này. " : "")+PENDING_WRITE_NOTICE);
+    if ([401,403].includes(error.status)) hideProject();
+    notice(([401,403].includes(error.status) ? "Khôi phục quyền rồi tiếp tục trong thẻ này. " : "")+pendingWriteNotice());
     return;
   }
   const message=finishWrite(slot,pending);
-  await refreshAfterWrite(message+(pendingWrites.size ? " "+PENDING_WRITE_NOTICE : ""));
+  await refreshAfterWrite(message+(pendingWrites.size ? " "+pendingWriteNotice() : ""));
 }
 async function saveWrite(slot) {
+  if (receiptOnly) { notice("Chỉ kiểm tra biên nhận; chưa tạo hoặc gửi lại lệnh."); return; }
   const payload=WRITES[slot].build();
   const fingerprint=JSON.stringify(payload);
   const prior=pendingWrites.get(slot);
   if (prior && prior.fingerprint!==fingerprint) {
-    notice(PENDING_WRITE_NOTICE);
+    notice(pendingWriteNotice());
     return;
   }
   const pending=prior || {key:crypto.randomUUID(),fingerprint,payload,url:WRITES[slot].url};
@@ -217,11 +228,16 @@ async function saveWrite(slot) {
 }
 async function retryWrites() {
   await run(async()=>{
-    for (const [slot,pending] of [...pendingWrites]) await sendWrite(slot,pending,true);
+    if (receiptOnly || $("workspace").hidden) return;
+    for (const [slot,pending] of [...pendingWrites]) {
+      if (receiptOnly || $("workspace").hidden) break;
+      await sendWrite(slot,pending,true);
+    }
   });
 }
 async function checkWrites() {
   await run(async()=>{
+    if (!accountId) return;
     const confirmed=[];
     for (const [slot,pending] of [...pendingWrites]) {
       try {
@@ -231,22 +247,25 @@ async function checkWrites() {
         const result=await api(`${pending.url}/commands/${encodeURIComponent(pending.key)}`);
         if (matchesWrite(result,pending.payload)) confirmed.push(finishWrite(slot,pending));
       } catch (error) {
-        if ([401,403].includes(error.status)) $("workspace").hidden=true;
+        if ([401,403].includes(error.status)) hideProject();
       }
     }
-    const remaining=pendingWrites.size ? PENDING_WRITE_NOTICE : "";
-    if (confirmed.length) await refreshAfterWrite([...confirmed,remaining].filter(Boolean).join(" "));
-    else notice(remaining);
+    const remaining=pendingWrites.size ? pendingWriteNotice() : "";
+    if (confirmed.length) {
+      $("list-stale").hidden=false;
+      notice([...confirmed,remaining].filter(Boolean).join(" "));
+    } else notice(remaining);
   });
 }
-$("reload").onclick=()=>run(async()=>{ await load(false); if (pendingWrites.size) notice(PENDING_WRITE_NOTICE); });
-$("range-load").onclick=()=>run(async()=>{ await load(false); if (pendingWrites.size) notice(PENDING_WRITE_NOTICE); });
+$("reload").onclick=()=>run(async()=>{ await load(false); if (pendingWrites.size) notice(pendingWriteNotice()); });
+$("range-load").onclick=()=>run(async()=>{ await load(false); if (pendingWrites.size) notice(pendingWriteNotice()); });
+$("refresh-project").onclick=()=>run(async()=>{ if (accountId) await load(false, loadedRange); });
 $("check-write").onclick=()=>checkWrites();
 $("retry-write").onclick=()=>retryWrites();
 $("more").onclick=()=>run(()=>load(true));
 $("range-from").oninput=$("range-to").oninput=syncPaging;
 $("correct-dismiss").onclick=()=>{
-  if (pendingWrites.has("correct")) { notice(PENDING_WRITE_NOTICE); return; }
+  if (pendingWrites.has("correct")) { notice(pendingWriteNotice()); return; }
   correcting=null; $("correct-form").hidden=true;
 };
 $("record-form").onsubmit=event=>run(async()=>{ event.preventDefault(); await saveWrite("record"); });
