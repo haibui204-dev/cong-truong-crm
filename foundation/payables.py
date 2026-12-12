@@ -157,7 +157,7 @@ def _evidence(db, scope, project, data, key, fingerprint):
     return result
 
 
-def _allocate(db, scope, project, data, key, fingerprint):
+def _allocate(db, scope, project, data, key, fingerprint, pilot=None):
     # Serialize on the evidence row and every target payable before reading any
     # consumed/remaining value: concurrent allocations can never over-consume.
     _lock(db, "payment-evidence", f"{project[0]}/{project[1]}/{data['evidence_id']}")
@@ -170,6 +170,8 @@ def _allocate(db, scope, project, data, key, fingerprint):
     # while an exact committed replay still returns its original result.
     _require_independent(scope.actor, evidence["verified_by"],
                          "Evidence verifier cannot allocate it")
+    if pilot is not None:
+        pilot.require_allocator(scope, evidence["verified_by"])
     total = sum(item["amount"] for item in data["allocations"])
     if total > evidence["unallocated_vnd"]:
         raise MaterialError(409, "Allocation exceeds the unallocated payment evidence")
@@ -177,6 +179,8 @@ def _allocate(db, scope, project, data, key, fingerprint):
         payable = _payable(db, project, item["payable_id"])
         _require_independent(scope.actor, payable["recognized_by"],
                              "Payable recognizer cannot allocate to it")
+        if pilot is not None:
+            pilot.require_allocator(scope, payable["recognized_by"])
         if payable["party_id"] != evidence["counterparty_id"]:
             raise MaterialError(409, "Payment evidence belongs to another party")
         if item["amount"] > payable["remaining_vnd"]:
@@ -337,11 +341,17 @@ def _parse_approve_adjustment(record):
     return {"adjustment_id": _uuid(record["adjustment_id"], "Invalid payable adjustment")}
 
 
-def change(db, scope, record, session_hash=None):
+def change(db, scope, record, session_hash=None, *, pilot=None):
     if not isinstance(record, dict):
         raise MaterialError(400, "Invalid payable command")
     action = record.get("action")
-    if action == "recognize":
+    unsupported_adjustment = pilot is not None and action in (
+        "adjust", "propose_adjustment", "approve_adjustment")
+    if unsupported_adjustment:
+        # Authenticate the request before denial, but don't parse or dispatch
+        # these unsupported synthetic commands, even for a committed receipt.
+        data = None
+    elif action == "recognize":
         data = _parse_recognize(record)
     elif action == "evidence":
         data = _parse_evidence(record)
@@ -353,14 +363,20 @@ def change(db, scope, record, session_hash=None):
         data = _parse_approve_adjustment(record)
     else:
         raise MaterialError(400, "Unknown payable action")
-    key = _uuid(record["key"], "Invalid command key")
-    canonical = json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    fingerprint = sha256(canonical.encode("utf-8")).digest()
+    if not unsupported_adjustment:
+        key = _uuid(record["key"], "Invalid command key")
+        canonical = json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        fingerprint = sha256(canonical.encode("utf-8")).digest()
     project = (scope.workspace, scope.project)
     try:
         with db.transaction():
             db.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             _authorize(db, scope, manager=True, session_hash=session_hash)
+            if pilot is not None:
+                if unsupported_adjustment:
+                    pilot.visible(scope)
+                    raise MaterialError(403, "Adjustments are outside this synthetic pilot")
+                pilot.require_command(scope, action)
             db.execute("""SELECT pg_advisory_xact_lock(hashtextextended(
                 current_schema() || '/commercial-command/' || %s, 4717))""",
                        (f"{scope.workspace}/{scope.project}/{scope.actor}/{key}",))
@@ -368,7 +384,8 @@ def change(db, scope, record, session_hash=None):
                 from .material_requests import _session
                 _session(db, scope, session_hash)
             if receipt := _receipt(db, scope, key):
-                if receipt.pop("fingerprint") != fingerprint:
+                if ((pilot is not None and not pilot.owns(receipt["action"]))
+                        or receipt.pop("fingerprint") != fingerprint):
                     raise MaterialError(409, "Commercial command key reused")
                 return receipt["result"]
             if action == "recognize":
@@ -376,7 +393,7 @@ def change(db, scope, record, session_hash=None):
             if action == "evidence":
                 return _evidence(db, scope, project, data, key, fingerprint)
             if action == "allocate":
-                return _allocate(db, scope, project, data, key, fingerprint)
+                return _allocate(db, scope, project, data, key, fingerprint, pilot)
             if action == "propose_adjustment":
                 return _propose_adjustment(db, scope, project, data, key, fingerprint)
             return _approve_adjustment(db, scope, project, data, key, fingerprint)
@@ -384,12 +401,14 @@ def change(db, scope, record, session_hash=None):
         raise MaterialError(409, "Payment evidence or allocation already recorded") from error
 
 
-def read(db, scope, payable_id, session_hash=None):
+def read(db, scope, payable_id, session_hash=None, *, pilot=None):
     if not isinstance(payable_id, UUID):
         payable_id = _uuid(payable_id, "Invalid payable")
     project = (scope.workspace, scope.project)
     with db.transaction():
         role = _authorize(db, scope, session_hash=session_hash)
+        if pilot is not None:
+            pilot.require(scope, "read")
         payable = _payable(db, project, payable_id)
         party = db.execute("""SELECT o.name FROM project_counterparties p
             JOIN counterparty_organizations o
@@ -435,10 +454,12 @@ def read(db, scope, payable_id, session_hash=None):
                                 for row in adjustments]}
 
 
-def list_payables(db, scope, *, party_type=None, party_id=None, session_hash=None):
+def list_payables(db, scope, *, party_type=None, party_id=None, session_hash=None, pilot=None):
     project = (scope.workspace, scope.project)
     with db.transaction():
         role = _authorize(db, scope, session_hash=session_hash)
+        if pilot is not None:
+            pilot.require(scope, "read")
         where = "p.workspace_id=%s AND p.project_id=%s"
         params = list(project)
         if party_type is not None or party_id is not None:
@@ -474,10 +495,12 @@ def list_payables(db, scope, *, party_type=None, party_id=None, session_hash=Non
             for row in evidence]}
 
 
-def command_status(db, scope, key, session_hash=None):
+def command_status(db, scope, key, session_hash=None, *, pilot=None):
     with db.transaction():
         _authorize(db, scope, session_hash=session_hash)
+        if pilot is not None:
+            pilot.require(scope, "receipt")
         receipt = _receipt(db, scope, _uuid(key, "Invalid command key"))
-        if receipt is None:
+        if receipt is None or (pilot is not None and not pilot.owns(receipt["action"])):
             raise MaterialError(404, "Unknown commercial command")
         return receipt["result"]
