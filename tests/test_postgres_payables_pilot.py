@@ -4,6 +4,7 @@ Ordinary Preview listeners only bootstrap reference rows and stop before the
 pilot starts. No migration, launcher option, live data or payment instruction.
 """
 from dataclasses import dataclass
+from datetime import datetime
 from http.cookiejar import CookieJar
 import re
 from secrets import token_bytes, token_urlsafe
@@ -19,8 +20,10 @@ from test_postgres_browser_app import BrowserFixture
 import test_postgres_payables as legacy_payables
 
 
+_ADJUSTMENT_ACTIONS = frozenset({"propose_adjustment", "approve_adjustment"})
 _ACTIONS = MappingProxyType({"recognize": "recognize", "evidence": "verify",
-                             "allocate": "allocate"})
+                             "allocate": "allocate", "propose_adjustment": "adjust_propose",
+                             "approve_adjustment": "adjust_approve"})
 _CAPABILITIES = frozenset({"read", "receipt", *_ACTIONS.values()})
 
 
@@ -41,16 +44,20 @@ class PayablesPilot:
     workspace: UUID
     project: UUID
     principals: MappingProxyType
+    prior_adjustments: frozenset[UUID]
 
-    def __init__(self, workspace, project, principals):
+    def __init__(self, workspace, project, principals, *, prior_adjustments):
         principals = dict(principals)
         if (not isinstance(workspace, UUID) or not isinstance(project, UUID) or not principals
                 or any(not isinstance(k, UUID) or type(v) is not Principal
-                       for k, v in principals.items())):
+                       for k, v in principals.items())
+                or type(prior_adjustments) is not frozenset
+                or any(not isinstance(i, UUID) for i in prior_adjustments)):
             raise ValueError("Supply explicit fixture project and account identities")
         object.__setattr__(self, "workspace", workspace)
         object.__setattr__(self, "project", project)
         object.__setattr__(self, "principals", MappingProxyType(principals))
+        object.__setattr__(self, "prior_adjustments", prior_adjustments)
 
     def visible(self, scope):
         principal = self.principals.get(scope.actor)
@@ -66,16 +73,35 @@ class PayablesPilot:
         return principal
 
     def require_command(self, scope, action):
-        self.require(scope, _ACTIONS.get(action))
+        self.require(scope, _ACTIONS.get(action) if isinstance(action, str) else None)
+
+    def _require_independent(self, scope, capability, participants):
+        actor = self.require(scope, capability)
+        for account in participants:
+            source = self.principals.get(account)
+            if source is None or source.person == actor.person:
+                raise MaterialError(403, "Independent synthetic Payables actor required")
 
     def require_allocator(self, scope, related_account):
-        allocator = self.require(scope, "allocate")
-        source = self.principals.get(related_account)
-        if source is None or source.person == allocator.person:
-            raise MaterialError(403, "Independent synthetic Payables allocator required")
+        self._require_independent(scope, "allocate", (related_account,))
 
-    def owns(self, action):
-        return action in _ACTIONS
+    def preexisting_at_start(self, adjustment_id):
+        return adjustment_id in self.prior_adjustments
+
+    def require_adjustment_review(self, scope, adjustment_id, participants):
+        if not isinstance(adjustment_id, UUID) or self.preexisting_at_start(adjustment_id):
+            raise MaterialError(403, "Pilot approval requires a new synthetic proposal")
+        self._require_independent(scope, "adjust_approve", participants)
+
+    def owns(self, action, result):
+        if action not in _ACTIONS:
+            return False
+        if action in _ADJUSTMENT_ACTIONS:
+            try:
+                return not self.preexisting_at_start(UUID(result["adjustment_id"]))
+            except (KeyError, TypeError, ValueError, AttributeError):
+                return False
+        return True
 
 
 class SyntheticPayablesApp(App):
@@ -135,7 +161,16 @@ class PayablesPilotTests(BrowserFixture):
 
     def switch_to_pilot(self, principals):
         self.stack.close()
-        pilot = PayablesPilot(self.author["workspace"], self.author["project"], principals)
+        workspace, project = self.author["workspace"], self.author["project"]
+        # Trusted fixture intake after both bootstrap listeners stop. No other
+        # listener or out-of-band writer may create adjustments on this schema
+        # once the single synthetic listener starts. This is fixture provenance,
+        # not a persistent or production approval attestation.
+        earlier = self.db.execute("""SELECT id FROM payable_adjustments
+                                      WHERE workspace_id=%s AND project_id=%s""",
+                                  (workspace, project)).fetchall()
+        pilot = PayablesPilot(workspace, project, principals,
+                              prior_adjustments=frozenset(row["id"] for row in earlier))
         self.origin = self.start(SyntheticPayablesApp(self.fixture.runtime_dsn,
             self.fixture.schema, "http://127.0.0.1:8765", token_bytes(32), pilot=pilot))
 
@@ -283,12 +318,12 @@ class PayablesPilotTests(BrowserFixture):
         self.assertEqual(200, status, page)
         self.assertIn("SYNTHETIC-LEGACY", {item["reference"] for item in page["evidence"]})
         # Explicitly named read may see existing synthetic ledger history.
-        # This is independent of whether adjustment commands/receipts exist
-        # on the pilot surface.
+        # Visibility alone is not proof of pilot review or a write capability.
         status, detail = self.operation(reader, "GET",
                                         f"{self.payables_path}/{payable['payable_id']}")
         self.assertEqual(200, status, detail)
         self.assertEqual([proposal["reason"]], [row["reason"] for row in detail["adjustments"]])
+        self.assertEqual([True], [row["preexisting_at_start"] for row in detail["adjustments"]])
         self.assertEqual(403, self.operation(allocator, "GET", self.payables_path)[0])
         self.assertEqual(403, self.operation(allocator, "GET",
             f"{self.payables_path}/{payable['payable_id']}")[0])
@@ -312,4 +347,168 @@ class PayablesPilotTests(BrowserFixture):
             self.assertEqual(404, self.receipt(reader, key)[0])
             self.assertEqual(404, self.post(generic, {"action": action})[0])
             self.assertEqual(401, self.post(build_opener(), {"action": action})[0])
+        self.assertEqual(before, self.snapshot())
+
+    def test_independent_two_step_adjustment_and_stale_balance(self):
+        basis = self.setup_basis()
+        claim = self.approved_claim(basis, 100)
+        rec, rec_alias, prop, prop_alias, app, hidden = (self.actor(label) for label in
+            ("adjust-recognizer", "adjust-recognizer-alias", "adjust-proposer",
+             "adjust-proposer-alias", "adjust-approver", "adjust-hidden"))
+        rec_person, prop_person = uuid4(), uuid4()
+        self.switch_to_pilot({
+            rec["account"]: Principal(rec_person, frozenset({"recognize"})),
+            rec_alias["account"]: Principal(rec_person, frozenset({"adjust_approve", "receipt"})),
+            prop["account"]: Principal(prop_person,
+                frozenset({"adjust_propose", "verify", "receipt"})),
+            prop_alias["account"]: Principal(prop_person,
+                frozenset({"adjust_approve", "receipt"})),
+            app["account"]: Principal(uuid4(),
+                frozenset({"adjust_approve", "read", "receipt", "allocate"})),
+        })
+        recognizer, recognize_alias, proposer, propose_alias, approver, hidden_manager = (
+            self.login(account) for account in (rec, rec_alias, prop, prop_alias, app, hidden))
+        status, payable = self.post(recognizer, self.recognize_payload(claim))
+        self.assertEqual(201, status, payable)
+        payable_id = payable["payable_id"]
+        detail_path = f"{self.payables_path}/{payable_id}"
+        proposal = dict(action="propose_adjustment", key=str(uuid4()),
+                        payable_id=payable_id, delta_vnd=-1, reason="SYNTHETIC: one dong")
+        status, pending = self.post(proposer, proposal)
+        self.assertEqual(201, status, pending)
+        self.assertEqual(("pending", 100, 0, None, None),
+            (pending["status"], pending["remaining_vnd"], pending["adjustment_vnd"],
+             pending["approved_by"], pending["approved_at"]))
+        self.assertEqual(str(prop["account"]), pending["proposed_by"])
+        self.assertEqual((201, pending), self.post(proposer, proposal))
+        self.assertEqual((200, pending), self.receipt(proposer, proposal["key"]))
+        status, before_detail = self.operation(approver, "GET", detail_path)
+        self.assertEqual(200, status, before_detail)
+        self.assertEqual(100, before_detail["remaining_vnd"])
+        self.assertEqual([False], [row["preexisting_at_start"] for row in before_detail["adjustments"]])
+        approval = dict(action="approve_adjustment", key=str(uuid4()),
+                        adjustment_id=pending["adjustment_id"])
+        before = self.snapshot()
+        for actor, code in ((propose_alias, 403), (recognize_alias, 403), (proposer, 403),
+                            (recognizer, 403), (hidden_manager, 404)):
+            attempt = {**approval, "key": str(uuid4())}
+            with self.subTest(code=code, distinct_account=actor is not proposer):
+                self.assertEqual(code, self.post(actor, attempt)[0])
+                self.assertEqual(404, self.receipt(actor, attempt["key"])[0])
+                self.assertEqual(before, self.snapshot())
+        self.assertEqual(400, self.post(approver, {"action": approval["action"]})[0])
+        self.assertEqual(400, self.post(approver,
+            {**approval, "approved_at": "2020-01-01T00:00:00Z"})[0])
+        other_project = self.payables_path.replace(str(self.author["project"]), str(uuid4()))
+        self.assertEqual(404, self.operation(approver, "POST", other_project, approval)[0])
+        self.assertEqual(before, self.snapshot())
+        def db_clock():
+            return self.db.execute("SELECT clock_timestamp() AS instant").fetchone()["instant"]
+        earliest = db_clock()
+        status, accepted = self.post(approver, approval)
+        self.assertEqual(201, status, accepted)
+        self.assertEqual(("approved", 99, -1, -1, str(app["account"])),
+            (accepted["status"], accepted["remaining_vnd"], accepted["adjustment_vnd"],
+             accepted["delta_vnd"], accepted["approved_by"]))
+        self.assertLessEqual(earliest, datetime.fromisoformat(accepted["approved_at"]))
+        self.assertLessEqual(datetime.fromisoformat(accepted["approved_at"]), db_clock())
+        committed = self.snapshot()
+        self.assertEqual((201, accepted), self.post(approver, approval))
+        self.assertEqual((200, accepted), self.receipt(approver, approval["key"]))
+        self.assertEqual(404, self.receipt(propose_alias, approval["key"])[0])
+        self.assertEqual(409, self.post(approver,
+            {**approval, "adjustment_id": str(uuid4())})[0])
+        self.assertEqual(committed, self.snapshot())
+
+        # A later real allocation reduces the capacity of a pending reduction.
+        status, stale = self.post(proposer, {**proposal, "key": str(uuid4()), "delta_vnd": -99})
+        self.assertEqual(201, status, stale)
+        self.assertEqual(99, stale["remaining_vnd"])
+        status, evidence = self.post(proposer,
+            self.evidence_payload(basis["party_id"], 10, "SYNTHETIC-ADJUST-STALE"))
+        self.assertEqual(201, status, evidence)
+        status, allocation = self.post(approver,
+            self.allocate_payload(evidence["evidence_id"], payable_id, 1))
+        self.assertEqual(201, status, allocation)
+        failed = dict(action="approve_adjustment", key=str(uuid4()),
+                      adjustment_id=stale["adjustment_id"])
+        before = self.snapshot()
+        self.assertEqual(409, self.post(approver, failed)[0])
+        self.assertEqual(404, self.receipt(approver, failed["key"])[0])
+        self.assertEqual(before, self.snapshot())
+        status, detail = self.operation(approver, "GET", detail_path)
+        self.assertEqual(200, status, detail)
+        self.assertEqual(98, detail["remaining_vnd"])
+        self.assertEqual("pending", next(row["status"] for row in detail["adjustments"]
+            if row["adjustment_id"] == stale["adjustment_id"]))
+        self.assertEqual(200, self.operation(approver, "DELETE", "/api/session")[0])
+        self.assertEqual(401, self.post(approver, approval)[0])
+        self.assertEqual(401, self.receipt(approver, approval["key"])[0])
+        approver = self.login(app)
+        self.assertEqual((200, accepted), self.receipt(approver, approval["key"]))
+        self.db.execute("""DELETE FROM project_members
+                            WHERE workspace_id=%s AND project_id=%s AND account_id=%s""",
+                        (self.author["workspace"], self.author["project"], app["account"]))
+        self.assertEqual(404, self.post(approver, approval)[0])
+        self.assertEqual(404, self.receipt(approver, approval["key"])[0])
+        self.assertEqual(before, self.snapshot())
+
+    def test_preexisting_adjustments_and_unmapped_recognizer_fail_closed(self):
+        basis = self.setup_basis()
+        claim, other_claim = (self.approved_claim(basis, 100) for _ in range(2))
+        rec, proposer, approver, unmapped = (self.actor(label) for label in
+            ("prior-recognizer", "prior-proposer", "prior-approver", "unmapped-recognizer"))
+        rec_client, prop_client, app_client, unmapped_client = (
+            self.user(actor) for actor in (rec, proposer, approver, unmapped))
+        def ordinary(client, payload):
+            return self.http(client, "POST", self.payables_path, payload)
+        status, payable = ordinary(rec_client, self.recognize_payload(claim))
+        self.assertEqual(201, status, payable)
+        status, unknown_payable = ordinary(unmapped_client, self.recognize_payload(other_claim))
+        self.assertEqual(201, status, unknown_payable)
+        one = dict(action="propose_adjustment", key=str(uuid4()),
+                   payable_id=payable["payable_id"], delta_vnd=-1, reason="SYNTHETIC prior")
+        two = {**one, "key": str(uuid4())}
+        status, old_approved = ordinary(prop_client, one)
+        self.assertEqual(201, status, old_approved)
+        status, old_pending = ordinary(prop_client, two)
+        self.assertEqual(201, status, old_pending)
+        old_approval = dict(action="approve_adjustment", key=str(uuid4()),
+                            adjustment_id=old_approved["adjustment_id"])
+        status, approved = ordinary(app_client, old_approval)
+        self.assertEqual(201, status, approved)
+        self.switch_to_pilot({
+            rec["account"]: Principal(uuid4(), frozenset({"recognize"})),
+            proposer["account"]: Principal(uuid4(), frozenset({"adjust_propose", "receipt"})),
+            approver["account"]: Principal(uuid4(),
+                frozenset({"adjust_approve", "read", "receipt"})),
+        })
+        pilot_proposer, pilot_approver = (self.login(a) for a in (proposer, approver))
+        before = self.snapshot()
+        for actor, payload in ((pilot_proposer, one), (pilot_proposer, two),
+                               (pilot_approver, old_approval)):
+            self.assertEqual(404, self.receipt(actor, payload["key"])[0])
+            self.assertEqual(409, self.post(actor, payload)[0])
+        attempt = dict(action="approve_adjustment", key=str(uuid4()),
+                       adjustment_id=old_pending["adjustment_id"])
+        self.assertEqual(403, self.post(pilot_approver, attempt)[0])
+        self.assertEqual(404, self.receipt(pilot_approver, attempt["key"])[0])
+        self.assertEqual(before, self.snapshot())
+        status, detail = self.operation(pilot_approver, "GET",
+                                        f"{self.payables_path}/{payable['payable_id']}")
+        self.assertEqual(200, status, detail)
+        self.assertEqual({"approved": True, "pending": True},
+            {item["status"]: item["preexisting_at_start"] for item in detail["adjustments"]})
+        self.assertEqual(99, detail["remaining_vnd"])
+
+        # A proposal formed after pilot launch may not use an unresolvable
+        # recognizer as proof that the approver is independent.
+        status, pending = self.post(pilot_proposer,
+            {**one, "key": str(uuid4()), "payable_id": unknown_payable["payable_id"]})
+        self.assertEqual(201, status, pending)
+        before = self.snapshot()
+        new_approval = dict(action="approve_adjustment", key=str(uuid4()),
+                            adjustment_id=pending["adjustment_id"])
+        self.assertEqual(403, self.post(pilot_approver, new_approval)[0])
+        self.assertEqual(404, self.receipt(pilot_approver, new_approval["key"])[0])
         self.assertEqual(before, self.snapshot())
