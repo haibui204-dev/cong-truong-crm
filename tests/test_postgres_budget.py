@@ -25,7 +25,6 @@ from uuid import uuid4
 from psycopg import errors
 
 from foundation import budget as budget_module
-from foundation.browser_app import password_verifier
 from foundation import cashflow as cashflow_module
 from foundation.browser_app import password_verifier
 from foundation.material_requests import MaterialError, Scope
