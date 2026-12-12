@@ -538,8 +538,19 @@ def test_browser_attendance_defaults_to_vietnam_business_day():
             elif url.path == "/style.css":
                 route.fulfill(body="", content_type="text/css")
             elif url.path == project + "/attendance" and request.method == "POST":
-                writes.append(request.post_data_json)
-                route.fulfill(status=201, json={})
+                payload = request.post_data_json
+                writes.append(payload)
+                # B2: the browser now refuses to confirm a write from an
+                # unreadable/empty success body, so the mock must return
+                # the realistic matching receipt the real API returns.
+                route.fulfill(status=201, json={
+                    "action": payload["action"],
+                    "entry_id": "66666666-6666-4666-8666-666666666666",
+                    "business_date": payload["business_date"],
+                    "crew": payload["crew"], "member": payload["member"],
+                    "role": payload["role"], "hours": payload["hours"],
+                    "version": 1, "state": "active",
+                })
             elif url.path == project + "/attendance":
                 query = parse_qs(url.query)
                 reads.append((query["from"][0], query["to"][0]))
