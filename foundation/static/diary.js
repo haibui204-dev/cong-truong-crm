@@ -10,9 +10,18 @@ const WEATHERS={sunny:"Nắng",cloudy:"Nhiều mây",rain:"Mưa",storm:"Mưa l�
 const UNITS={m:"m",m2:"m²",m3:"m³",kg:"kg",t:"tấn",cai:"cái",bo:"bộ",cong:"công",ls:"lô"};
 const QUANTITY_UUID=/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 const REJECTED_WRITE=[400,401,403,404,405,409,422];
+// Match the diary body limit and its application-level structured rejection.
+const DAY_MAX_BODY_BYTES=64*1024;
+const DAY_BODY_LIMIT_MESSAGE="Dữ liệu gửi vượt giới hạn.";
 const QUANTITY_PENDING_NOTICE="Chưa xác nhận lệnh khối lượng đã được ghi. Kiểm tra kết quả ghi hoặc gửi lại lệnh gốc trong thẻ này. Không tải lại trang hoặc tạo lệnh khối lượng mới.";
 function quantityPendingNotice() { return quantityReceiptOnly ? "Chưa xác nhận lệnh. Chỉ kiểm tra biên nhận; không gửi lại hoặc tạo lệnh mới." : QUANTITY_PENDING_NOTICE; }
 let busy=false, pending=null, saved=null, conflict=false, accountId=null;
+let dayReceiptOnly=false;
+function dayPendingNotice() {
+  return dayReceiptOnly
+    ? "Chưa xác nhận lệnh nhật ký. Chỉ kiểm tra biên nhận; không gửi lại hoặc tạo lệnh mới."
+    : "Chưa xác nhận lệnh nhật ký. Kiểm tra biên nhận trước khi tạo lệnh mới.";
+}
 const quantityPendingWrites=new Map();
 let quantityReceiptOnly=false;
 let today=null, days=[], day=null, scheduleItems=[], mode=null, dayRole=null, quantityContext=null, quantityItems=[];
@@ -28,7 +37,10 @@ async function api(url, record) {
   try { result=await response.json(); } catch (_) { /* handled below */ }
   const failure=typeof result?.message==="string" && result.message;
   if (!response.ok) throw Object.assign(new Error(failure || "Không tải được dữ liệu."),{
-    status:response.status, definitive:Boolean(failure) && REJECTED_WRITE.includes(response.status)
+    status:response.status, definitive:Boolean(failure) && REJECTED_WRITE.includes(response.status),
+    dayBodyLimit:response.status===413 && failure===DAY_BODY_LIMIT_MESSAGE &&
+      response.headers?.get("content-type")?.split(";")[0].trim().toLowerCase()==="application/json" &&
+      Object.keys(result).length===1
   });
   // A malformed response is not an acknowledgement: an unreadable 2xx may
   // have committed, so callers must treat it as an unknown outcome.
@@ -40,10 +52,16 @@ async function api(url, record) {
 function controls() {
   for (const node of $("workspace").querySelectorAll("input,select,button,textarea")) node.disabled=busy || Boolean(pending && node.id!=="retry") || Boolean(saved && node.id!=="refresh-saved") || Boolean(conflict && node.id!=="latest");
   $("retry-panel").hidden=!pending; $("saved-panel").hidden=!saved; $("conflict").hidden=!conflict;
+  $("check-day-write").disabled=busy || !pending;
+  $("retry").hidden=Boolean(pending && dayReceiptOnly);
+  $("retry").disabled=busy || !pending || dayReceiptOnly || $("workspace").hidden;
+  $("day-receipt-only").hidden=!pending || !dayReceiptOnly;
+  $("refresh-saved").disabled=busy || !saved;
   if (!quantityPendingWrites.size) quantityReceiptOnly=false;
   $("quantity-pending-panel").hidden=quantityPendingWrites.size===0;
   const recoveryBusy=busy || Boolean(pending || saved || conflict);
-  $("quantity-check-write").disabled=recoveryBusy;
+  // Reconciliation is read-only; a simultaneous day write must not hide it.
+  $("quantity-check-write").disabled=busy || !quantityPendingWrites.size;
   $("quantity-retry-write").disabled=recoveryBusy || quantityReceiptOnly || $("workspace").hidden;
   $("quantity-receipt-only").hidden=!quantityReceiptOnly;
   $("project-recovery").hidden=!$("workspace").hidden;
@@ -79,17 +97,19 @@ function clearPrivate() {
   $("quantities").hidden=true; $("quantity-list").replaceChildren(); $("quantity-form").reset();
   $("quantity-form").hidden=true; $("quantity-total").textContent="";
   $("labor-rows").replaceChildren(); $("material-rows").replaceChildren();
-  pending=saved=null; conflict=false; day=null; days=[]; mode=null; scheduleItems=[]; today=null;
+  $("decision-note").value="";
+  conflict=false; day=null; days=[]; mode=null; scheduleItems=[]; today=null;
   dayRole=null; quantityContext=null; quantityItems=[];
-  // Keep unresolved commands and the original account binding only in this
-  // tab's memory. An access error is not a result for a lost write.
+  // An access error does not establish the result of an earlier lost write.
+  // Keep its original binding only in this document's memory.
+  if (pending) dayReceiptOnly=true;
   if (quantityPendingWrites.size) quantityReceiptOnly=true;
 }
 async function run(fn) {
   if (busy) return; busy=true; controls(); notice();
   try { await fn(); } catch (error) {
     if ([401,403,404].includes(error.status)) { clearPrivate(); }
-    notice((saved ? "Đã lưu nhật ký. Hãy tải lại để xem kết quả." : pending ? "Chưa xác nhận được kết quả. Hãy thử lại cùng lần gửi." : error.message || "Không kết nối được. Vui lòng thử lại.")
+    notice((saved ? "Đã lưu nhật ký. Hãy tải lại để xem kết quả." : pending ? dayPendingNotice() : error.message || "Không kết nối được. Vui lòng thử lại.")
       +(!pending && !saved && quantityPendingWrites.size ? " "+quantityPendingNotice() : ""));
   } finally { busy=false; controls(); }
 }
@@ -278,6 +298,7 @@ async function quantityCommand(payload) {
 }
 async function retryQuantityWrites() {
   await run(async()=>{
+    if (pending || saved || conflict) return;
     for (const [slot,command] of [...quantityPendingWrites]) {
       if (quantityReceiptOnly || $("workspace").hidden) break;
       await sendQuantity(slot,command,true);
@@ -426,22 +447,64 @@ function decisionPayload(action) {
   if (action==="reopen") return {action,key:crypto.randomUUID(),...target,reason:note};
   return {action,key:crypto.randomUUID(),...target,note:note || null};
 }
-async function send(record) {
-  pending=record; controls();
+function dayCommand(record) {
+  const save=record.action==="save";
+  return {record:Object.freeze(record),account:accountId,scope:base,version:record.version+1,
+    revision:save ? record.base_revision+1 : record.revision,
+    state:save ? (record.base_revision===0 ? "draft" : day?.state) :
+      {submit:"submitted",approve:"approved",reopen:"reopened"}[record.action]};
+}
+function matchesDayWrite(receipt,command) {
+  return receipt?.diary_date===command.record.diary_date && receipt.action===command.record.action &&
+    receipt.version===command.version && receipt.revision===command.revision &&
+    receipt.state===command.state && typeof receipt.occurred_at==="string" &&
+    Number.isFinite(Date.parse(receipt.occurred_at));
+}
+function boundDayWrite(command) {
+  return Boolean(command && command.account && command.account===accountId && command.scope===base);
+}
+function confirmDayWrite(receipt) {
+  pending=null; dayReceiptOnly=false; saved=receipt;
+}
+async function checkDayWrite() {
+  const command=pending;
+  if (!boundDayWrite(command)) return;
   try {
-    const receipt=await api(base,pending);
-    if (!receipt || typeof receipt.revision!=="number" || typeof receipt.state!=="string") throw new Error("Chưa xác nhận được kết quả.");
-    saved=receipt;
+    const receipt=await api(command.scope+"/commands/"+encodeURIComponent(command.record.key));
+    if (matchesDayWrite(receipt,command)) {
+      confirmDayWrite(receipt);
+      notice("Đã lưu nhật ký. Hãy tải lại để xem kết quả.");
+      return;
+    }
   } catch (error) {
-    if ([401,403,404].includes(error.status)) { pending=null; throw error; }
-    if ([400,409,413].includes(error.status)) {
+    if (error.status!==404) throw error;
+    // A missing receipt is not a failed write or authority to resend.
+  }
+  notice(dayPendingNotice());
+}
+async function send(build=null) {
+  const retry=build===null;
+  if (retry) {
+    if (!boundDayWrite(pending) || dayReceiptOnly || $("workspace").hidden) return;
+  } else {
+    if (pending || saved || conflict || !base || !accountId || $("workspace").hidden) return;
+    pending=dayCommand(build());
+  }
+  const command=pending; controls();
+  try {
+    const receipt=await api(command.scope,command.record);
+    if (!matchesDayWrite(receipt,command)) throw new Error("Chưa xác nhận được kết quả.");
+    confirmDayWrite(receipt);
+  } catch (error) {
+    const rejectedFirstBody=!retry && command.record.action==="save" && error.dayBodyLimit &&
+      new TextEncoder().encode(JSON.stringify(command.record)).length>DAY_MAX_BODY_BYTES;
+    if (rejectedFirstBody || (!retry && error.definitive && [400,409].includes(error.status))) {
       pending=null;
       if (error.status===409) { conflict=true; notice("Nhật ký đã thay đổi. Hãy tải bản mới nhất và kiểm tra."); return; }
-      throw error;
     }
     throw error;
   }
-  pending=null; await refreshSaved();
+  await refreshSaved();
 }
 async function loadList(openFirst=false) {
   const result=await api(base+"?limit=50");
@@ -459,10 +522,11 @@ async function openDay(value, revision=null) {
   await loadQuantities();
 }
 async function refreshSaved() {
-  const target=saved?.diary_date || day?.diary_date;
-  saved=null;
+  if (!saved) return;
+  const target=saved.diary_date;
   await loadList();
   if (target) await openDay(target);
+  saved=null;
   notice("Đã lưu nhật ký.");
 }
 $("add-labor").onclick=()=>{ if ($("labor-rows").children.length<10) $("labor-rows").append(entryRow("labor")); controls(); };
@@ -471,11 +535,12 @@ $("quantity-form").onsubmit=e=>{ e.preventDefault(); void run(()=>quantityComman
 $("quantity-check-write").onclick=()=>checkQuantityWrites();
 $("quantity-retry-write").onclick=()=>retryQuantityWrites();
 $("new").onclick=()=>run(async()=>{ const result=await loadScheduleItems(); newDay(); if (!scheduleItems.length) notice(result.current_revision ? "Chưa có công việc nào gắn BoQ trong tiến độ hiện tại." : "Hãy lập tiến độ có BoQ trước khi ghi nhật ký."); });
-$("editor").onsubmit=e=>{ e.preventDefault(); void run(()=>send(savePayload())); };
-$("submit").onclick=()=>run(()=>send({action:"submit",key:crypto.randomUUID(),diary_date:day.diary_date,revision:day.selected_revision,version:day.version}));
-$("approve").onclick=()=>run(()=>send(decisionPayload("approve")));
-$("reopen").onclick=()=>run(()=>send(decisionPayload("reopen")));
-$("retry").onclick=()=>run(()=>send(pending));
+$("editor").onsubmit=e=>{ e.preventDefault(); void run(()=>send(savePayload)); };
+$("submit").onclick=()=>run(()=>send(()=>({action:"submit",key:crypto.randomUUID(),diary_date:day.diary_date,revision:day.selected_revision,version:day.version})));
+$("approve").onclick=()=>run(()=>send(()=>decisionPayload("approve")));
+$("reopen").onclick=()=>run(()=>send(()=>decisionPayload("reopen")));
+$("retry").onclick=()=>run(()=>send());
+$("check-day-write").onclick=()=>run(checkDayWrite);
 $("refresh-saved").onclick=()=>run(refreshSaved);
 $("latest").onclick=()=>run(async()=>{ conflict=false; await loadList(); if (day) await openDay(day.diary_date); notice("Đã tải bản mới nhất. Nội dung cũ không được ghi đè."); });
 $("reload").onclick=()=>run(async()=>{ const selected=day?.diary_date; await loadList(); if (selected && days.some(row=>row.diary_date===selected)) await openDay(selected); });
