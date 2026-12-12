@@ -1,5 +1,9 @@
 name: CRM PostgreSQL recovery rehearsal
 on:
+  # Workstream A baseline: full recovery rehearsal on every main/release push.
+  push:
+    branches: [main, 'release/**']
+  workflow_dispatch:
   pull_request:
     branches: [feat/postgres-runtime-roles, integration/production-foundation-20261129, main, feat/sliceA-foundation-tasks, feat/sliceE-commercial-20261211]
     paths:
