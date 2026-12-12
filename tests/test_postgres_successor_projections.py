@@ -134,3 +134,70 @@ class SuccessorProjectionTests(TestCase):
                          (cert["certificate_id"],)).fetchone())
         self.assertEqual(physical_before, db.execute("SELECT * FROM quantity_measurements WHERE id=%s",
                          (first,)).fetchone())
+
+
+class AllowanceSuccessorTests(TestCase):
+    def test_pending_then_committed_replacement_does_not_double_count(self):
+        case = fixtures.CertificationTests()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        manager, task, boq = case.setup_work(fixtures.boq_line(quantity="5.000"))
+        member = case.user(case.author)
+        case.approved_day(member, manager, task, fixtures.DIARY_DAY)
+        status, draft = case.record(member, case.record_payload(fixtures.DIARY_DAY, 1, "4.000"))
+        self.assertEqual(201, status, draft)
+        first = draft["measurement_id"]
+        db = case.fixture.owner
+        pin = db.execute("SELECT boq_item_id FROM quantity_measurements WHERE id=%s",
+                         (first,)).fetchone()
+        status, allowance = case.http(manager, "POST", case.project_path + "/allowances",
+            dict(action="allowance", key=str(uuid4()), boq_version=boq,
+                 boq_item_id=str(pin["boq_item_id"]), unit="m3", limit_quantity="5.000"))
+        self.assertEqual(201, status, allowance)
+
+        def quantities(installed, remaining):
+            status, reply = case.http(member, "GET", case.project_path + "/allowances?limit=100")
+            self.assertEqual(200, status, reply)
+            [row] = reply["items"]
+            self.assertEqual(("m3", installed, remaining, False, "within_limit"),
+                             (row["unit"], row["consumption"]["installed_quantity"],
+                              row["remaining_quantity"], row["over_limit"], row["status"]))
+
+        quantities("0.000", "5.000")
+        status, released = case.release(manager, first, 1)
+        self.assertEqual(201, status, released)
+        party, agreement, line = case.counterparty(manager, "client", "Chủ đầu tư giả lập",
+            code="A2-ONLY", kind="owner", boq_version=boq, item_id=str(pin["boq_item_id"]),
+            quantity="5.000")
+        status, allocation = case.allocate(manager, first, "owner", party, agreement, line, "4.000")
+        self.assertEqual(201, status, allocation)
+        status, cert = case.certify(manager, allocation["allocation_id"], 1, "4.000")
+        self.assertEqual(201, status, cert)
+        certificate = db.execute("SELECT * FROM certification_certificates WHERE id=%s",
+                                 (cert["certificate_id"],)).fetchone()
+        physical_before = db.execute("SELECT * FROM quantity_measurements WHERE id=%s",
+                                     (first,)).fetchone()
+
+        manager, member, second = case.successor_work("3.000")
+        status, pending = case.http(manager, "POST", case.certifications_path,
+                                    case.replacement_payload(first, second))
+        self.assertEqual((201, "pending"), (status, pending.get("state")), pending)
+        quantities("4.000", "1.000")
+        self.assertEqual(Decimal("4.000"), case.installed(member, boq))
+        status, released = case.release(manager, second, 1)
+        self.assertEqual(201, status, released)
+        quantities("3.000", "2.000")
+        self.assertEqual(Decimal("3.000"), case.installed(member, boq))
+        self.assertEqual(certificate, db.execute(
+            "SELECT * FROM certification_certificates WHERE id=%s",
+            (cert["certificate_id"],)).fetchone())
+        self.assertEqual(physical_before, db.execute(
+            "SELECT * FROM quantity_measurements WHERE id=%s", (first,)).fetchone())
+
+        # An unrelated released identity on this same line stays effective.
+        manager, member, unrelated = case.successor_work("1.000")
+        self.assertNotIn(unrelated, {first, second})
+        quantities("3.000", "2.000")
+        self.assertEqual(201, case.release(manager, unrelated, 1)[0])
+        quantities("4.000", "1.000")
+        self.assertEqual(Decimal("4.000"), case.installed(member, boq))
