@@ -34,6 +34,7 @@ from uuid import UUID, uuid4
 import psycopg
 from psycopg.types.json import Jsonb
 
+from .claims_pilot import CLAIM_ACTION
 from .material_requests import MaterialError, _membership, _session, _short
 
 MAX_BODY = 64 * 1024
@@ -349,16 +350,19 @@ def _submit(db, scope, project, data, key, fingerprint):
     return result
 
 
-def _return(db, scope, project, data, key, fingerprint):
+def _return(db, scope, project, data, key, fingerprint, pilot=None):
     _lock(db, "claim", f"{project[0]}/{project[1]}/{data['claim_id']}")
-    _claim(db, project, data["claim_id"])
+    claim = _claim(db, project, data["claim_id"])
     row = _header(db, project, data["claim_id"])
     if row is None or row["revision"] != data["revision"]:
         raise MaterialError(409, "Claim changed; reload before retry")
     decisions = _decisions_of(db, project, data["claim_id"], data["revision"])
     if _state(decisions) != "submitted":
         raise MaterialError(409, "Only a submitted claim revision can be returned")
-    _require_independent_decider(db, scope, project, data["claim_id"])
+<    _require_independent_decider(db, scope, project, data["claim_id"])
+    if pilot is not None:
+        pilot.require_independent(scope, (claim["created_by"], row["actor_id"],
+            *(item["actor_id"] for item in decisions if item["action"] == "submit")))
     links = _links_of(db, project, data["claim_id"], data["revision"])
     _lock_certificates(db, project, links)
     db.execute("""INSERT INTO claim_decisions (workspace_id, project_id, claim_id, revision,
@@ -394,16 +398,19 @@ def _amend(db, scope, project, data, key, fingerprint):
     return result
 
 
-def _approve(db, scope, project, data, key, fingerprint):
+def _approve(db, scope, project, data, key, fingerprint, pilot=None):
     _lock(db, "claim", f"{project[0]}/{project[1]}/{data['claim_id']}")
-    _claim(db, project, data["claim_id"])
+    claim = _claim(db, project, data["claim_id"])
     row = _header(db, project, data["claim_id"])
     if row is None or row["revision"] != data["revision"]:
         raise MaterialError(409, "Claim changed; reload before retry")
     decisions = _decisions_of(db, project, data["claim_id"], data["revision"])
     if _state(decisions) != "submitted":
         raise MaterialError(409, "Only a submitted claim revision can be approved")
-    _require_independent_decider(db, scope, project, data["claim_id"])
+<    _require_independent_decider(db, scope, project, data["claim_id"])
+    if pilot is not None:
+        pilot.require_independent(scope, (claim["created_by"], row["actor_id"],
+            *(item["actor_id"] for item in decisions if item["action"] == "submit")))
     links = _links_of(db, project, data["claim_id"], data["revision"])
     _lock_certificates(db, project, links)
     _hold_capacity(db, project, links, projected=False)
@@ -586,7 +593,7 @@ def _parse_settlement(record):
             "applications": parsed}
 
 
-def change(db, scope, record, session_hash=None):
+def change(db, scope, record, session_hash=None, *, pilot=None):
     if not isinstance(record, dict):
         raise MaterialError(400, "Invalid commercial command")
     action = record.get("action")
@@ -613,7 +620,12 @@ def change(db, scope, record, session_hash=None):
     try:
         with db.transaction():
             db.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-            _authorize(db, scope, manager=True, session_hash=session_hash)
+            role = _authorize(db, scope, manager=pilot is None, session_hash=session_hash)
+            if pilot is not None:
+                pilot.require_command(scope, action)
+                # This fixture also retains the deployed legacy trigger wall.
+                if role != "manager":
+                    raise MaterialError(403, "Manager required")
             db.execute("""SELECT pg_advisory_xact_lock(hashtextextended(
                 current_schema() || '/commercial-command/' || %s, 4717))""",
                        (f"{scope.workspace}/{scope.project}/{scope.actor}/{key}",))
@@ -628,11 +640,11 @@ def change(db, scope, record, session_hash=None):
             if action == "submit":
                 return _submit(db, scope, project, data, key, fingerprint)
             if action == "return":
-                return _return(db, scope, project, data, key, fingerprint)
+                return _return(db, scope, project, data, key, fingerprint, pilot)
             if action == "amend":
                 return _amend(db, scope, project, data, key, fingerprint)
             if action == "approve":
-                return _approve(db, scope, project, data, key, fingerprint)
+                return _approve(db, scope, project, data, key, fingerprint, pilot)
             if action == "advance":
                 return _advance(db, scope, project, data, key, fingerprint)
             return _settlement(db, scope, project, data, key, fingerprint)
@@ -644,12 +656,14 @@ def _money(row, field):
     return int(row[field])
 
 
-def read(db, scope, claim_id, session_hash=None):
+def read(db, scope, claim_id, session_hash=None, *, pilot=None):
     if not isinstance(claim_id, UUID):
         claim_id = _uuid(claim_id, "Invalid claim")
     project = (scope.workspace, scope.project)
     with db.transaction():
         role = _authorize(db, scope, session_hash=session_hash)
+        if pilot is not None:
+            pilot.require(scope, "read")
         claim = _claim(db, project, claim_id)
         party = _party(db, project, claim["party_type"], claim["party_id"])
         revisions = db.execute("""SELECT revision, supersedes_revision, amount_vnd, note,
@@ -691,12 +705,14 @@ def read(db, scope, claim_id, session_hash=None):
 
 
 def list_claims(db, scope, *, party_type=None, party_id=None, limit=DEFAULT_LIST_LIMIT,
-                after=None, session_hash=None):
+                after=None, session_hash=None, pilot=None):
     if type(limit) is not int or not 1 <= limit <= MAX_LIST_LIMIT:
         raise MaterialError(400, "Invalid claim page")
     project = (scope.workspace, scope.project)
     with db.transaction():
         role = _authorize(db, scope, session_hash=session_hash)
+        if pilot is not None:
+            pilot.require(scope, "read")
         where = "c.workspace_id=%s AND c.project_id=%s"
         params = list(project)
         if party_type is not None or party_id is not None:
@@ -803,10 +819,12 @@ def read_settlements(db, scope, *, counterparty_id=None, session_hash=None):
         return {"role": role, "settlements": items}
 
 
-def command_status(db, scope, key, session_hash=None):
+def command_status(db, scope, key, session_hash=None, *, pilot=None):
     with db.transaction():
         _authorize(db, scope, session_hash=session_hash)
+        if pilot is not None:
+            pilot.require(scope, "receipt")
         receipt = _receipt(db, scope, _uuid(key, "Invalid command key"))
-        if receipt is None:
+        if receipt is None or (pilot is not None and receipt["action"] not in CLAIM_ACTION):
             raise MaterialError(404, "Unknown commercial command")
         return receipt["result"]
