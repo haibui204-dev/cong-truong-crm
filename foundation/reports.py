@@ -140,7 +140,8 @@ def _claims(db, project, start, end, cutoff):
         FROM payables p
         WHERE p.workspace_id=%s AND p.project_id=%s
           AND (p.recognized_at AT TIME ZONE %s)::date BETWEEN %s AND %s
-        GROUP BY p.id, p.claim_id, p.claim_revision, p.party_type, p.party_id
+        GROUP BY p.workspace_id, p.project_id, p.id, p.claim_id,
+                 p.claim_revision, p.party_type, p.party_id
         ORDER BY p.party_type, p.party_id, p.claim_id""",
                           (cutoff, cutoff, *project, VIETNAM, start, end)).fetchall()
     items = []
