@@ -2,9 +2,9 @@
 
 Row 13 keeps one material allowance per work item/BoQ line, expressed in the
 line's published unit with no conversion. Its limit is revisioned with a reason
-so previous terms stay readable; consumption is the released installed quantity
-of the exact pinned BoQ line (slice C) and the over-limit flag is computed on
-read, never clamped. Stock issues join the consumption later (S4-003).
+so previous terms stay readable; consumption is the effective released installed
+quantity of the exact pinned BoQ line (a committed cross-ID successor replaces
+its predecessor). The over-limit flag is computed on read, never clamped. Stock issues join the consumption later (S4-003).
 
 Row 14 keeps purchase orders issued to a project supplier against pinned BoQ
 lines, with ordered quantity, integer VND unit price and draft/issued/cancelled
@@ -375,7 +375,12 @@ def _allowance_rows(db, project, limit, after):
                (SELECT sum(q.quantity)::text FROM quantity_measurements q
                  WHERE q.workspace_id=v.workspace_id AND q.project_id=v.project_id
                    AND q.boq_version=v.boq_version AND q.boq_item_id=v.boq_item_id
-                   AND q.unit=v.unit AND q.direction='installed' AND q.state='released')
+                   AND q.unit=v.unit AND q.direction='installed' AND q.state='released'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM measurement_replacements r
+                        WHERE r.workspace_id=q.workspace_id AND r.project_id=q.project_id
+                          AND r.predecessor_measurement_id=q.id
+                          AND r.committed_at IS NOT NULL))
                    AS installed_quantity
         FROM supply_allowances a
         JOIN LATERAL (
