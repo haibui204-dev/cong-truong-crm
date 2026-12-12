@@ -327,10 +327,23 @@ def _item_cells(name, item, scope):
 
 
 def _total_rows(name, section, scope):
-    """One TOTAL row per group (never across units or money stages)."""
+    """One TOTAL row per group (never across units or money stages).
+
+    Each TOTAL row carries the union of its group's source ids so every
+    exported figure stays traceable to its sources (A4); the empty-section
+    fallback has no sources and therefore none.
+    """
     base = {column: "" for column in CSV_COLUMNS}
     base.update(scope)
     base.update({"section": name, "key": "TOTAL"})
+
+    def group_source_ids(matches):
+        ids = []
+        for item in section["items"]:
+            if matches(item):
+                ids.extend(item.get("source_ids") or [])
+        return ";".join(dict.fromkeys(ids))
+
     if name in ("quantities", "acceptance"):
         groups = section["totals"].get("by_boq_version_unit") or []
         if not groups:
@@ -338,7 +351,10 @@ def _total_rows(name, section, scope):
                      "source_count": str(section["totals"].get("source_count", 0))}]
         return [{**base, "boq_version": str(group["boq_version"]), "unit": group["unit"],
                  "quantity": group["quantity"],
-                 "source_count": str(group["source_count"])} for group in groups]
+                 "source_count": str(group["source_count"]),
+                 "source_ids": group_source_ids(
+                     lambda item, g=group: item.get("boq_version") == g["boq_version"]
+                     and item.get("unit") == g["unit"])} for group in groups]
     groups = section["totals"].get("by_party") or []
     if not groups:
         row = {**base, "amount_vnd": "0", "source_count": str(section["totals"].get("source_count", 0))}
@@ -351,7 +367,10 @@ def _total_rows(name, section, scope):
     for group in groups:
         row = {**base, "party_type": group.get("party_type") or "",
                "party_id": group.get("party_id") or "",
-               "source_count": str(group.get("source_count", 0))}
+               "source_count": str(group.get("source_count", 0)),
+               "source_ids": group_source_ids(
+                   lambda item, g=group: (item.get("party_type") or "") == (g.get("party_type") or "")
+                   and (item.get("party_id") or "") == (g.get("party_id") or ""))}
         if name == "claims":
             row.update({"amount_vnd": str(group["recognized_vnd"]),
                         "recognized_vnd": str(group["recognized_vnd"]),
