@@ -28,6 +28,8 @@ from pathlib import Path
 from urllib.request import urlopen
 from uuid import uuid4
 
+from psycopg import sql
+
 from foundation.progress import business_today
 from test_postgres_budget import BudgetCashflowTests, boq_line, schedule_item
 
@@ -134,15 +136,10 @@ class PortfolioReportsTests(BudgetCashflowTests):
                 party_type="owner", party_id=party_id, agreement_id=agreement_id,
                 line_id=line_id, quantity="32.000", note=None))
         self.assertEqual(201, status, allocation)
-        status, certificate = self.http(
-            manager, "POST", self.certifications_path, dict(
-                action="certify", key=str(uuid4()),
-                allocation_id=allocation["allocation_id"], allocation_version=1,
-                quantity="30.000", evidence=["biên bản nghiệm thu"], note=None,
-                decided_at="2026-12-15T09:00:00+07:00"))
-        self.assertEqual(201, status, certificate)
+        certificate = self.certify_at(manager, allocation["allocation_id"], "30.000",
+                                      "2026-12-15T09:00:00+07:00")
         self.assertEqual(datetime(2026, 12, 15, 2, 0, tzinfo=timezone.utc),
-                         datetime.fromisoformat(certificate["decided_at"]))
+                         self.certificate_audit_time(certificate))
         setup = {"manager": manager, "member": member, "party_id": party_id,
                  "agreement_id": agreement_id, "line_id": line_id,
                  "certificate_id": certificate["certificate_id"],
@@ -506,13 +503,21 @@ class PortfolioReportsTests(BudgetCashflowTests):
             party_type=party_type, party_id=party, agreement_id=agreement,
             line_id=line, quantity=quantity, note=None))
         self.assertEqual(201, status, allocation)
-        status, certificate = self.http(manager, "POST", self.certifications_path, dict(
-            action="certify", key=str(uuid4()),
-            allocation_id=allocation["allocation_id"], allocation_version=1,
-            quantity=quantity, evidence=["biên bản nghiệm thu"], note=None,
-            decided_at=decided_at))
+        return self.certify_at(manager, allocation["allocation_id"], quantity, decided_at)
+
+    def certify_at(self, manager, allocation_id, quantity, instant, *, key=None):
+        payload = dict(action="certify", key=key or str(uuid4()),
+                       allocation_id=str(allocation_id), allocation_version=1,
+                       quantity=quantity, evidence=["biên bản nghiệm thu"], note=None)
+        with self.fixture.fixed_audit_default("certification_certificates", "decided_at", instant):
+            status, certificate = self.http(manager, "POST", self.certifications_path, payload)
         self.assertEqual(201, status, certificate)
         return certificate
+
+    def certificate_audit_time(self, certificate):
+        return self.db.execute(
+            "SELECT decided_at FROM certification_certificates WHERE id=%s",
+            (certificate["certificate_id"],)).fetchone()["decided_at"]
 
     def test_reports_two_units_two_parties_never_cross_total(self):
         """A1 card: 4 m3 + 3 kg installed, owner + subcontract acceptance.
@@ -605,29 +610,42 @@ class PortfolioReportsTests(BudgetCashflowTests):
             self.assertTrue(row["source_ids"], row)
 
     def test_reports_vietnam_month_year_boundaries_are_deterministic(self):
-        """A4-adjacent card: explicit decided/recognized instants pin the
-        Vietnam business date - Dec 31 23:xx (+07) is in December, Jan 1
-        00:xx (+07) is not - regardless of the runtime clock."""
+        """The fixture pins server defaults, not fields accepted from API clients."""
         setup = self.certified_basis()
         manager = setup["manager"]
         allocation_id = self.db.execute(
             "SELECT allocation_id FROM certification_certificates WHERE id=%s",
             (setup["certificate_id"],)).fetchone()["allocation_id"]
-        status, cert_dec = self.http(manager, "POST", self.certifications_path, dict(
-            action="certify", key=str(uuid4()), allocation_id=str(allocation_id),
-            allocation_version=1, quantity="2.000",
-            evidence=["biên bản nghiệm thu"], note=None,
-            decided_at="2026-12-31T23:30:00+07:00"))
-        self.assertEqual(201, status, cert_dec)
-        self.assertEqual(datetime(2026, 12, 31, 16, 30, tzinfo=timezone.utc),
-                         datetime.fromisoformat(cert_dec["decided_at"]))
-        # Naive timestamps are refused, never guessed from the session zone.
-        status, error = self.http(manager, "POST", self.certifications_path, dict(
-            action="certify", key=str(uuid4()), allocation_id=str(allocation_id),
-            allocation_version=1, quantity="1.000",
-            evidence=["biên bản nghiệm thu"], note=None,
-            decided_at="2026-12-31T23:30:00"))
-        self.assertEqual(400, status, error)
+        key = str(uuid4())
+        cert_dec = self.certify_at(manager, allocation_id, "2.000",
+                                   "2026-12-31T23:30:00+07:00", key=key)
+        original = datetime(2026, 12, 31, 16, 30, tzinfo=timezone.utc)
+        self.assertEqual(original, self.certificate_audit_time(cert_dec))
+        self.assertEqual(original, datetime.fromisoformat(cert_dec["decided_at"]))
+        replay = self.certify_at(manager, allocation_id, "2.000",
+                                 "2027-01-01T00:15:00+07:00", key=key)
+        self.assertEqual(cert_dec, replay)
+        self.assertEqual(original, self.certificate_audit_time(replay))
+        audit_columns = (("certification_certificates", "decided_at"),
+                         ("claim_decisions", "decided_at"),
+                         ("payables", "recognized_at"))
+
+        def column_is_writable(table, column):
+            return self.runtime.execute(
+                "SELECT has_column_privilege(%s, %s, 'INSERT') AS allowed",
+                (table, column)).fetchone()["allowed"]
+
+        for table, column in audit_columns:
+            self.assertFalse(column_is_writable(table, column), (table, column))
+            # Rehearse owner reconfiguration of a disposable schema with the
+            # former column grants. Do not run application writes as that role.
+            self.fixture.owner.execute(sql.SQL("GRANT INSERT ({}) ON TABLE {}.{} TO {}").format(
+                sql.Identifier(column), sql.Identifier(self.fixture.schema),
+                sql.Identifier(table), sql.Identifier(self.fixture.runtime_role)))
+            self.assertTrue(column_is_writable(table, column), (table, column))
+        self.fixture.configure()
+        for table, column in audit_columns:
+            self.assertFalse(column_is_writable(table, column), (table, column))
         claim_dec = self.approved_claim(
             setup, 30_000_000, decided_at="2026-12-31T23:45:00+07:00")
         self.recognize(manager, claim_dec,

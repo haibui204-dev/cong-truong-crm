@@ -1,5 +1,6 @@
 """Disposable PostgreSQL roles; administrative credentials never run application commands."""
 from contextlib import ExitStack, closing, contextmanager
+from datetime import datetime
 from hashlib import sha256
 from http.client import HTTPConnection
 import io
@@ -80,6 +81,34 @@ class PostgresFixture:
         if row_factory is not None:
             connection.row_factory=row_factory
         return connection
+
+    @contextmanager
+    def fixed_audit_default(self, table, column, instant):
+        """Temporarily pin one server default for a serial, disposable test call."""
+        allowed = {
+            ("certification_certificates", "decided_at"),
+            ("claim_decisions", "decided_at"),
+            ("payables", "recognized_at"),
+        }
+        if ((table, column) not in allowed
+                or not self.schema.startswith("crm_test_")
+                or self.owner.info.user != self.owner_role
+                or not self.owner.autocommit):
+            raise ValueError("Audit clock control is only for a disposable fixture owner")
+        if instant is None:
+            yield
+            return
+        when = datetime.fromisoformat(instant)
+        if when.utcoffset() is None:
+            raise ValueError("Fixture clock must have an explicit offset")
+        field = sql.SQL("ALTER TABLE {}.{} ALTER COLUMN {} SET DEFAULT ").format(
+            sql.Identifier(self.schema), sql.Identifier(table), sql.Identifier(column))
+        self.owner.execute(field + sql.SQL("{}::timestamptz").format(
+            sql.Literal(when.isoformat())))
+        try:
+            yield
+        finally:
+            self.owner.execute(field + sql.SQL("pg_catalog.clock_timestamp()"))
 
 
 def wait_until_blocked(admin, blocker_pid, message="request never blocked on the held lock", count=1):
