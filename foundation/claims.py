@@ -197,7 +197,7 @@ def _actor_identity(scope):
     return scope.actor
 
 
-def _require_independent_decider(db, scope, project, claim_id):
+def _require_independent_decider(db, scope, project, claim_id, pilot=None):
     """OD-3: a decider must be independent of the claim's preparers.
 
     Claim-wide, not revision-scoped: anyone who ever created the claim,
@@ -228,6 +228,19 @@ def _require_independent_decider(db, scope, project, claim_id):
                            *project, claim_id, identity)).fetchone()["prepared"]
     if prepared:
         raise MaterialError(403, "Claim decision requires an independent manager")
+    if pilot is not None:
+        # In the isolated pilot, resolve every contributor account to a
+        # canonical person. Read claim-wide history under the same claim lock.
+        participants = db.execute("""SELECT created_by AS account_id FROM payment_claims
+            WHERE workspace_id=%s AND project_id=%s AND id=%s
+            UNION
+            SELECT actor_id FROM claim_revisions
+            WHERE workspace_id=%s AND project_id=%s AND claim_id=%s
+            UNION
+            SELECT actor_id FROM claim_decisions
+            WHERE workspace_id=%s AND project_id=%s AND claim_id=%s AND action='submit'""",
+                                  (*project, claim_id) * 3).fetchall()
+        pilot.require_independent(scope, (row["account_id"] for row in participants))
 
 
 def _header(db, project, claim_id):
@@ -352,17 +365,14 @@ def _submit(db, scope, project, data, key, fingerprint):
 
 def _return(db, scope, project, data, key, fingerprint, pilot=None):
     _lock(db, "claim", f"{project[0]}/{project[1]}/{data['claim_id']}")
-    claim = _claim(db, project, data["claim_id"])
+    _claim(db, project, data["claim_id"])
     row = _header(db, project, data["claim_id"])
     if row is None or row["revision"] != data["revision"]:
         raise MaterialError(409, "Claim changed; reload before retry")
     decisions = _decisions_of(db, project, data["claim_id"], data["revision"])
     if _state(decisions) != "submitted":
         raise MaterialError(409, "Only a submitted claim revision can be returned")
-    _require_independent_decider(db, scope, project, data["claim_id"])
-    if pilot is not None:
-        pilot.require_independent(scope, (claim["created_by"], row["actor_id"],
-            *(item["actor_id"] for item in decisions if item["action"] == "submit")))
+    _require_independent_decider(db, scope, project, data["claim_id"], pilot)
     links = _links_of(db, project, data["claim_id"], data["revision"])
     _lock_certificates(db, project, links)
     db.execute("""INSERT INTO claim_decisions (workspace_id, project_id, claim_id, revision,
@@ -400,17 +410,14 @@ def _amend(db, scope, project, data, key, fingerprint):
 
 def _approve(db, scope, project, data, key, fingerprint, pilot=None):
     _lock(db, "claim", f"{project[0]}/{project[1]}/{data['claim_id']}")
-    claim = _claim(db, project, data["claim_id"])
+    _claim(db, project, data["claim_id"])
     row = _header(db, project, data["claim_id"])
     if row is None or row["revision"] != data["revision"]:
         raise MaterialError(409, "Claim changed; reload before retry")
     decisions = _decisions_of(db, project, data["claim_id"], data["revision"])
     if _state(decisions) != "submitted":
         raise MaterialError(409, "Only a submitted claim revision can be approved")
-    _require_independent_decider(db, scope, project, data["claim_id"])
-    if pilot is not None:
-        pilot.require_independent(scope, (claim["created_by"], row["actor_id"],
-            *(item["actor_id"] for item in decisions if item["action"] == "submit")))
+    _require_independent_decider(db, scope, project, data["claim_id"], pilot)
     links = _links_of(db, project, data["claim_id"], data["revision"])
     _lock_certificates(db, project, links)
     _hold_capacity(db, project, links, projected=False)
