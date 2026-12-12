@@ -35,7 +35,9 @@ for(const view of ["reports","cashflow"]) {
     assert.match(p.get("payment-view").textContent,/trước 00:00:00 01\/01\/2027.*giờ Việt Nam/);
     await p.load("2027-01-02");
     assert.equal(p.calls.at(-1).url.searchParams.get("verified_through"),"2027-01-02");
-    assert.match(p.get("payment-view").textContent,/điều chỉnh xác minh thanh toán/);
+    assert.match(p.get("payment-view").textContent,view==="cashflow"
+      ? /Xác minh khoản chi · Bản điều chỉnh · đến hết 02\/01\/2027/
+      : /điều chỉnh xác minh thanh toán/);
     const list=p.get(view==="reports"?"reports-payments":"cashflow-recorded");
     const text=list.children.map(n=>n.textContent+" "+n.children.map(c=>c.textContent).join(" ")).join(" ");
     assert.match(text,/31\/12\/2026/);assert.match(text,/00:30:00 02\/01\/2027.*giờ Việt Nam/);
@@ -47,6 +49,28 @@ for(const view of ["reports","cashflow"]) {
     const html=read(view+".html");assert.match(html,/id="verified-through" type="date"/);assert.match(html,/Để trống để xem bản gốc/);assert.match(html,/Khối lượng, nghĩa vụ, phân bổ và tạm ứng vẫn theo kỳ gốc/);
   });
 }
+test("Cash Flow limits the cutoff to outgoing payments and explains recorded advances beside the net",async()=>{
+  const html=read("cashflow.html");
+  assert.match(html,/Xác minh khoản chi đến ngày .*<input id="verified-through"/);
+  const summary=html.split("<h2>Tổng hợp kỳ</h2>")[1].split("</section>")[0];
+  assert.match(summary,/id="cashflow-totals".*aria-describedby="cashflow-scope"/);
+  assert.match(summary,/id="cashflow-scope"[^>]*>Tiền thu chỉ gồm các khoản tạm ứng đã ghi nhận theo ngày nhận, không bao quát mọi khoản thu/);
+  assert.match(summary,/Dòng tiền ròng ở đây không phải số dư ngân hàng đã đối soát/);
+
+  const p=setup("cashflow");await tick();
+  for(const [date,mode,amount] of [
+    ["","Bản gốc · đến hết 31/12/2026",0],
+    ["2027-01-02","Bản điều chỉnh · đến hết 02/01/2027",100],
+    ["","Bản gốc · đến hết 31/12/2026",0],
+  ]){
+    await p.load(date);
+    assert.equal(p.get("period-results").hidden,false);
+    const query=p.calls.at(-1).url.searchParams;
+    assert.equal(query.toString(),"from=2026-12-01&to=2026-12-31"+(date ? "&verified_through="+date : ""));
+    assert.ok(p.get("payment-view").textContent.startsWith("Xác minh khoản chi · "+mode));
+    assert.ok(p.get("cashflow-totals").textContent.includes("đã chi "+amount+" VND"));
+  }
+});
 test("Reports CSV preserves confirmed filters and mode, hides on edits, invalid input, pending filter changes or failures",async()=>{
   const p=setup("reports");await tick();
   for(const verified of ["","2027-01-02"]){
@@ -80,7 +104,8 @@ for(const view of ["reports","cashflow"]) {
     const p=setup(view);await tick();
     const legacy=result=>{const copy={...result};delete copy.payment_view;delete copy.verified_through;delete copy.verification_cutoff;return copy;};
     p.setTransform(legacy);await p.load();
-    assert.equal(p.get("payment-view").textContent,"Chưa xác định mốc xác minh");
+    assert.equal(p.get("payment-view").textContent,view==="cashflow"
+      ? "Chưa xác định mốc xác minh khoản chi" : "Chưa xác định mốc xác minh");
     assert.equal(p.get("period-results").hidden,false);
     if(view==="reports")assert.equal(p.get("csv").hidden,true);
     await p.load("2027-01-02");assert.equal(p.get("period-results").hidden,true);assert.match(p.get("notice").textContent,/không khớp/);

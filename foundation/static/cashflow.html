@@ -7,20 +7,24 @@
 <p id="notice" role="status" aria-live="polite" hidden></p>
 <section id="workspace" hidden>
 <div class="card toolbar"><strong id="context"></strong><span id="account"></span><button id="reload" type="button">Tải lại kỳ</button></div>
-<p class="hint">Dự kiến gồm đề nghị thanh toán đã duyệt và đơn mua đã phát hành; thực tế gồm tạm ứng đã nhận và chứng từ thanh toán đã xác minh. Mỗi con số lấy từ dòng nguồn theo mã đối tác và ngày nghiệp vụ; tổng kỳ bằng đúng tổng các dòng.</p>
+<p class="hint">Dự kiến gồm đề nghị thanh toán đã duyệt và đơn mua đã phát hành. Dòng tiền ròng bằng tạm ứng đã nhận trừ các khoản chi đã xác minh.</p>
 <div class="card row">
   <label>Từ ngày<input id="from" type="date" required></label>
   <label>Đến ngày<input id="to" type="date" required></label>
-  <label>Xác minh đến ngày (tùy chọn)<input id="verified-through" type="date" aria-describedby="verification-help"></label>
+  <label>Xác minh khoản chi đến ngày (tùy chọn)<input id="verified-through" type="date" aria-describedby="verification-help"></label>
   <button id="load" type="button">Xem kỳ</button>
 </div>
-<p id="verification-help" class="hint">Để trống để xem bản gốc với các khoản thanh toán đã xác minh đến hết kỳ. Chọn ngày sau kỳ báo cáo để bổ sung các khoản đã xác minh muộn. Khối lượng, nghĩa vụ, phân bổ và tạm ứng vẫn theo kỳ gốc.</p>
+<p id="verification-help" class="hint">Để trống để xem bản gốc: chỉ tính khoản chi đã xác minh đến hết kỳ. Chọn ngày sau kỳ báo cáo để tính thêm các khoản chi trong kỳ được xác minh muộn. Khối lượng, nghĩa vụ, phân bổ và tạm ứng vẫn theo kỳ gốc.</p>
 <div id="period-results" hidden>
 <p id="payment-view" role="status" aria-live="polite"></p>
-<section class="card"><h2>Tổng hợp kỳ</h2><p id="cashflow-totals" aria-live="polite"></p></section>
+<section class="card">
+  <h2>Tổng hợp kỳ</h2>
+  <p id="cashflow-totals" aria-live="polite" aria-describedby="cashflow-scope"></p>
+  <p id="cashflow-scope" class="hint">Tiền thu chỉ gồm các khoản tạm ứng đã ghi nhận theo ngày nhận, không bao quát mọi khoản thu. Dòng tiền ròng ở đây không phải số dư ngân hàng đã đối soát.</p>
+</section>
 <div class="columns">
 <section class="card"><h2>Theo đối tác</h2><ul id="cashflow-parties" aria-label="Dòng tiền theo đối tác"></ul></section>
-<section class="card"><h2>Dòng dự kiến</h2><ul id="cashflow-expected" aria-label="Dòng dự kiến"></ul><h2>Dòng thực tế</h2><ul id="cashflow-recorded" aria-label="Dòng thực tế"></ul></section>
+<section class="card"><h2>Dòng dự kiến</h2><ul id="cashflow-expected" aria-label="Dòng dự kiến"></ul><h2>Dòng đã ghi nhận</h2><ul id="cashflow-recorded" aria-label="Dòng đã ghi nhận"></ul></section>
 </div>
 </div>
 </section>
