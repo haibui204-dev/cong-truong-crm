@@ -19,7 +19,7 @@ from psycopg.types.json import Jsonb
 
 from .material_requests import MaterialError
 from .claims import (_authorize, _day, _expect, _lock, _receipt, _save_receipt,
-                     _short, _timestamp, _uuid, _vnd)
+                     _short, _uuid, _vnd)
 
 MAX_BODY = 64 * 1024
 PARTY_TYPES = ("owner", "subcontract")
@@ -110,11 +110,10 @@ def _recognize(db, scope, project, data, key, fingerprint):
         raise MaterialError(409, "Claim was already recognized as a payable")
     payable_id = uuid4()
     db.execute("""INSERT INTO payables (workspace_id, project_id, id, claim_id,
-        claim_revision, party_type, party_id, amount_vnd, recognized_by, recognized_at)
-        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,COALESCE(%s::timestamptz, clock_timestamp()))""",
+        claim_revision, party_type, party_id, amount_vnd, recognized_by)
+        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
                (*project, payable_id, data["claim_id"], data["revision"],
-                claim["party_type"], claim["party_id"], row["amount_vnd"], scope.actor,
-                data.get("recognized_at")))
+                claim["party_type"], claim["party_id"], row["amount_vnd"], scope.actor))
     result = {"action": "recognize",
               **_money(_payable(db, project, payable_id))}
     _save_receipt(db, scope, project, "recognize", key, fingerprint, result)
@@ -209,18 +208,11 @@ def _adjust(db, scope, project, data, key, fingerprint):
 
 
 def _parse_recognize(record):
-    fields = {"action", "key", "claim_id", "revision"}
-    # Optional explicit recognized_at (A4-adjacent): reports date recognized
-    # obligations by it, so tests/imports may pin the business instant
-    # instead of the database clock; omitted keeps clock_timestamp().
-    if not isinstance(record, dict) or set(record) not in (fields, fields | {"recognized_at"}):
-        raise MaterialError(400, "Invalid payable recognition fields")
+    _expect(record, {"action", "key", "claim_id", "revision"}, "Invalid payable recognition fields")
     revision = record["revision"]
     if type(revision) is not int or revision < 1:
         raise MaterialError(400, "Invalid claim revision")
-    return {"claim_id": _uuid(record["claim_id"], "Invalid claim"), "revision": revision,
-            "recognized_at": _timestamp(record.get("recognized_at"),
-                                        "Invalid recognition timestamp")}
+    return {"claim_id": _uuid(record["claim_id"], "Invalid claim"), "revision": revision}
 
 
 def _parse_evidence(record):

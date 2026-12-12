@@ -23,19 +23,26 @@ def current_released(alias="q"):
     return f"{alias}.state='released' AND {_not_replaced(alias, 'r.committed_at IS NOT NULL')}"
 
 
-def current_released_as_of(alias="q"):
-    """Currently effective released rows, with successor switches strictly
-    before the cut-off (one ``%s`` placeholder: the cut-off instant)."""
-    return (f"{alias}.state='released' AND "
-            f"{_not_replaced(alias, 'r.committed_at IS NOT NULL AND r.committed_at < %s')}")
-
-
 def released_before(alias="q", *, operator="<"):
     """Rows released before ``operator %s``, excluding predecessors whose
     successor committed before ``operator %s`` (two placeholders, in order).
     Used by Progress, which additionally pins the latest released version."""
     return (f"{alias}.released_at {operator} %s AND "
             f"{_not_replaced(alias, f'r.committed_at {operator} %s')}")
+
+
+def latest_released_before(alias="q"):
+    """Snapshot one version per effective identity, strictly before cutoff.
+
+    Three cutoff placeholders: version release, successor commitment, and
+    lookup of the latest released revision. A row superseded today can still
+    be the latest released version at the requested historical cutoff.
+    """
+    return (f"{released_before(alias)} AND {alias}.version = "
+            f"(SELECT max(q2.version) FROM quantity_measurements q2 "
+            f"WHERE q2.workspace_id={alias}.workspace_id "
+            f"AND q2.project_id={alias}.project_id AND q2.id={alias}.id "
+            f"AND q2.released_at < %s)")
 
 
 def released_at_or_before_nullable(alias="q"):

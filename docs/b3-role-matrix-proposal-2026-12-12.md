@@ -1,6 +1,6 @@
 # B3 — Access-control evidence and proposed role matrix (owner sign-off pending)
 
-**12 December 2026 · Fastcons production closeout, workstream B3 · DECISIONS NEEDED — nothing in §2 is decided**
+**12 December 2026 · Fastcons production closeout, workstream B3 · OWNER DECISIONS RECORDED — see `docs/production-decisions-2026-12-12.md` (absolute self-approval ban, claims/payables independence, thresholds unset, delegation off); §2 below is the evidence proposal those decisions disposition**
 
 - Base commit: `be67882e40b646008621089ea89d35350355fcf1` (`origin/main`, branch `docs/b3-role-matrix-20261212`)
 - Source directive: `docs/Fastcons-Production-Closeout-2026-12-12.md` §1 B3 (line 39) and workstreams A/C (lines 57–59)
