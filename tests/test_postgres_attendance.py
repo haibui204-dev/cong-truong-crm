@@ -364,3 +364,127 @@ class AttendanceTests(LoopbackProcessFixture, BrowserFixture):
             self.assertEqual(200, response.status)
         self.assertIn("Chấm công hiện trường".encode(), body)
         self.assertIn(b"/attendance.js", body)
+
+
+def test_browser_pagination_keeps_the_loaded_attendance_range():
+    from pathlib import Path
+    from urllib.parse import parse_qs, urlencode, urlsplit
+
+    from playwright.sync_api import expect, sync_playwright
+
+    assets = Path(__file__).resolve().parents[1] / "foundation" / "static"
+    origin = "http://127.0.0.1"
+    project = "/api/workspaces/11111111-1111-4111-8111-111111111111/projects/22222222-2222-4222-8222-222222222222"
+    applied = ("2020-01-01", "2020-01-07")
+    dirty = ("2020-02-01", "2020-02-07")
+    cursor_a = "33333333-3333-4333-8333-333333333333"
+    cursor_b = "44444444-4444-4444-8444-444444444444"
+    calls, pending = [], []
+
+    def result(route, span, name, hours, after=None):
+        route.fulfill(json={
+            "account_id": "55555555-5555-4555-8555-555555555555",
+            "account_name": "Tài khoản mẫu", "project_name": "Công trường mẫu",
+            "from": span[0], "to": span[1], "totals": [], "active_entries": 2,
+            "active_hours_total": hours, "after": after,
+            "items": [{"business_date": span[0], "crew": "Đội mẫu", "member": name,
+                       "hours": "4.00", "role": "Thợ", "version": 1, "state": "active",
+                       "actor": "Người mẫu"}],
+        })
+
+    def serve(route):
+        url = urlsplit(route.request.url)
+        if url.path == "/attendance":
+            route.fulfill(path=assets / "attendance.html", content_type="text/html; charset=utf-8")
+        elif url.path == "/attendance.js":
+            route.fulfill(path=assets / "attendance.js", content_type="text/javascript; charset=utf-8")
+        elif url.path == "/style.css":
+            route.fulfill(path=assets / "style.css", content_type="text/css; charset=utf-8")
+        elif url.path == project + "/attendance":
+            query = parse_qs(url.query)
+            span = (query["from"][0], query["to"][0])
+            after = query.get("after", [None])[0]
+            calls.append((span, after))
+            if len(calls) == 1:
+                result(route, span, "Cũ 1", "8.00", cursor_a)
+            elif (span, after) == (applied, None):
+                attempt = calls.count((applied, None))
+                if attempt == 1:
+                    route.fulfill(status=503, json={"message": "Tạm gián đoạn"})
+                elif attempt == 2:
+                    route.fulfill(json={
+                        "account_id": "55555555-5555-4555-8555-555555555555",
+                        "account_name": "Tài khoản mẫu", "project_name": "Công trường mẫu",
+                        "from": span[0], "to": span[1], "totals": [], "active_entries": 20,
+                        "active_hours_total": "99.00", "after": cursor_b, "items": [None],
+                    })
+                else:
+                    pending.append(route)
+            elif (span, after) == (calls[0][0], cursor_a):
+                result(route, span, "Cũ 2", "8.00")
+            elif (span, after) == (applied, cursor_b):
+                result(route, span, "Mới 2", "12.00")
+            else:
+                route.fulfill(status=400, json={"message": "Sai kỳ hoặc con trỏ"})
+        else:
+            route.abort()
+
+    with sync_playwright() as playwright, playwright.chromium.launch() as browser:
+        page = browser.new_page()
+        page.route("**/*", serve)
+        page.goto(origin + "/attendance?" + urlencode({"project": project + "/materials"}))
+        entries, totals, more = (page.locator(s) for s in ("#entries", "#totals", "#more"))
+        loaded_range = page.locator("#loaded-range")
+
+        def set_range(span):
+            page.locator("#range-from").fill(span[0])
+            page.locator("#range-to").fill(span[1])
+
+        expect(entries.locator("li")).to_have_count(1)
+        expect(more).to_be_enabled()
+        initial = calls[0][0]
+        expect(loaded_range).to_have_text("Đang xem: " + " → ".join(initial))
+        set_range(applied)
+        expect(more).to_be_disabled()
+        assert len(calls) == 1
+        page.locator("#range-load").click()
+        expect(page.locator("#notice")).to_have_text("Tạm gián đoạn")
+        expect(entries).to_contain_text("Cũ 1")
+        expect(totals).to_contain_text("8.00")
+        expect(loaded_range).to_have_text("Đang xem: " + " → ".join(initial))
+        expect(more).to_be_disabled()
+
+        page.locator("#range-load").click()
+        expect(page.locator("#notice")).to_contain_text("Không đọc được dữ liệu chấm công")
+        expect(entries).to_contain_text("Cũ 1")
+        expect(totals).to_contain_text("8.00")
+        expect(totals).not_to_contain_text("99.00")
+        expect(loaded_range).to_have_text("Đang xem: " + " → ".join(initial))
+        expect(more).to_be_disabled()
+
+        set_range(initial)
+        more.click()
+        expect(entries.locator("li")).to_have_count(2)
+        expect(entries).to_contain_text("Cũ 2")
+        expect(more).to_be_hidden()
+
+        set_range(applied)
+        with page.expect_request(lambda request: urlsplit(request.url).path == project + "/attendance"):
+            page.locator("#range-load").click()
+        set_range(dirty)
+        assert len(pending) == 1
+        result(pending.pop(), applied, "Mới 1", "12.00", cursor_b)
+        expect(entries.locator("li")).to_have_count(1)
+        expect(entries).to_contain_text("Mới 1")
+        expect(entries).not_to_contain_text("Cũ")
+        expect(totals).to_contain_text("12.00")
+        expect(loaded_range).to_have_text("Đang xem: " + " → ".join(applied))
+        expect(more).to_be_disabled()
+        set_range(applied)
+        more.click()
+        expect(entries.locator("li")).to_have_count(2)
+        expect(entries).to_contain_text("Mới 2")
+        expect(totals).to_contain_text("12.00")
+        expect(more).to_be_hidden()
+        assert calls == [(initial, None), (applied, None), (applied, None), (initial, cursor_a),
+                         (applied, None), (applied, cursor_b)]

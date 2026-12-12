@@ -4,7 +4,7 @@ const project=new URLSearchParams(location.search).get("project") || "";
 const base=/^\/api\/workspaces\/[0-9a-f-]{36}\/projects\/[0-9a-f-]{36}\/materials$/.test(project)
   ? project : null;
 const attendanceBase=base ? base.replace(/materials$/, "attendance") : null;
-let accountId=null, busy=false, after=null, correcting=null;
+let accountId=null, busy=false, after=null, loadedRange=null, correcting=null;
 function notice(message="") { $("notice").textContent=message; $("notice").hidden=!message; }
 function el(tag,text) { const node=document.createElement(tag); if (text!==undefined) node.textContent=text; return node; }
 function localDay(offset=0) {
@@ -22,11 +22,11 @@ async function api(url,method="GET",payload=null) {
   return result;
 }
 async function run(fn) {
-  if (busy) return; busy=true; notice();
+  if (busy) return; busy=true; syncPaging(); notice();
   try { await fn(); } catch (error) {
     if ([401,403,404].includes(error.status)) { $("workspace").hidden=true; }
     notice(error.message || "Không kết nối được. Vui lòng thử lại.");
-  } finally { busy=false; }
+  } finally { busy=false; syncPaging(); }
 }
 function entryRow(item) {
   const li=el("li","");
@@ -48,33 +48,56 @@ function entryRow(item) {
   }
   return li;
 }
-function renderTotals(result) {
+function totalRows(result) {
   const items=[];
   for (const total of result.totals) {
     items.push(el("li",`${total.business_date} · ${total.crew}: ${total.hours} giờ · ${total.member_count} người`));
   }
   items.push(el("li",`Tổng đang hiệu lực: ${result.active_hours_total} giờ · ${result.active_entries} dòng`));
-  $("totals").replaceChildren(...items);
+  return items;
 }
-function renderEntries(result,append) {
-  const items=result.items;
-  if (append) for (const item of items) $("entries").append(entryRow(item));
-  else $("entries").replaceChildren(...items.map(entryRow));
-  after=result.after; $("more").hidden=!after;
+function readRange() {
+  return {from:$("range-from").value,to:$("range-to").value};
 }
-function rangeQuery() {
-  return `?from=${encodeURIComponent($("range-from").value)}&to=${encodeURIComponent($("range-to").value)}`;
+function hasUnappliedRange() {
+  const {from,to}=readRange();
+  return !loadedRange || from!==loadedRange.from || to!==loadedRange.to;
+}
+function syncPaging() {
+  const more=$("more");
+  more.hidden=!after;
+  more.disabled=busy || hasUnappliedRange();
 }
 async function load(append=false) {
-  const query=rangeQuery()+(append && after ? `&after=${encodeURIComponent(after)}` : "");
+  if (append && (!after || hasUnappliedRange())) return;
+  const {from,to}=append ? loadedRange : readRange();
+  const query=`?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`
+    +(append ? `&after=${encodeURIComponent(after)}` : "");
   const result=await api(attendanceBase+query);
   if (typeof result.account_id!=="string" || (accountId && result.account_id!==accountId)) {
     throw Object.assign(new Error("Phiên đăng nhập đã thay đổi. Hãy chọn lại dự án."),{status:403});
   }
+  const invalidPage="Không đọc được dữ liệu chấm công. Vui lòng thử lại.";
+  if (!Array.isArray(result.items) || (!append && !Array.isArray(result.totals))
+      || (result.after!==null && typeof result.after!=="string")) throw new Error(invalidPage);
+  // Build detached rows before replacing totals, entries or the cursor.
+  let rows, totals;
+  try {
+    rows=result.items.map(entryRow);
+    if (!append) totals=totalRows(result);
+  } catch (_) { throw new Error(invalidPage); }
   accountId=result.account_id; $("context").textContent=result.project_name; $("account").textContent=result.account_name;
   $("workspace").hidden=false;
-  if (!append) { renderTotals(result); }
-  renderEntries(result,append);
+  if (append) $("entries").append(...rows);
+  else {
+    $("totals").replaceChildren(...totals);
+    $("entries").replaceChildren(...rows);
+  }
+  after=result.after;
+  if (!append) {
+    loadedRange={from,to};
+    $("loaded-range").textContent=`Đang xem: ${from} → ${to}`;
+  }
 }
 function prefillDates() {
   if (!$("range-from").value) $("range-from").value=localDay(-6);
@@ -84,6 +107,7 @@ function prefillDates() {
 $("reload").onclick=()=>run(()=>load(false));
 $("range-load").onclick=()=>run(()=>load(false));
 $("more").onclick=()=>run(()=>load(true));
+$("range-from").oninput=$("range-to").oninput=syncPaging;
 $("correct-dismiss").onclick=()=>{ correcting=null; $("correct-form").hidden=true; };
 $("record-form").onsubmit=event=>run(async()=>{
   event.preventDefault();
