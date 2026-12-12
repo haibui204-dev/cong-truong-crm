@@ -219,14 +219,17 @@ def _create_site(db, scope, project, data, key, fingerprint):
     return result
 
 
-def _record_receipt(db, scope, project, data, key, fingerprint):
-    order = db.execute("""SELECT id, code, state FROM purchase_orders
+def _record_receipt(db, scope, project, data, key, fingerprint, *, pilot=None, session_hash=None):
+    order = db.execute("""SELECT id, code, state, issued_by FROM purchase_orders
         WHERE workspace_id=%s AND project_id=%s AND id=%s FOR UPDATE""",
                        (*project, data["purchase_order_id"])).fetchone()
     if order is None:
         raise MaterialError(404, "Unknown purchase order")
     if order["state"] != "issued":
         raise MaterialError(409, "Receipts are posted only against an issued purchase order")
+    if pilot is not None:
+        _session(db, scope, session_hash)
+        pilot.require_independent(scope, order["id"], order["issued_by"])
     site = _site(db, project, data["site_id"])
     prepared = []
     for item in data["lines"]:
@@ -417,10 +420,7 @@ def _reverse(db, scope, project, data, key, fingerprint):
     return result
 
 
-def change(db, scope, record, session_hash=None):
-    if not isinstance(record, dict):
-        raise MaterialError(400, "Invalid stock command")
-    action = record.get("action")
+def _parse_command(record, action):
     if action == "site":
         data = _parse_site(record)
     elif action == "receipt":
@@ -436,24 +436,41 @@ def change(db, scope, record, session_hash=None):
     key = identifier(record["key"])
     canonical = json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     fingerprint = sha256(canonical.encode("utf-8")).digest()
+    return data, key, fingerprint
+
+
+def change(db, scope, record, session_hash=None, *, pilot=None):
+    if not isinstance(record, dict):
+        raise MaterialError(400, "Invalid stock command")
+    action = record.get("action")
+    if pilot is None:
+        data, key, fingerprint = _parse_command(record, action)
     project = (scope.workspace, scope.project)
     try:
         with db.transaction():
             db.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            if pilot is not None and session_hash is None:
+                raise MaterialError(401, "Session required")
             _authorize(db, scope, manager=True, session_hash=session_hash)
+            if pilot is not None:
+                pilot.require_command(scope, "deliveries", action)
+                data, key, fingerprint = _parse_command(record, action)
             db.execute("""SELECT pg_advisory_xact_lock(hashtextextended(
                 current_schema() || '/stock/' || %s, 4711))""",
                        (f"{scope.workspace}/{scope.project}/{scope.actor}/{key}",))
             if session_hash is not None:
                 _session(db, scope, session_hash)
             if receipt := _receipt(db, scope, key):
+                if pilot is not None and not pilot.owns("deliveries", receipt["result"]):
+                    raise MaterialError(404, "Unknown stock command")
                 if receipt["fingerprint"] != fingerprint:
                     raise MaterialError(409, "Stock command key reused")
                 return receipt["result"]
             if action == "site":
                 return _create_site(db, scope, project, data, key, fingerprint)
             if action == "receipt":
-                return _record_receipt(db, scope, project, data, key, fingerprint)
+                return _record_receipt(db, scope, project, data, key, fingerprint,
+                                       pilot=pilot, session_hash=session_hash)
             if action == "issue":
                 return _issue(db, scope, project, data, key, fingerprint)
             if action == "transfer":
