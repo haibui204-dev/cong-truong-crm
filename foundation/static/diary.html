@@ -9,6 +9,10 @@
 <button id="quantity-retry-write" type="button">Gửi lại lệnh gốc</button>
 <span id="quantity-receipt-only" hidden>Sau khi mất quyền truy cập, chỉ kiểm tra biên nhận. Nếu chưa tìm thấy, liên hệ quản lý để đối chiếu; không gửi lại hoặc tạo lệnh mới.</span></p>
 
+<section id="retry-panel" class="recovery" hidden><p>Chưa xác nhận lệnh nhật ký. Giữ thẻ này mở để kiểm tra kết quả; không tạo lệnh mới cho cùng nội dung.</p>
+<button id="check-day-write" type="button">Kiểm tra biên nhận nhật ký</button> <button id="retry" type="button">Thử lại lần gửi</button>
+<p id="day-receipt-only" hidden>Sau khi mất quyền truy cập, chỉ kiểm tra biên nhận. Nếu chưa tìm thấy, liên hệ quản lý để đối chiếu; không gửi lại hoặc tạo lệnh mới.</p></section>
+<section id="saved-panel" class="recovery saved" hidden><p>Đã lưu nhật ký. Tải lại để xem kết quả.</p><button id="refresh-saved" type="button">Tải nhật ký đã lưu</button></section>
 <p id="quantity-list-stale" class="hint" hidden>Biên nhận đã được xác nhận nhưng danh sách chưa được cập nhật. Tải lại hoặc mở lại ngày để xem kết quả.</p>
 <section id="workspace" hidden><div class="card toolbar"><strong id="context"></strong><span id="account"></span></div>
 <div class="columns">
@@ -56,6 +60,5 @@
 <div class="row"><button id="save" class="primary" type="submit">Lưu bản nháp</button><button id="submit" type="button">Trình duyệt</button></div>
 </form>
 <section id="conflict" class="recovery" hidden><h3>Nhật ký đã thay đổi</h3><p>Nội dung đang sửa được giữ lại. Tải bản mới nhất và kiểm tra trước khi tiếp tục.</p><button id="latest" type="button">Tải bản mới nhất</button></section>
-<section id="retry-panel" class="recovery" hidden><p>Chưa xác nhận được kết quả. Thử lại cùng lần gửi để tránh tạo bản trùng.</p><button id="retry" type="button">Thử lại lần gửi</button></section>
-<section id="saved-panel" class="recovery saved" hidden><p>Đã lưu nhật ký. Tải lại để xem kết quả.</p><button id="refresh-saved" type="button">Tải nhật ký đã lưu</button></section></section>
+</section>
 </section></main></body></html>
