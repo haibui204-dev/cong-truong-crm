@@ -104,7 +104,9 @@ def change(db, scope, record, session_hash=None):
         return {"id":task,"version":version,"status":status}
 
 
-def read(db, scope, item, anchor, session_hash=None):
+def read(db, scope, item, anchor, session_hash=None, *, mine=False):
+    if mine and item is not None:
+        raise MaterialError(400, "Invalid task view")
     project = (scope.workspace,scope.project)
     # Task reads hold the FOR SHARE membership lock but must observe a
     # concurrent revocation/demotion as 404. REPEATABLE READ would raise
@@ -133,6 +135,12 @@ def read(db, scope, item, anchor, session_hash=None):
                         JOIN sandbox_credentials c USING (account_id) WHERE m.workspace_id=%s AND m.project_id=%s
                         AND c.enabled AND (%s::uuid IS NULL OR m.account_id>%s) ORDER BY m.account_id LIMIT 51""",
                                       (*project,anchor,anchor)).fetchall()
+                elif mine:
+                    # Assignment, not update authority: managers also see only their own open work.
+                    rows = db.execute("""SELECT id,title,status,due,version FROM project_tasks
+                        WHERE workspace_id=%s AND project_id=%s AND assignee=%s AND status<>'done'
+                        AND (%s::uuid IS NULL OR id>%s) ORDER BY id LIMIT 51""",
+                        (*project,scope.actor,anchor,anchor)).fetchall()
                 elif item is None:
                     rows = db.execute("""SELECT id,title,status,due,version FROM project_tasks WHERE workspace_id=%s
                         AND project_id=%s AND (%s::uuid IS NULL OR id>%s)

@@ -6,7 +6,7 @@ const expectedAccount = new URLSearchParams(location.search).get("account") || "
 const base = /^\/api\/workspaces\/[0-9a-f-]{36}\/projects\/[0-9a-f-]{36}\/materials$/.test(project)
   ? project.replace(/materials$/, "tasks") : null;
 let busy=false, pending=null, pendingAccount=null, acknowledged=null, current=null, nextList=null, nextMembers=null, nextHistory=null;
-let accountId=null;
+let accountId=null, mine=false;
 
 async function api(url, record, account) {
   const options = {cache:"no-store",signal:AbortSignal.timeout(9000)};
@@ -14,7 +14,10 @@ async function api(url, record, account) {
   if (bound) options.headers = {"X-CRM-Account": bound};
   if (record) Object.assign(options,{method:"POST",headers:Object.assign(options.headers || {}, {"Content-Type":"application/json"}),body:JSON.stringify(record)});
   const response=await fetch(url,options);
-  if (!response.ok) throw Object.assign(new Error((await response.json()).message),{status:response.status});
+  if (!response.ok) {
+    const error=record ? await response.json() : await response.json().catch(()=>null);
+    throw Object.assign(new Error(error?.message || "Không tải được công việc."),{status:response.status});
+  }
   return response.json();
 }
 function controls() {
@@ -24,13 +27,18 @@ function controls() {
   $("retry").hidden=!pending;
   $("refresh").hidden=!acknowledged;
 }
+function clearDetail() {
+  current=nextHistory=null;
+  $("detail").hidden=$("update").hidden=$("older").hidden=true;
+  $("update").elements.status.replaceChildren();
+  for (const id of ["events","title","scope","acceptance","summary"]) $(id).replaceChildren();
+}
 function clearPrivate() {
   $("workspace").hidden=true;
   $("context").textContent="";
-  for (const id of ["list","events","title","scope","acceptance","summary"]) $(id).replaceChildren();
-  $("assign").reset();
-  $("assign").elements.assignee.replaceChildren();
-  current=pending=pendingAccount=acknowledged=accountId=null;
+  clearDetail(); clearRoster();
+  $("list").replaceChildren(); $("more").hidden=true;
+  nextList=pending=pendingAccount=acknowledged=accountId=null;
 }
 async function run(fn) {
   if (busy) return;
@@ -48,19 +56,36 @@ function clearRoster() {
   $("assign").elements.assignee.replaceChildren();
   nextMembers=null; $("more-members").hidden=true;
 }
-async function list(append=false) {
-  const page=await api(pageUrl(base,append && nextList));
-  $("context").textContent=page.project_name;
-  if (!append) $("list").replaceChildren();
-  for (const row of page.items) {
+async function list(append=false, personal=mine) {
+  if (append && (!nextList || personal!==mine)) return;
+  const params=new URLSearchParams();
+  if (personal) params.set("view","mine");
+  if (append) params.set("after",nextList);
+  const page=await api(params.toString() ? base+"?"+params : base);
+  if ((personal ? page.view!=="mine" || page.account_id!==accountId : page.view!==undefined)
+      || !["manager","member"].includes(page.role)) {
+    throw Object.assign(new Error("Không xác nhận được danh sách. Hãy mở lại dự án."),{status:403});
+  }
+  if (page.role!=="manager") clearRoster();
+  if (current && current.role!==page.role) clearDetail();
+  // Build first: a failed switch must not relabel the old list or reuse its cursor.
+  if (!Array.isArray(page.items) || (page.after!==null && (typeof page.after!=="string" || !page.after))
+      || page.items.some(row=>!row.id || !row.title || !Object.hasOwn(names,row.status)
+        || (personal && row.status==="done"))) throw new Error("Danh sách không hợp lệ. Hãy tải lại.");
+  const rows=page.items.map(row=>{
     const li=document.createElement("li"), button=document.createElement("button");
     button.textContent=row.title+" · "+names[row.status]; button.onclick=()=>run(()=>detail(row.id));
-    li.append(button); $("list").append(li);
-  }
+    li.append(button); return li;
+  });
+  $("context").textContent=page.project_name;
+  if (!append) $("list").replaceChildren();
+  $("list").append(...rows);
+  mine=personal;
+  $("mine").setAttribute("aria-pressed",String(mine));
+  $("mine").className=mine ? "primary" : "";
+  $("filter").textContent=mine ? "Việc giao cho tôi chưa hoàn tất trong dự án." : "Tất cả công việc trong dự án.";
+  $("empty").hidden=$("list").children.length!==0;
   nextList=page.after; $("more").hidden=!nextList;
-  if (page.role!=="manager") {
-    clearRoster();
-  }
   return page.role;
 }
 async function members(append=false) {
@@ -139,6 +164,7 @@ $("update").onsubmit=e=>{e.preventDefault(); const status=$("update").elements.s
   pending={task:current.id,version:current.version,status,key:crypto.randomUUID()}; pendingAccount=accountId; await send();
 });};
 $("retry").onclick=()=>run(send); $("refresh").onclick=()=>run(refreshSaved);
+$("mine").onclick=()=>run(()=>list(false,!mine));
 $("reload").onclick=()=>run(async()=>{await list(); if (current) await detail(current.id);});
 $("more").onclick=()=>run(()=>list(true)); $("more-members").onclick=()=>run(()=>roster(true));
 $("older").onclick=()=>run(async()=>history(await api(pageUrl(base+"/"+current.id,nextHistory)),true));
