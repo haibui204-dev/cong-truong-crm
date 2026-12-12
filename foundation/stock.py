@@ -11,6 +11,21 @@ reversals stay referenced per original, so nothing is netted silently.
 Balances are derived state maintained by the schema trigger: for every site and
 pinned BoQ line, opening_quantity + movement_quantity = closing_quantity and the
 movement total always equals the signed ledger sum.
+
+OD-6 (production decisions 2026-12-12) interpretation -- flagged for the owner:
+"stock reversals require approval by someone other than the original actor"
+is implemented as *executor-distinct*: the reversal is performed immediately
+by a second manager who differs from the original movement actor (403
+otherwise, no movement/receipt saved; the 023 trigger is the direct-SQL
+backstop). This preserves the B2 single-command receipt semantics -- one
+append-only opposite movement with its own command receipt -- instead of a
+two-step pending-reversal state machine, and the ledger audit trail shows
+reverser != original actor on every reversal. If the owner later requires a
+named pending-then-approved reversal workflow, it needs its own state/table
+design; that is deliberately not invented here. Likewise the receiver of
+goods differs from the purchase order's issuer (403; 023 trigger backstop).
+Identity is account_id, the synthetic-pilot stand-in for a person (OD-2 /
+Workstream C SSO limitation documented in supply.py).
 """
 from datetime import date
 from decimal import Decimal, InvalidOperation
@@ -156,6 +171,14 @@ def _authorize(db, scope, *, manager=False, session_hash=None):
     return role
 
 
+def _require_independent(actor, other_id, message):
+    # OD-2/OD-6 pilot identity is the account_id (see module docstring and
+    # supply._require_independent): distinct accounts stand in for distinct
+    # people until Workstream C SSO subjects arrive.
+    if other_id is not None and str(actor) == str(other_id):
+        raise MaterialError(403, message)
+
+
 def _receipt(db, scope, key):
     return db.execute("""SELECT action, fingerprint, result FROM stock_commands
         WHERE workspace_id=%s AND project_id=%s AND actor_id=%s AND command_key=%s""",
@@ -220,11 +243,16 @@ def _create_site(db, scope, project, data, key, fingerprint):
 
 
 def _record_receipt(db, scope, project, data, key, fingerprint):
-    order = db.execute("""SELECT id, code, state FROM purchase_orders
+    order = db.execute("""SELECT id, code, state, issued_by FROM purchase_orders
         WHERE workspace_id=%s AND project_id=%s AND id=%s FOR UPDATE""",
                        (*project, data["purchase_order_id"])).fetchone()
     if order is None:
         raise MaterialError(404, "Unknown purchase order")
+    # OD-6: receiver != issuer. Checked after the receipt lookup in
+    # change() (exact replays return their stored result) and before any
+    # write, so a denial saves no delivery/movement/receipt.
+    _require_independent(scope.actor, order["issued_by"],
+                         "Purchase order issuer cannot receive its goods")
     if order["state"] != "issued":
         raise MaterialError(409, "Receipts are posted only against an issued purchase order")
     site = _site(db, project, data["site_id"])
@@ -369,24 +397,31 @@ def _reverse(db, scope, project, data, key, fingerprint):
         current_schema() || '/stock-reversal/' || %s, 4711))""",
                (f"{scope.workspace}/{scope.project}/{data['movement_id']}",))
     original = db.execute("""SELECT id, kind, direction, quantity::text AS quantity, site_id,
-            boq_version, boq_item_id, unit, transfer_id
+            boq_version, boq_item_id, unit, transfer_id, actor_id
         FROM stock_movements
         WHERE workspace_id=%s AND project_id=%s AND id=%s""",
                           (*project, data["movement_id"])).fetchone()
     if original is None:
         raise MaterialError(404, "Unknown stock movement")
-    if original["kind"] == "reversal":
-        raise MaterialError(409, "A reversal cannot itself be reversed")
     legs = [original]
     if original["kind"] == "transfer":
         legs = db.execute("""SELECT id, kind, direction, quantity::text AS quantity, site_id,
-                boq_version, boq_item_id, unit, transfer_id
+                boq_version, boq_item_id, unit, transfer_id, actor_id
             FROM stock_movements
             WHERE workspace_id=%s AND project_id=%s AND transfer_id=%s
             ORDER BY direction""",
                           (*project, original["transfer_id"])).fetchall()
         if len(legs) != 2:
             raise MaterialError(409, "Transfer legs are incomplete")
+    # OD-6 executor-distinct interpretation (module docstring): the reverser
+    # differs from the original actor of every reversed leg. Checked after
+    # the receipt lookup in change(), before any write, so a denial saves
+    # no movement/receipt while an exact replay still returns its result.
+    for leg in legs:
+        _require_independent(scope.actor, leg["actor_id"],
+                             "Original actor cannot reverse its movement")
+    if original["kind"] == "reversal":
+        raise MaterialError(409, "A reversal cannot itself be reversed")
     _lock_positions(db, scope, [(leg["site_id"], leg["boq_version"], leg["boq_item_id"])
                                 for leg in legs])
     for leg in legs:

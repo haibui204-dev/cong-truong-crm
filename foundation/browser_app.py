@@ -899,7 +899,7 @@ class App:
                                               session_hash=session_hash), []
         if record is not None:
             action = record.get("action")
-            if view == "allowances" and action not in ("allowance", "revise_allowance"):
+            if view == "allowances" and action not in ("allowance", "revise_allowance", "approve_allowance"):
                 raise MaterialError(400, "Unknown allowance action")
             if view == "orders" and action not in ("purchase_order", "issue", "cancel"):
                 raise MaterialError(400, "Unknown purchase order action")
