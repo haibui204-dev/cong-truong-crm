@@ -5,12 +5,14 @@
 <body class="attendance"><header><strong>Công Trường CRM</strong><span class="tag">Môi trường giả lập</span></header><main>
 <div class="intro"><h1>Chấm công hiện trường</h1><a href="/">Chọn dự án / Đề xuất mua vật tư</a></div>
 <p id="notice" role="status" aria-live="polite" hidden></p>
+<p id="project-recovery" class="hint" hidden><a href="/" target="_blank" rel="noopener">Đăng nhập bằng cùng tài khoản ở thẻ khác</a>. Giữ thẻ này mở. <button id="refresh-project" type="button">Tải lại dự án</button></p>
+<p id="pending-panel" class="hint" hidden>Một lệnh đã gửi nhưng chưa được xác nhận. Kiểm tra biên nhận trước khi thao tác tiếp. Không tạo lệnh mới cho cùng nội dung.
+<button id="check-write" type="button">Kiểm tra kết quả ghi</button>
+<button id="retry-write" type="button">Gửi lại lệnh gốc</button>
+<span id="receipt-only" hidden>Sau khi mất quyền truy cập, chỉ kiểm tra biên nhận. Nếu chưa tìm thấy, liên hệ quản lý để đối chiếu; không gửi lại hoặc tạo lệnh mới.</span></p>
+<p id="list-stale" class="hint" hidden>Danh sách chưa cập nhật sau khi ghi. Bấm “Tải bản mới nhất”, không ghi lại lệnh đã xác nhận.</p>
 <section id="workspace" hidden>
 <div class="card toolbar"><strong id="context"></strong><span id="account"></span><button id="reload" type="button">Tải bản mới nhất</button></div>
-<p id="pending-panel" class="hint" hidden>Một lệnh đã gửi nhưng chưa được xác nhận. Kiểm tra kết quả ghi hoặc gửi lại đúng lệnh gốc đó; không tạo lệnh mới cho cùng nội dung.
-<button id="check-write" type="button">Kiểm tra kết quả ghi</button>
-<button id="retry-write" type="button">Gửi lại lệnh gốc</button></p>
-<p id="list-stale" class="hint" hidden>Danh sách chưa cập nhật sau khi ghi. Bấm “Tải bản mới nhất”, không ghi lại lệnh đã xác nhận.</p>
 <p class="hint">Mỗi dòng là một thành viên trong tổ của một ngày công. Trùng tổ/ngày/thành viên bị từ chối; sửa công phải ghi lý do và giữ nguyên bản gốc. Tổng ngày công chỉ tính bản đang hiệu lực.</p>
 <div class="columns">
 <section class="card">

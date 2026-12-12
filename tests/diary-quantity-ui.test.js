@@ -210,3 +210,66 @@ test("definitive release conflict clears pending; a fresh release mints a new ke
   assert.equal(p.keyCount(),2);
   assert.deepEqual(p.calls.filter(c=>c.method==="POST" && c.path.startsWith("quantities")).map(c=>c.body.key),["key-1","key-2"]);
 });
+
+test("receipt-only recovery survives expiration, 404, wrong account, and a broken list", async()=>{
+ let routeMode="ok", original=null;
+ const receiptPath="quantities/commands/";
+ const handle=async c=>{
+  if(routeMode!=="ok") assert.equal(c.headers["X-CRM-Account"],account);
+  if(c.method==="POST"){
+    assert.equal(routeMode,"ok"); assert.equal(original,null); original=c.body;
+    return [201,undefined];
+  }
+  if(routeMode==="expired") return [401,{message:"Sign in again"}];
+  if(routeMode==="other") return [403,{message:"Account changed"}];
+  if(routeMode==="unknown") return [404,{message:"No matching receipt yet"}];
+  if(routeMode==="readable" && !c.path.startsWith(receiptPath)) return [503,{message:"List temporarily unavailable"}];
+ };
+ const p=await startPreview({handle});
+ await p.submit("quantity-form"); assert.ok(original);
+ assert.equal(p.get("quantity-pending-panel").hidden,false);
+ assert.ok(markup.indexOf('id="quantity-pending-panel"')<markup.indexOf('id="workspace"'));
+ async function checkOnly(mode) {
+  routeMode=mode; const before=p.calls.length;
+  await p.click("quantity-check-write"); await p.start();
+  assert.deepEqual(p.calls.slice(before).map(c=>[c.method,c.path]),[["GET",receiptPath+original.key]]);
+ }
+ await checkOnly("expired");
+ assert.equal(p.get("workspace").hidden,true);
+ assert.equal(p.get("quantity-retry-write").disabled,true);
+ await checkOnly("unknown"); // 404 is unknown, not a reason to resend.
+ assert.equal(p.get("quantity-pending-panel").hidden,false);
+ assert.equal(p.get("quantity-retry-write").disabled,true);
+ await checkOnly("other");
+ const before=p.calls.length; await p.click("quantity-retry-write"); await p.start();
+ assert.equal(p.calls.length,before,"different account cannot resend");
+ await checkOnly("readable");
+ assert.equal(p.get("workspace").hidden,true,"checking a receipt does not reload the private workspace");
+ assert.equal(p.get("quantity-pending-panel").hidden,true);
+ assert.equal(p.get("project-recovery").hidden,false);
+ routeMode="ok"; const n=p.calls.length; await p.click("retry-project"); await p.start();
+ const refresh=p.calls.slice(n);
+ assert.ok(refresh.length>0 && refresh.every(x=>x.method==="GET"));
+ assert.equal(p.get("workspace").hidden,false);
+ assert.equal(p.calls.filter(x=>x.method==="POST").length,1);
+ assert.equal(p.keyCount(),1);
+});
+
+test("confirmed write with a 401 refreshing its list keeps a standalone read-only recovery button", async()=>{
+ let posted=false, restored=false;
+ const handle=async c=>{
+  if(c.method==="POST"){ posted=true; return [201,fixtureReceipt(c.body)]; }
+  if(posted && !restored) return [401,{message:"Sign in again"}];
+ };
+ const p=await startPreview({handle});
+ await p.submit("quantity-form"); await p.start();
+ assert.equal(p.get("workspace").hidden,true);
+ assert.equal(p.get("quantity-pending-panel").hidden,true,"the original operation is already confirmed");
+ assert.equal(p.get("project-recovery").hidden,false);
+ assert.match(p.get("notice").textContent,/^Đã /);
+ assert.ok(markup.indexOf('id="project-recovery"')<markup.indexOf('id="workspace"'));
+ restored=true;
+ await p.click("retry-project"); await p.start();
+ assert.equal(p.get("workspace").hidden,false);
+ assert.equal(p.calls.filter(x=>x.method==="POST").length,1);
+});

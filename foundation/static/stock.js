@@ -11,9 +11,15 @@ const KINDS={receipt:"Nhập kho",issue:"Xuất kho",transfer:"Luân chuyển",r
 const UUID=/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 const REJECTED_WRITE=[400,401,403,404,405,409,422];
 const PENDING_WRITE_NOTICE="Chưa xác nhận lệnh đã được ghi. Kiểm tra kết quả ghi hoặc gửi lại lệnh gốc trong thẻ này. Không tải lại trang hoặc tạo lệnh mới.";
+function pendingWriteNotice() { return receiptOnly ? "Chưa xác nhận lệnh. Chỉ kiểm tra biên nhận; không gửi lại hoặc tạo lệnh mới." : PENDING_WRITE_NOTICE; }
 let accountId=null, busy=false, balancesAfter=null, movementsAfter=null, deliveriesAfter=null;
 let sites=[], orders=[], reversing=null;
 const pendingWrites=new Map();
+let receiptOnly=false;
+function hideProject() {
+  if (pendingWrites.size) receiptOnly=true;
+  $("workspace").hidden=true;
+}
 function notice(message="") { $("notice").textContent=message; $("notice").hidden=!message; }
 function el(tag,text) { const node=document.createElement(tag); if (text!==undefined) node.textContent=text; return node; }
 async function api(url,method="GET",payload=null) {
@@ -34,15 +40,19 @@ async function api(url,method="GET",payload=null) {
   return result;
 }
 function syncPendingControls() {
+  if (!pendingWrites.size) receiptOnly=false;
   $("pending-panel").hidden=pendingWrites.size===0;
   $("check-write").disabled=busy;
-  $("retry-write").disabled=busy;
+  $("retry-write").disabled=busy || receiptOnly || $("workspace").hidden;
+  $("receipt-only").hidden=!receiptOnly;
+  $("project-recovery").hidden=!accountId || !$("workspace").hidden;
+  $("refresh-project").disabled=busy;
 }
 async function run(fn) {
   if (busy) return; busy=true; syncPendingControls(); notice();
   try { await fn(); } catch (error) {
-    if ([401,403,404].includes(error.status)) { $("workspace").hidden=true; }
-    notice((error.message || "Không kết nối được. Vui lòng thử lại.")+(pendingWrites.size ? " "+PENDING_WRITE_NOTICE : ""));
+    if ([401,403,404].includes(error.status)) { hideProject(); }
+    notice((error.message || "Không kết nối được. Vui lòng thử lại.")+(pendingWrites.size ? " "+pendingWriteNotice() : ""));
   } finally { busy=false; syncPendingControls(); }
 }
 function balanceRow(site) {
@@ -65,7 +75,7 @@ function movementRow(item) {
   }
   if (item.kind!=="reversal") {
     const reverse=el("button","Đảo bút toán"); reverse.type="button";
-    reverse.onclick=()=>{ if (pendingWrites.has("reverse")) { notice(PENDING_WRITE_NOTICE); return; }
+    reverse.onclick=()=>{ if (pendingWrites.has("reverse")) { notice(pendingWriteNotice()); return; }
       reversing={item}; $("reverse-target").textContent=`${KINDS[item.kind] || item.kind} ${item.quantity} ${item.unit} · ${item.site_code}`;
       $("reverse-quantity").value=item.quantity; $("reverse-reason").value=""; $("reverse-date").value=new Date().toISOString().slice(0,10);
       $("reverse-form").hidden=false; $("reverse-reason").focus(); };
@@ -249,7 +259,7 @@ async function refreshAfterWrite(message) {
   } catch (error) {
     // The write itself is confirmed; only the refresh failed. This is a
     // saved outcome, distinct from an unknown pending outcome.
-    if ([401,403,404].includes(error.status)) $("workspace").hidden=true;
+    if ([401,403,404].includes(error.status)) hideProject();
     $("list-stale").hidden=false;
     notice(message+" Chưa tải lại được dữ liệu. Bấm Tải bản mới nhất, không ghi lại lệnh đã xác nhận.");
   }
@@ -265,25 +275,26 @@ async function sendWrite(slot,pending,retrying) {
     // existing command receipt.
     if (!retrying && error.definitive) {
       pendingWrites.delete(slot); syncPendingControls();
-      if ([401,403,404].includes(error.status)) $("workspace").hidden=true;
+      if ([401,403,404].includes(error.status)) hideProject();
       notice(error.message);
       return;
     }
-    if ([401,403].includes(error.status)) $("workspace").hidden=true;
-    notice(([401,403].includes(error.status) ? "Khôi phục quyền rồi tiếp tục trong thẻ này. " : "")+PENDING_WRITE_NOTICE);
+    if ([401,403].includes(error.status)) hideProject();
+    notice(([401,403].includes(error.status) ? "Khôi phục quyền rồi tiếp tục trong thẻ này. " : "")+pendingWriteNotice());
     return;
   }
   const message=finishWrite(slot,pending);
-  await refreshAfterWrite(message+(pendingWrites.size ? " "+PENDING_WRITE_NOTICE : ""));
+  await refreshAfterWrite(message+(pendingWrites.size ? " "+pendingWriteNotice() : ""));
 }
 async function saveWrite(slot) {
+  if (receiptOnly) { notice("Chỉ kiểm tra biên nhận; chưa tạo hoặc gửi lại lệnh."); return; }
   const payload=WRITES[slot].build();
   const fingerprint=JSON.stringify(payload);
   const prior=pendingWrites.get(slot);
   if (prior && prior.fingerprint!==fingerprint) {
     // A changed form while its outcome is unknown is a new intent: refuse
     // it instead of silently minting a second command for the same slot.
-    notice(PENDING_WRITE_NOTICE);
+    notice(pendingWriteNotice());
     return;
   }
   const pending=prior || {key:crypto.randomUUID(),fingerprint,payload,url:WRITES[slot].url};
@@ -292,11 +303,16 @@ async function saveWrite(slot) {
 }
 async function retryWrites() {
   await run(async()=>{
-    for (const [slot,pending] of [...pendingWrites]) await sendWrite(slot,pending,true);
+    if (receiptOnly || $("workspace").hidden) return;
+    for (const [slot,pending] of [...pendingWrites]) {
+      if (receiptOnly || $("workspace").hidden) break;
+      await sendWrite(slot,pending,true);
+    }
   });
 }
 async function checkWrites() {
   await run(async()=>{
+    if (!accountId) return;
     const confirmed=[];
     for (const [slot,pending] of [...pendingWrites]) {
       try {
@@ -306,15 +322,18 @@ async function checkWrites() {
         const result=await api(`${pending.url}/commands/${encodeURIComponent(pending.key)}`);
         if (matchesWrite(result,pending.payload)) confirmed.push(finishWrite(slot,pending));
       } catch (error) {
-        if ([401,403].includes(error.status)) $("workspace").hidden=true;
+        if ([401,403].includes(error.status)) hideProject();
       }
     }
-    const remaining=pendingWrites.size ? PENDING_WRITE_NOTICE : "";
-    if (confirmed.length) await refreshAfterWrite([...confirmed,remaining].filter(Boolean).join(" "));
-    else notice(remaining);
+    const remaining=pendingWrites.size ? pendingWriteNotice() : "";
+    if (confirmed.length) {
+      $("list-stale").hidden=false;
+      notice([...confirmed,remaining].filter(Boolean).join(" "));
+    } else notice(remaining);
   });
 }
-$("reload").onclick=()=>run(async()=>{ await load(false); if (pendingWrites.size) notice(PENDING_WRITE_NOTICE); });
+$("reload").onclick=()=>run(async()=>{ await load(false); if (pendingWrites.size) notice(pendingWriteNotice()); });
+$("refresh-project").onclick=()=>run(async()=>{ if (accountId) await load(false); });
 $("check-write").onclick=()=>checkWrites();
 $("retry-write").onclick=()=>retryWrites();
 $("more-balances").onclick=()=>run(loadMoreBalances);
@@ -322,7 +341,7 @@ $("more-movements").onclick=()=>run(loadMoreMovements);
 $("more-deliveries").onclick=()=>run(loadMoreDeliveries);
 $("receipt-order").onchange=renderReceiptLines;
 $("reverse-dismiss").onclick=()=>{
-  if (pendingWrites.has("reverse")) { notice(PENDING_WRITE_NOTICE); return; }
+  if (pendingWrites.has("reverse")) { notice(pendingWriteNotice()); return; }
   reversing=null; $("reverse-form").hidden=true;
 };
 $("site-form").onsubmit=event=>run(async()=>{ event.preventDefault(); await saveWrite("site"); });

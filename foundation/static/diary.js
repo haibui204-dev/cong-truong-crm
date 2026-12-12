@@ -11,8 +11,10 @@ const UNITS={m:"m",m2:"m²",m3:"m³",kg:"kg",t:"tấn",cai:"cái",bo:"bộ",cong
 const QUANTITY_UUID=/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 const REJECTED_WRITE=[400,401,403,404,405,409,422];
 const QUANTITY_PENDING_NOTICE="Chưa xác nhận lệnh khối lượng đã được ghi. Kiểm tra kết quả ghi hoặc gửi lại lệnh gốc trong thẻ này. Không tải lại trang hoặc tạo lệnh khối lượng mới.";
+function quantityPendingNotice() { return quantityReceiptOnly ? "Chưa xác nhận lệnh. Chỉ kiểm tra biên nhận; không gửi lại hoặc tạo lệnh mới." : QUANTITY_PENDING_NOTICE; }
 let busy=false, pending=null, saved=null, conflict=false, accountId=null;
 const quantityPendingWrites=new Map();
+let quantityReceiptOnly=false;
 let today=null, days=[], day=null, scheduleItems=[], mode=null, dayRole=null, quantityContext=null, quantityItems=[];
 function notice(message="") { $("notice").textContent=message; $("notice").hidden=!message; }
 function el(tag,text="") { const node=document.createElement(tag); node.textContent=text; return node; }
@@ -38,8 +40,15 @@ async function api(url, record) {
 function controls() {
   for (const node of $("workspace").querySelectorAll("input,select,button,textarea")) node.disabled=busy || Boolean(pending && node.id!=="retry") || Boolean(saved && node.id!=="refresh-saved") || Boolean(conflict && node.id!=="latest");
   $("retry-panel").hidden=!pending; $("saved-panel").hidden=!saved; $("conflict").hidden=!conflict;
+  if (!quantityPendingWrites.size) quantityReceiptOnly=false;
   $("quantity-pending-panel").hidden=quantityPendingWrites.size===0;
-  $("quantity-check-write").disabled=busy; $("quantity-retry-write").disabled=busy;
+  const recoveryBusy=busy || Boolean(pending || saved || conflict);
+  $("quantity-check-write").disabled=recoveryBusy;
+  $("quantity-retry-write").disabled=recoveryBusy || quantityReceiptOnly || $("workspace").hidden;
+  $("quantity-receipt-only").hidden=!quantityReceiptOnly;
+  $("project-recovery").hidden=!$("workspace").hidden;
+  $("retry-project").hidden=$("project-recovery").hidden;
+  $("retry-project").disabled=busy;
   if (quantityPendingWrites.size) {
     for (const node of $("quantities").querySelectorAll("input,select,button,textarea")) {
       if (!["quantity-check-write","quantity-retry-write"].includes(node.id)) node.disabled=true;
@@ -70,15 +79,18 @@ function clearPrivate() {
   $("quantities").hidden=true; $("quantity-list").replaceChildren(); $("quantity-form").reset();
   $("quantity-form").hidden=true; $("quantity-total").textContent="";
   $("labor-rows").replaceChildren(); $("material-rows").replaceChildren();
-  pending=saved=null; conflict=false; accountId=null; day=null; days=[]; mode=null; scheduleItems=[]; today=null;
-  dayRole=null; quantityContext=null; quantityItems=[]; quantityPendingWrites.clear();
+  pending=saved=null; conflict=false; day=null; days=[]; mode=null; scheduleItems=[]; today=null;
+  dayRole=null; quantityContext=null; quantityItems=[];
+  // Keep unresolved commands and the original account binding only in this
+  // tab's memory. An access error is not a result for a lost write.
+  if (quantityPendingWrites.size) quantityReceiptOnly=true;
 }
 async function run(fn) {
   if (busy) return; busy=true; controls(); notice();
   try { await fn(); } catch (error) {
-    if ([401,403,404].includes(error.status)) { clearPrivate(); $("retry-project").hidden=false; }
+    if ([401,403,404].includes(error.status)) { clearPrivate(); }
     notice((saved ? "Đã lưu nhật ký. Hãy tải lại để xem kết quả." : pending ? "Chưa xác nhận được kết quả. Hãy thử lại cùng lần gửi." : error.message || "Không kết nối được. Vui lòng thử lại.")
-      +(!pending && !saved && quantityPendingWrites.size ? " "+QUANTITY_PENDING_NOTICE : ""));
+      +(!pending && !saved && quantityPendingWrites.size ? " "+quantityPendingNotice() : ""));
   } finally { busy=false; controls(); }
 }
 function renderDays() {
@@ -214,7 +226,8 @@ async function refreshQuantitiesAfterWrite() {
     notice("Đã cập nhật khối lượng thi công.");
   } catch (error) {
     // The quantity write itself is confirmed; only the refresh failed.
-    if ([401,403].includes(error.status)) { clearPrivate(); $("retry-project").hidden=false; }
+    if ([401,403].includes(error.status)) { clearPrivate(); }
+    $("quantity-list-stale").hidden=false;
     notice("Đã cập nhật khối lượng thi công. Chưa tải lại được danh sách khối lượng. Bấm Tải lại, không ghi lại lệnh đã xác nhận.");
   } finally { controls(); }
 }
@@ -231,30 +244,31 @@ async function sendQuantity(slot,command,retrying) {
     // in-page (access loss itself clears the workspace, as for diary writes).
     if (!retrying && error.definitive) {
       quantityPendingWrites.delete(slot);
-      if (accessLost) { clearPrivate(); $("retry-project").hidden=false; }
+      if (accessLost) { clearPrivate(); }
       controls();
       notice(error.message);
       return;
     }
-    if (accessLost) { clearPrivate(); $("retry-project").hidden=false; notice(error.message); return; }
-    notice(QUANTITY_PENDING_NOTICE);
+    if (accessLost) { clearPrivate(); notice(error.message); return; }
+    notice(quantityPendingNotice());
     controls();
     return;
   }
   finishQuantity(slot,command);
   await refreshQuantitiesAfterWrite();
-  if (quantityPendingWrites.size) notice("Đã cập nhật khối lượng thi công. "+QUANTITY_PENDING_NOTICE);
+  if (quantityPendingWrites.size) notice("Đã cập nhật khối lượng thi công. "+quantityPendingNotice());
 }
 // Quantity writes keep their original payload and key until a matching
 // receipt confirms them, mirroring the stock/attendance pending helper.
 async function quantityCommand(payload) {
+  if (quantityReceiptOnly) { notice("Chỉ kiểm tra biên nhận; chưa tạo hoặc gửi lại lệnh."); return; }
   const slot=payload.action==="record" ? "record" : `${payload.action}:${payload.measurement_id}`;
   const fingerprint=JSON.stringify(payload);
   const prior=quantityPendingWrites.get(slot);
   if (prior && prior.fingerprint!==fingerprint) {
     // A changed command while its outcome is unknown is a new intent:
     // refuse it instead of minting a second key for the same slot.
-    notice(QUANTITY_PENDING_NOTICE);
+    notice(quantityPendingNotice());
     controls();
     return;
   }
@@ -264,11 +278,15 @@ async function quantityCommand(payload) {
 }
 async function retryQuantityWrites() {
   await run(async()=>{
-    for (const [slot,command] of [...quantityPendingWrites]) await sendQuantity(slot,command,true);
+    for (const [slot,command] of [...quantityPendingWrites]) {
+      if (quantityReceiptOnly || $("workspace").hidden) break;
+      await sendQuantity(slot,command,true);
+    }
   });
 }
 async function checkQuantityWrites() {
   await run(async()=>{
+    if (!accountId) return;
     let confirmed=false;
     for (const [slot,command] of [...quantityPendingWrites]) {
       try {
@@ -279,15 +297,16 @@ async function checkQuantityWrites() {
         if (matchesQuantity(receipt,command.payload)) { finishQuantity(slot,command); confirmed=true; }
       } catch (error) {
         if ([401,403].includes(error.status)) {
-          clearPrivate(); $("retry-project").hidden=false; notice(error.message); return;
+          clearPrivate(); notice(error.message); return;
         }
         // 404/malformed is never evidence that the POST did not commit.
       }
     }
     if (confirmed) {
-      await refreshQuantitiesAfterWrite();
-      if (quantityPendingWrites.size) notice("Đã cập nhật khối lượng thi công. "+QUANTITY_PENDING_NOTICE);
-    } else if (quantityPendingWrites.size) notice(QUANTITY_PENDING_NOTICE);
+      $("quantity-list-stale").hidden=false;
+      notice("Đã cập nhật khối lượng thi công."
+        +(quantityPendingWrites.size ? " "+quantityPendingNotice() : ""));
+    } else if (quantityPendingWrites.size) notice(quantityPendingNotice());
   });
 }
 async function correctQuantity(item) {
@@ -352,6 +371,7 @@ async function loadQuantities() {
   if (result.account_id!==accountId) throw Object.assign(new Error("Phiên đăng nhập đã thay đổi."),{status:403});
   quantityContext=result; quantityItems=result.items||[];
   renderQuantities();
+  $("quantity-list-stale").hidden=true;
 }
 async function loadScheduleItems() {
   const result=await api(projectBase+"/schedule");
@@ -428,7 +448,7 @@ async function loadList(openFirst=false) {
   if (typeof result.account_id!=="string" || (accountId && result.account_id!==accountId)) throw Object.assign(new Error("Phiên đăng nhập đã thay đổi. Hãy chọn lại dự án."),{status:403});
   accountId=result.account_id; today=result.today; days=result.items;
   $("context").textContent=result.project_name; $("account").textContent=result.account_name;
-  renderDays(); $("workspace").hidden=false; $("retry-project").hidden=true;
+  renderDays(); $("workspace").hidden=false;
   if (openFirst && days.length) await openDay(days[0].diary_date);
   else if (!days.length) { $("day-view").hidden=true; $("day-content").replaceChildren(); $("history").replaceChildren(); $("editor").hidden=true; $("empty").hidden=false; mode="view"; }
 }
@@ -459,7 +479,7 @@ $("retry").onclick=()=>run(()=>send(pending));
 $("refresh-saved").onclick=()=>run(refreshSaved);
 $("latest").onclick=()=>run(async()=>{ conflict=false; await loadList(); if (day) await openDay(day.diary_date); notice("Đã tải bản mới nhất. Nội dung cũ không được ghi đè."); });
 $("reload").onclick=()=>run(async()=>{ const selected=day?.diary_date; await loadList(); if (selected && days.some(row=>row.diary_date===selected)) await openDay(selected); });
-$("retry-project").onclick=()=>run(start);
+$("retry-project").onclick=()=>run(async()=>{ if (base) await loadList(false); });
 $("revision-picker").onsubmit=e=>{ e.preventDefault(); void run(()=>openDay(day.diary_date,Number($("revision").value))); };
 async function start() { if (!base) throw new Error("Hãy chọn dự án tại màn hình đề xuất mua vật tư."); await loadList(true); }
 void run(start);

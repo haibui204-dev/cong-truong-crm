@@ -3,7 +3,13 @@
 <title>Nhật ký hiện trường · Công Trường CRM</title><link rel="stylesheet" href="/style.css"><script defer src="/diary.js"></script></head>
 <body class="diary"><header><strong>Công Trường CRM</strong><span class="tag">Môi trường giả lập</span></header><main>
 <div class="intro"><p class="overline">HIỆN TRƯỜNG / NHẬT KÝ</p><h1>Nhật ký hiện trường</h1><a href="/">Chọn dự án / Đề xuất mua vật tư</a></div>
-<p id="notice" role="status" aria-live="polite" hidden></p><button id="retry-project" type="button" hidden>Tải lại dự án</button>
+<p id="notice" role="status" aria-live="polite" hidden></p><p id="project-recovery" class="hint" hidden><a href="/" target="_blank" rel="noopener">Đăng nhập bằng cùng tài khoản ở thẻ khác</a>. Giữ thẻ này mở. <button id="retry-project" type="button">Tải lại dự án</button></p>
+<p id="quantity-pending-panel" class="hint" hidden>Một lệnh khối lượng đã gửi nhưng chưa được xác nhận. Kiểm tra kết quả ghi hoặc gửi lại đúng lệnh gốc đó; không tạo lệnh khối lượng mới cho cùng nội dung.
+<button id="quantity-check-write" type="button">Kiểm tra kết quả ghi</button>
+<button id="quantity-retry-write" type="button">Gửi lại lệnh gốc</button>
+<span id="quantity-receipt-only" hidden>Sau khi mất quyền truy cập, chỉ kiểm tra biên nhận. Nếu chưa tìm thấy, liên hệ quản lý để đối chiếu; không gửi lại hoặc tạo lệnh mới.</span></p>
+
+<p id="quantity-list-stale" class="hint" hidden>Biên nhận đã được xác nhận nhưng danh sách chưa được cập nhật. Tải lại hoặc mở lại ngày để xem kết quả.</p>
 <section id="workspace" hidden><div class="card toolbar"><strong id="context"></strong><span id="account"></span></div>
 <div class="columns">
 <section class="card"><div class="row"><h2>Ngày đã ghi</h2><button id="reload" type="button">Tải lại</button></div>
@@ -19,9 +25,6 @@
 <p class="hint">Khối lượng gắn với đúng bản nhật ký và dòng BoQ đã ghim; quản lý duyệt sau khi nhật ký được duyệt. Đơn vị không tự đổi.</p>
 <ul id="quantity-list" aria-label="Khối lượng đã thi công"></ul>
 <p id="quantity-total" class="hint"></p>
-<p id="quantity-pending-panel" class="hint" hidden>Một lệnh khối lượng đã gửi nhưng chưa được xác nhận. Kiểm tra kết quả ghi hoặc gửi lại đúng lệnh gốc đó; không tạo lệnh khối lượng mới cho cùng nội dung.
-<button id="quantity-check-write" type="button">Kiểm tra kết quả ghi</button>
-<button id="quantity-retry-write" type="button">Gửi lại lệnh gốc</button></p>
 <form id="quantity-form" hidden>
 <div class="diary-fields">
 <label>Khối lượng<input id="quantity-value" type="text" inputmode="decimal" required></label>

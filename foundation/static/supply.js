@@ -10,9 +10,15 @@ const STATES={draft:"Nháp",issued:"Đã phát hành",cancelled:"Đã hủy"};
 const UUID=/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 const REJECTED_WRITE=[400,401,403,404,405,409,422];
 const PENDING_WRITE_NOTICE="Chưa xác nhận lệnh đã được ghi. Kiểm tra kết quả ghi hoặc gửi lại lệnh gốc trong thẻ này. Không tải lại trang hoặc tạo lệnh mới.";
+function pendingWriteNotice() { return receiptOnly ? "Chưa xác nhận lệnh. Chỉ kiểm tra biên nhận; không gửi lại hoặc tạo lệnh mới." : PENDING_WRITE_NOTICE; }
 let accountId=null, busy=false, allowancesAfter=null, ordersAfter=null;
 let allowances=[], orders=[], counterparties=[], revising=null, cancelling=null;
 const pendingWrites=new Map();
+let receiptOnly=false;
+function hideProject() {
+  if (pendingWrites.size) receiptOnly=true;
+  $("workspace").hidden=true;
+}
 function notice(message="") { $("notice").textContent=message; $("notice").hidden=!message; }
 function el(tag,text) { const node=document.createElement(tag); if (text!==undefined) node.textContent=text; return node; }
 async function api(url,method="GET",payload=null) {
@@ -33,15 +39,19 @@ async function api(url,method="GET",payload=null) {
   return result;
 }
 function syncPendingControls() {
+  if (!pendingWrites.size) receiptOnly=false;
   $("pending-panel").hidden=pendingWrites.size===0;
   $("check-write").disabled=busy;
-  $("retry-write").disabled=busy;
+  $("retry-write").disabled=busy || receiptOnly || $("workspace").hidden;
+  $("receipt-only").hidden=!receiptOnly;
+  $("project-recovery").hidden=!accountId || !$("workspace").hidden;
+  $("refresh-project").disabled=busy;
 }
 async function run(fn) {
   if (busy) return; busy=true; syncPendingControls(); notice();
   try { await fn(); } catch (error) {
-    if ([401,403,404].includes(error.status)) { $("workspace").hidden=true; }
-    notice((error.message || "Không kết nối được. Vui lòng thử lại.")+(pendingWrites.size ? " "+PENDING_WRITE_NOTICE : ""));
+    if ([401,403,404].includes(error.status)) { hideProject(); }
+    notice((error.message || "Không kết nối được. Vui lòng thử lại.")+(pendingWrites.size ? " "+pendingWriteNotice() : ""));
   } finally { busy=false; syncPendingControls(); }
 }
 function allowanceRow(item) {
@@ -58,7 +68,7 @@ function allowanceRow(item) {
   }
   li.append(history);
   const edit=el("button","Sửa định mức"); edit.type="button";
-  edit.onclick=()=>{ if (pendingWrites.has(`revise_allowance:${item.allowance_id}`)) { notice(PENDING_WRITE_NOTICE); return; }
+  edit.onclick=()=>{ if (pendingWrites.has(`revise_allowance:${item.allowance_id}`)) { notice(pendingWriteNotice()); return; }
     revising={item}; $("revise-allowance-target").textContent=`${item.boq_code} v${item.version}`;
     $("revise-allowance-limit").value=item.limit_quantity; $("revise-allowance-reason").value="";
     $("revise-allowance-form").hidden=false; $("revise-allowance-reason").focus(); };
@@ -79,7 +89,7 @@ function orderRow(item) {
   }
   if (item.state==="draft" || item.state==="issued") {
     const cancel=el("button","Hủy đơn"); cancel.type="button";
-    cancel.onclick=()=>{ if (pendingWrites.has(`cancel:${item.purchase_order_id}`)) { notice(PENDING_WRITE_NOTICE); return; }
+    cancel.onclick=()=>{ if (pendingWrites.has(`cancel:${item.purchase_order_id}`)) { notice(pendingWriteNotice()); return; }
       cancelling={item}; $("cancel-order-target").textContent=item.code;
       $("cancel-order-reason").value=""; $("cancel-order-form").hidden=false; $("cancel-order-reason").focus(); };
     li.append(cancel);
@@ -231,7 +241,7 @@ async function refreshAfterWrite(message) {
   } catch (error) {
     // The write itself is confirmed; only the refresh failed. This is a
     // saved outcome, distinct from an unknown pending outcome.
-    if ([401,403,404].includes(error.status)) $("workspace").hidden=true;
+    if ([401,403,404].includes(error.status)) hideProject();
     $("list-stale").hidden=false;
     notice(message+" Chưa tải lại được dữ liệu. Bấm Tải bản mới nhất, không ghi lại lệnh đã xác nhận.");
   }
@@ -247,23 +257,24 @@ async function sendWrite(slot,command,retrying) {
     // existing command receipt.
     if (!retrying && error.definitive) {
       pendingWrites.delete(slot); syncPendingControls();
-      if ([401,403,404].includes(error.status)) $("workspace").hidden=true;
+      if ([401,403,404].includes(error.status)) hideProject();
       notice(error.message);
       return;
     }
-    if ([401,403].includes(error.status)) $("workspace").hidden=true;
-    notice(([401,403].includes(error.status) ? "Khôi phục quyền rồi tiếp tục trong thẻ này. " : "")+PENDING_WRITE_NOTICE);
+    if ([401,403].includes(error.status)) hideProject();
+    notice(([401,403].includes(error.status) ? "Khôi phục quyền rồi tiếp tục trong thẻ này. " : "")+pendingWriteNotice());
     return;
   }
   const message=finishWrite(slot,command);
-  await refreshAfterWrite(message+(pendingWrites.size ? " "+PENDING_WRITE_NOTICE : ""));
+  await refreshAfterWrite(message+(pendingWrites.size ? " "+pendingWriteNotice() : ""));
 }
 async function supplyCommand(payload) {
+  if (receiptOnly) { notice("Chỉ kiểm tra biên nhận; chưa tạo hoặc gửi lại lệnh."); return; }
   const slot=slotFor(payload);
   const fingerprint=JSON.stringify(payload);
   const prior=pendingWrites.get(slot);
   if (prior && prior.fingerprint!==fingerprint) {
-    notice(PENDING_WRITE_NOTICE);
+    notice(pendingWriteNotice());
     return;
   }
   const url=payload.action==="allowance" || payload.action==="revise_allowance" ? allowancesBase : ordersBase;
@@ -276,11 +287,16 @@ async function saveWrite(slot) {
 }
 async function retryWrites() {
   await run(async()=>{
-    for (const [slot,command] of [...pendingWrites]) await sendWrite(slot,command,true);
+    if (receiptOnly || $("workspace").hidden) return;
+    for (const [slot,command] of [...pendingWrites]) {
+      if (receiptOnly || $("workspace").hidden) break;
+      await sendWrite(slot,command,true);
+    }
   });
 }
 async function checkWrites() {
   await run(async()=>{
+    if (!accountId) return;
     const confirmed=[];
     for (const [slot,command] of [...pendingWrites]) {
       try {
@@ -290,25 +306,28 @@ async function checkWrites() {
         const result=await api(`${command.url}/commands/${encodeURIComponent(command.key)}`);
         if (matchesWrite(result,command.payload)) confirmed.push(finishWrite(slot,command));
       } catch (error) {
-        if ([401,403].includes(error.status)) $("workspace").hidden=true;
+        if ([401,403].includes(error.status)) hideProject();
       }
     }
-    const remaining=pendingWrites.size ? PENDING_WRITE_NOTICE : "";
-    if (confirmed.length) await refreshAfterWrite([...confirmed,remaining].filter(Boolean).join(" "));
-    else notice(remaining);
+    const remaining=pendingWrites.size ? pendingWriteNotice() : "";
+    if (confirmed.length) {
+      $("list-stale").hidden=false;
+      notice([...confirmed,remaining].filter(Boolean).join(" "));
+    } else notice(remaining);
   });
 }
-$("reload").onclick=()=>run(async()=>{ await load(false); if (pendingWrites.size) notice(PENDING_WRITE_NOTICE); });
+$("reload").onclick=()=>run(async()=>{ await load(false); if (pendingWrites.size) notice(pendingWriteNotice()); });
+$("refresh-project").onclick=()=>run(async()=>{ if (accountId) await load(false); });
 $("check-write").onclick=()=>checkWrites();
 $("retry-write").onclick=()=>retryWrites();
 $("more-allowances").onclick=()=>run(loadMoreAllowances);
 $("more-orders").onclick=()=>run(loadMoreOrders);
 $("revise-allowance-cancel").onclick=()=>{
-  if (revising && pendingWrites.has(`revise_allowance:${revising.item.allowance_id}`)) { notice(PENDING_WRITE_NOTICE); return; }
+  if (revising && pendingWrites.has(`revise_allowance:${revising.item.allowance_id}`)) { notice(pendingWriteNotice()); return; }
   revising=null; $("revise-allowance-form").hidden=true;
 };
 $("cancel-order-dismiss").onclick=()=>{
-  if (cancelling && pendingWrites.has(`cancel:${cancelling.item.purchase_order_id}`)) { notice(PENDING_WRITE_NOTICE); return; }
+  if (cancelling && pendingWrites.has(`cancel:${cancelling.item.purchase_order_id}`)) { notice(pendingWriteNotice()); return; }
   cancelling=null; $("cancel-order-form").hidden=true;
 };
 $("allowance-form").onsubmit=event=>run(async()=>{ event.preventDefault(); await saveWrite("allowance"); });
