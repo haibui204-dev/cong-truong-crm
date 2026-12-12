@@ -51,12 +51,18 @@
     <label>Số tiền phân bổ (VND)<input id="allocate-amount" inputmode="numeric" required></label>
     <button id="allocate" type="button">Phân bổ</button>
   </div>
-  <h2>Điều chỉnh công nợ</h2>
+  <h2>Đề xuất điều chỉnh công nợ</h2>
+  <p class="hint">Đề xuất chưa thay đổi số dư. Cần một người duyệt độc lập (khác người đề xuất và người ghi nhận công nợ) phê duyệt.</p>
   <div class="row">
     <label>Mã công nợ<input id="adjust-payable" required maxlength="36"></label>
     <label>Chênh lệch (VND, có thể âm)<input id="adjust-delta" inputmode="numeric" required></label>
     <label>Lý do điều chỉnh<input id="adjust-reason" required maxlength="1000"></label>
-    <button id="adjust" type="button">Ghi điều chỉnh</button>
+    <button id="propose-adjustment" type="button">Đề xuất điều chỉnh</button>
+  </div>
+  <h2>Phê duyệt điều chỉnh công nợ</h2>
+  <div class="row">
+    <label>Mã điều chỉnh đã đề xuất<input id="approve-adjustment-id" required maxlength="36"></label>
+    <button id="approve-adjustment" type="button">Phê duyệt điều chỉnh</button>
   </div>
 </section>
 </div>

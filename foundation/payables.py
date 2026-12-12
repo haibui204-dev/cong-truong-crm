@@ -6,9 +6,11 @@ evidence is recorded as unallocated integer VND; recording it never moves any
 payable balance. Explicit allocation consumes evidence against obligations of
 the same counterparty - partial and shared allocations are append-only rows,
 so the exact remaining balance is ``amount + adjustments - allocations`` and
-never a float. Corrections after payment are authorized manager adjustments
-with a mandatory reason; no row is ever rewritten. Exact command replay returns
-the stored receipt unchanged.
+never a float. Corrections after payment are two-step manager adjustments
+with a mandatory reason: one manager proposes (pending, no balance effect)
+and a different manager approves; the approver also differs from the payable
+recognizer. No row is ever rewritten beyond that pending -> approved step.
+Exact command replay returns the stored receipt unchanged.
 """
 from hashlib import sha256
 import json
@@ -25,12 +27,23 @@ MAX_BODY = 64 * 1024
 PARTY_TYPES = ("owner", "subcontract")
 
 
+def _require_independent(actor, other_id, message):
+    # OD-2/OD-4 pilot identity is the account_id: distinct accounts stand in
+    # for distinct people, enforced in-transaction here (and by the 022
+    # triggers as a direct-SQL backstop). One person holding two accounts
+    # could still satisfy this check, so it is NOT person-level enforcement;
+    # production person identity is one SSO subject per person (Workstream C),
+    # which is where the "even through another account" ban becomes real.
+    if str(actor) == str(other_id):
+        raise MaterialError(403, message)
+
+
 def _position(db, project, payable_id):
     return db.execute("""SELECT p.id, p.claim_id, p.claim_revision, p.party_type, p.party_id,
             p.amount_vnd, p.recognized_by, p.recognized_at,
             COALESCE((SELECT sum(a.delta_vnd) FROM payable_adjustments a
                       WHERE a.workspace_id=p.workspace_id AND a.project_id=p.project_id
-                        AND a.payable_id=p.id), 0)::bigint AS adjustment_vnd,
+                        AND a.payable_id=p.id AND a.status='approved'), 0)::bigint AS adjustment_vnd,
             COALESCE((SELECT sum(x.amount_vnd) FROM payable_allocations x
                       WHERE x.workspace_id=p.workspace_id AND x.project_id=p.project_id
                         AND x.payable_id=p.id), 0)::bigint AS allocated_vnd
@@ -151,16 +164,25 @@ def _allocate(db, scope, project, data, key, fingerprint):
     for payable_id in sorted(str(item["payable_id"]) for item in data["allocations"]):
         _lock(db, "payable", f"{project[0]}/{project[1]}/{payable_id}")
     evidence = _evidence_position(db, project, data["evidence_id"])
+    # OD-4: the allocator differs from the evidence verifier and from every
+    # target payable's recognizer. Checked for all targets before any insert,
+    # after the receipt lookup in change(), so a denial saves no row/receipt
+    # while an exact committed replay still returns its original result.
+    _require_independent(scope.actor, evidence["verified_by"],
+                         "Evidence verifier cannot allocate it")
     total = sum(item["amount"] for item in data["allocations"])
     if total > evidence["unallocated_vnd"]:
         raise MaterialError(409, "Allocation exceeds the unallocated payment evidence")
-    items = []
     for item in data["allocations"]:
         payable = _payable(db, project, item["payable_id"])
+        _require_independent(scope.actor, payable["recognized_by"],
+                             "Payable recognizer cannot allocate to it")
         if payable["party_id"] != evidence["counterparty_id"]:
             raise MaterialError(409, "Payment evidence belongs to another party")
         if item["amount"] > payable["remaining_vnd"]:
             raise MaterialError(409, "Allocation exceeds the payable balance")
+    items = []
+    for item in data["allocations"]:
         allocation_id = uuid4()
         db.execute("""INSERT INTO payable_allocations (workspace_id, project_id, id,
             evidence_id, payable_id, amount_vnd, actor_id)
@@ -182,28 +204,81 @@ def _allocate(db, scope, project, data, key, fingerprint):
     return result
 
 
-def _adjust(db, scope, project, data, key, fingerprint):
+def _adjustment_result(action, row, after):
+    # actor_id mirrors proposed_by for legacy reads; adjusted_at is the
+    # proposal instant (the legacy single-step rows keep their meaning).
+    return {"action": action, "adjustment_id": str(row["id"]),
+            "payable_id": str(row["payable_id"]), "delta_vnd": int(row["delta_vnd"]),
+            "reason": row["reason"], "status": row["status"],
+            "actor_id": str(row["actor_id"]),
+            "proposed_by": str(row["proposed_by"]),
+            "approved_by": None if row["approved_by"] is None else str(row["approved_by"]),
+            "adjusted_at": row["adjusted_at"].isoformat(),
+            "proposed_at": row["adjusted_at"].isoformat(),
+            "approved_at": None if row["approved_at"] is None
+            else row["approved_at"].isoformat(),
+            "recognized_vnd": after["recognized_vnd"],
+            "adjustment_vnd": after["adjustment_vnd"],
+            "adjusted_vnd": after["adjusted_vnd"],
+            "allocated_vnd": after["allocated_vnd"],
+            "remaining_vnd": after["remaining_vnd"]}
+
+
+def _propose_adjustment(db, scope, project, data, key, fingerprint):
+    # Step 1 of OD-4: a manager proposes; the pending row moves no balance.
     _lock(db, "payable", f"{project[0]}/{project[1]}/{data['payable_id']}")
     payable = _payable(db, project, data["payable_id"])
     if payable["remaining_vnd"] + data["delta"] < 0:
         raise MaterialError(409, "Adjustment would make the payable balance negative")
     adjustment_id = uuid4()
     row = db.execute("""INSERT INTO payable_adjustments (workspace_id, project_id, id,
-        payable_id, delta_vnd, reason, actor_id)
-        VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING adjusted_at""",
+        payable_id, delta_vnd, reason, actor_id, status, proposed_by)
+        VALUES (%s,%s,%s,%s,%s,%s,%s,'pending',%s)
+        RETURNING id, payable_id, delta_vnd, reason, actor_id, adjusted_at,
+                  status, proposed_by, approved_by, approved_at""",
                      (*project, adjustment_id, data["payable_id"], data["delta"],
-                      data["reason"], scope.actor)).fetchone()
-    after = _payable(db, project, data["payable_id"])
-    result = {"action": "adjust", "adjustment_id": str(adjustment_id),
-              "payable_id": str(data["payable_id"]), "delta_vnd": data["delta"],
-              "reason": data["reason"], "actor_id": str(scope.actor),
-              "adjusted_at": row["adjusted_at"].isoformat(),
-              "recognized_vnd": after["recognized_vnd"],
-              "adjustment_vnd": after["adjustment_vnd"],
-              "adjusted_vnd": after["adjusted_vnd"],
-              "allocated_vnd": after["allocated_vnd"],
-              "remaining_vnd": after["remaining_vnd"]}
-    _save_receipt(db, scope, project, "adjust", key, fingerprint, result)
+                      data["reason"], scope.actor, scope.actor)).fetchone()
+    result = _adjustment_result("propose_adjustment", row, payable)
+    _save_receipt(db, scope, project, "propose_adjustment", key, fingerprint, result)
+    return result
+
+
+def _approve_adjustment(db, scope, project, data, key, fingerprint):
+    # Step 2 of OD-4: a manager other than the proposer and other than the
+    # payable recognizer approves. Independence is checked before the pending
+    # state so a forbidden member gets 403 on a record they can see (OD-8);
+    # approval re-checks the balance under the payable lock because
+    # allocations/other approvals may have moved it since the proposal.
+    _lock(db, "payable-adjustment",
+          f"{project[0]}/{project[1]}/{data['adjustment_id']}")
+    row = db.execute("""SELECT id, payable_id, delta_vnd, reason, actor_id, adjusted_at,
+            status, proposed_by, approved_by, approved_at
+        FROM payable_adjustments
+        WHERE workspace_id=%s AND project_id=%s AND id=%s""",
+                     (*project, data["adjustment_id"])).fetchone()
+    if row is None:
+        raise MaterialError(404, "Unknown payable adjustment")
+    _lock(db, "payable", f"{project[0]}/{project[1]}/{row['payable_id']}")
+    _require_independent(scope.actor, row["proposed_by"],
+                         "Adjustment proposer cannot approve it")
+    payable = _payable(db, project, row["payable_id"])
+    _require_independent(scope.actor, payable["recognized_by"],
+                         "Payable recognizer cannot approve its adjustment")
+    if row["status"] != "pending":
+        raise MaterialError(409, "Payable adjustment is not pending")
+    if payable["remaining_vnd"] + int(row["delta_vnd"]) < 0:
+        raise MaterialError(409, "Adjustment would make the payable balance negative")
+    approved = db.execute("""UPDATE payable_adjustments
+        SET status='approved', approved_by=%s, approved_at=clock_timestamp()
+        WHERE workspace_id=%s AND project_id=%s AND id=%s AND status='pending'
+        RETURNING id, payable_id, delta_vnd, reason, actor_id, adjusted_at,
+                  status, proposed_by, approved_by, approved_at""",
+                          (scope.actor, *project, data["adjustment_id"])).fetchone()
+    if approved is None:
+        raise MaterialError(409, "Payable adjustment is not pending")
+    after = _payable(db, project, row["payable_id"])
+    result = _adjustment_result("approve_adjustment", approved, after)
+    _save_receipt(db, scope, project, "approve_adjustment", key, fingerprint, result)
     return result
 
 
@@ -246,14 +321,20 @@ def _parse_allocate(record):
             "allocations": parsed}
 
 
-def _parse_adjust(record):
+def _parse_propose_adjustment(record):
     _expect(record, {"action", "key", "payable_id", "delta_vnd", "reason"},
-            "Invalid payable adjustment fields")
+            "Invalid payable adjustment proposal fields")
     delta = record["delta_vnd"]
     if type(delta) is not int or delta == 0 or abs(delta) > 999_999_999_999:
         raise MaterialError(400, "Invalid adjustment amount")
     return {"payable_id": _uuid(record["payable_id"], "Invalid payable"),
             "delta": delta, "reason": _short(record["reason"], 1000)}
+
+
+def _parse_approve_adjustment(record):
+    _expect(record, {"action", "key", "adjustment_id"},
+            "Invalid payable adjustment approval fields")
+    return {"adjustment_id": _uuid(record["adjustment_id"], "Invalid payable adjustment")}
 
 
 def change(db, scope, record, session_hash=None):
@@ -266,8 +347,10 @@ def change(db, scope, record, session_hash=None):
         data = _parse_evidence(record)
     elif action == "allocate":
         data = _parse_allocate(record)
-    elif action == "adjust":
-        data = _parse_adjust(record)
+    elif action == "propose_adjustment":
+        data = _parse_propose_adjustment(record)
+    elif action == "approve_adjustment":
+        data = _parse_approve_adjustment(record)
     else:
         raise MaterialError(400, "Unknown payable action")
     key = _uuid(record["key"], "Invalid command key")
@@ -294,7 +377,9 @@ def change(db, scope, record, session_hash=None):
                 return _evidence(db, scope, project, data, key, fingerprint)
             if action == "allocate":
                 return _allocate(db, scope, project, data, key, fingerprint)
-            return _adjust(db, scope, project, data, key, fingerprint)
+            if action == "propose_adjustment":
+                return _propose_adjustment(db, scope, project, data, key, fingerprint)
+            return _approve_adjustment(db, scope, project, data, key, fingerprint)
     except psycopg.errors.UniqueViolation as error:
         raise MaterialError(409, "Payment evidence or allocation already recorded") from error
 
@@ -319,7 +404,8 @@ def read(db, scope, payable_id, session_hash=None):
                = (x.workspace_id, x.project_id, x.evidence_id)
             WHERE x.workspace_id=%s AND x.project_id=%s AND x.payable_id=%s
             ORDER BY x.allocated_at, x.id""", (*project, payable_id)).fetchall()
-        adjustments = db.execute("""SELECT id, delta_vnd, reason, actor_id, adjusted_at
+        adjustments = db.execute("""SELECT id, delta_vnd, reason, actor_id, adjusted_at,
+                status, proposed_by, approved_by, approved_at
             FROM payable_adjustments
             WHERE workspace_id=%s AND project_id=%s AND payable_id=%s
             ORDER BY adjusted_at, id""", (*project, payable_id)).fetchall()
@@ -338,7 +424,14 @@ def read(db, scope, payable_id, session_hash=None):
                                  "delta_vnd": int(row["delta_vnd"]),
                                  "reason": row["reason"],
                                  "actor_id": str(row["actor_id"]),
-                                 "adjusted_at": row["adjusted_at"].isoformat()}
+                                 "status": row["status"],
+                                 "proposed_by": str(row["proposed_by"]),
+                                 "approved_by": None if row["approved_by"] is None
+                                 else str(row["approved_by"]),
+                                 "adjusted_at": row["adjusted_at"].isoformat(),
+                                 "proposed_at": row["adjusted_at"].isoformat(),
+                                 "approved_at": None if row["approved_at"] is None
+                                 else row["approved_at"].isoformat()}
                                 for row in adjustments]}
 
 

@@ -160,7 +160,7 @@ INSERT_COLUMNS = {
     "payable_allocations": ("workspace_id", "project_id", "id", "evidence_id", "payable_id",
                             "amount_vnd", "actor_id"),
     "payable_adjustments": ("workspace_id", "project_id", "id", "payable_id", "delta_vnd",
-                            "reason", "actor_id"),
+                            "reason", "actor_id", "status", "proposed_by"),
     "budget_lines": ("workspace_id", "project_id", "id", "work_item_id", "boq_version",
                      "created_by"),
     "budget_line_versions": ("workspace_id", "project_id", "budget_line_id", "version",
@@ -191,6 +191,7 @@ UPDATE_COLUMNS = {"project_tasks": ("status","version"), "material_requests": ("
                   "certification_exceptions": ("state", "resolved_at"),
                   "measurement_replacements": ("committed_at",),
                   "certification_debit_assignments": ("state", "superseded_at",),
+                  "payable_adjustments": ("status", "approved_by", "approved_at"),
                   "sandbox_sessions": ("token_hash", "expires_at")}
 EXPECTED_COLUMNS = {
     "workspaces": ("id",),
@@ -346,7 +347,8 @@ EXPECTED_COLUMNS = {
     "payable_allocations": ("workspace_id", "project_id", "id", "evidence_id", "payable_id",
                             "amount_vnd", "actor_id", "allocated_at"),
     "payable_adjustments": ("workspace_id", "project_id", "id", "payable_id", "delta_vnd",
-                            "reason", "actor_id", "adjusted_at"),
+                            "reason", "actor_id", "adjusted_at", "status", "proposed_by",
+                            "approved_by", "approved_at"),
     "budget_lines": ("workspace_id", "project_id", "id", "work_item_id", "boq_version",
                      "created_by", "created_at"),
     "budget_line_versions": ("workspace_id", "project_id", "budget_line_id", "version",

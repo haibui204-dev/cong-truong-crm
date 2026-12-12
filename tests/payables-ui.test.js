@@ -17,11 +17,13 @@ const input={
   "evidence-party":target,"evidence-amount":"5000","evidence-date":"2026-12-11","evidence-reference":"\u0085Biên nhận thử\u0085",
   "allocate-evidence":saved,"allocate-payable":target,"allocate-amount":"4000",
   "adjust-payable":target,"adjust-delta":"-900","adjust-reason":"\u0085Điều chỉnh thử\u0085",
+  "approve-adjustment-id":saved,
   "payable-id":target
 };
 function row(id=target) {
   return {payable_id:id,claim_id:target,claim_revision:1,recognized_vnd:12000,adjustment_vnd:-900,
-    adjusted_vnd:11100,allocated_vnd:4000,remaining_vnd:7100,adjustments:[{delta_vnd:-900,reason:"Điều chỉnh thử"}]};
+    adjusted_vnd:11100,allocated_vnd:4000,remaining_vnd:7100,adjustments:[{delta_vnd:-900,reason:"Điều chỉnh thử",
+    status:"approved",proposed_by:account,approved_by:account}]};
 }
 function fixtureReceipt(p,mutate={}) {
   const {action}=p;
@@ -31,8 +33,12 @@ function fixtureReceipt(p,mutate={}) {
     paid_on:p.paid_on,amount_vnd:p.amount_vnd,note:null,allocated_vnd:0,unallocated_vnd:p.amount_vnd,...mutate};
   if (action==="allocate") return {action,evidence_id:p.evidence_id,counterparty_id:target,allocated_vnd:p.allocations[0].amount_vnd,
     unallocated_vnd:1000,allocations:[{allocation_id:saved,...p.allocations[0],payable_allocated_vnd:4000,payable_remaining_vnd:8000}],...mutate};
-  return {action,adjustment_id:saved,payable_id:p.payable_id,delta_vnd:p.delta_vnd,reason:p.reason,
-    adjustment_vnd:p.delta_vnd,remaining_vnd:7100,...mutate};
+  if (action==="propose_adjustment") return {action,adjustment_id:saved,payable_id:p.payable_id,
+    delta_vnd:p.delta_vnd,reason:p.reason,status:"pending",proposed_by:account,approved_by:null,
+    adjustment_vnd:0,remaining_vnd:12000,...mutate};
+  return {action,adjustment_id:p.adjustment_id,payable_id:target,delta_vnd:-900,reason:"Điều chỉnh thử",
+    status:"approved",proposed_by:target,approved_by:account,
+    adjustment_vnd:-900,remaining_vnd:7100,...mutate};
 }
 function preview(handle=()=>undefined) {
   function element() {
@@ -74,9 +80,10 @@ function preview(handle=()=>undefined) {
     if (!target.disabled && !target.hidden) return target.events.get("click")();
   }};
 }
-test("all four exact receipt shapes confirm, refresh and clear the repeat-write fields",async()=>{
+test("all five exact receipt shapes confirm, refresh and clear the repeat-write fields",async()=>{
   for (const [button,field] of [["recognize","recognize-claim"],["record-evidence","evidence-reference"],
-        ["allocate","allocate-amount"],["adjust","adjust-delta"]]) {
+        ["allocate","allocate-amount"],["propose-adjustment","adjust-delta"],
+        ["approve-adjustment","approve-adjustment-id"]]) {
     const p=preview();
     await p.start();
     await p.click(button);
@@ -90,12 +97,14 @@ test("all four exact receipt shapes confirm, refresh and clear the repeat-write 
     assert.equal(p.calls.filter(c=>c.method==="POST").length,1);
     const payload=p.calls[2].body;
     if (button==="record-evidence") assert.equal(payload.reference,"Biên nhận thử");
-    if (button==="adjust") assert.equal(payload.reason,"Điều chỉnh thử");
+    if (button==="propose-adjustment") assert.equal(payload.reason,"Điều chỉnh thử");
+    if (button==="approve-adjustment") assert.equal(payload.adjustment_id,saved);
   }
 });
 test("each malformed 201 shape stays pending; matching replay bypasses unchanged-form assumption",async()=>{
   for (const [button,mutation] of [["recognize",{payable_id:"invalid"}],["record-evidence",{amount_vnd:1}],
-      ["allocate",{allocations:[{allocation_id:saved,payable_id:saved,amount_vnd:4000}]}],["adjust",{delta_vnd:-901}]]) {
+      ["allocate",{allocations:[{allocation_id:saved,payable_id:saved,amount_vnd:4000}]}],
+      ["propose-adjustment",{delta_vnd:-901}],["approve-adjustment",{status:"pending"}]]) {
     let posts=0;
     const p=preview(c=>{
       if(c.method==="POST") return posts++===0?[201,fixtureReceipt(c.body,mutation)]:[201,fixtureReceipt(c.body)];
@@ -125,7 +134,7 @@ test("timeout, authorization loss and reauthorized 404 preserve original adjustm
       }
     });
     await p.start();
-    await p.click("adjust");
+    await p.click("propose-adjustment");
     assert.equal(p.get("recognize").disabled,true);
     p.get("adjust-delta").value="-600";
     authorized=false;
@@ -144,7 +153,7 @@ test("timeout, authorization loss and reauthorized 404 preserve original adjustm
     assert.equal(sent[0].delta_vnd,-900);
     assert.equal(p.get("adjust-delta").value,"-600");
     assert.equal(p.get("workspace").hidden,false);
-    assert.match(p.get("notice").textContent,/Đã ghi điều chỉnh/);
+    assert.match(p.get("notice").textContent,/Đã đề xuất điều chỉnh/);
   }
 });
 test("unreadable 201 requires an explicit scoped receipt GET; wrong receipt stays pending",async()=>{
@@ -157,12 +166,12 @@ test("unreadable 201 requires an explicit scoped receipt GET; wrong receipt stay
     }
   });
   await p.start();
-  await p.click("adjust");
+  await p.click("propose-adjustment");
   await p.click("check-write");
   assert.match(p.get("notice").textContent,/Chưa xác nhận/);
   assert.equal(p.get("adjust-delta").value,"-900");
   await p.click("check-write");
-  assert.match(p.get("notice").textContent,/Đã ghi điều chỉnh/);
+  assert.match(p.get("notice").textContent,/Đã đề xuất điều chỉnh/);
   assert.equal(p.get("adjust-delta").value,"");
   assert.equal(p.calls.filter(c=>c.method==="POST").length,1);
 });
@@ -175,8 +184,8 @@ test("verified confirmation survives a failed refresh without showing the old de
   await p.start();
   await p.click("load-payable");
   assert.match(p.get("payable-summary").textContent,/còn lại/);
-  await p.click("adjust");
-  assert.match(p.get("notice").textContent,/^Đã ghi điều chỉnh.*không ghi lại/);
+  await p.click("propose-adjustment");
+  assert.match(p.get("notice").textContent,/^Đã đề xuất điều chỉnh.*không ghi lại/);
   assert.equal(p.get("adjust-delta").value,"");
   assert.equal(p.get("payable-allocations").children.length,0);
   assert.match(p.get("payable-summary").textContent,/chưa cập nhật/);
@@ -194,16 +203,16 @@ test("initial explicit denial is not ambiguous; refresh can regain view access",
     if(c.method==="POST"&&deny) return [403,{message:"Không đủ quyền."}];
   });
   await p.start();
-  await p.click("adjust");
+  await p.click("propose-adjustment");
   assert.equal(p.get("workspace").hidden,true);
   assert.equal(p.get("retry-write").hidden,true);
   assert.equal(p.get("adjust-delta").value,"-900");
   deny=false;
   await p.click("reload");
   assert.equal(p.get("workspace").hidden,false);
-  await p.click("adjust");
+  await p.click("propose-adjustment");
   assert.equal(p.keyCount(),2);
-  assert.match(p.get("notice").textContent,/Đã ghi điều chỉnh/);
+  assert.match(p.get("notice").textContent,/Đã đề xuất điều chỉnh/);
 });
 test("initial authorized context cannot race or override denied payables listing",async()=>{
   const p=preview(c=>c.path==="payables"?[403,{message:"Không đủ quyền."}]:undefined);

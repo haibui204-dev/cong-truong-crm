@@ -386,7 +386,8 @@ class RuntimeRoleTests(unittest.TestCase):
                           "013_allowances_purchases.sql","014_deliveries_stock.sql",
                           "015_site_attendance.sql","016_certification.sql",
                           "017_claims_advances.sql","018_payables.sql",
-                          "019_budget_cashflow.sql","020_successor_debit.sql", "021_claim_list_indexes.sql"],
+                          "019_budget_cashflow.sql","020_successor_debit.sql", "021_claim_list_indexes.sql",
+                          "022_payable_adjustment_approval.sql"],
                          [row["name"] for row in fixture.owner.execute(
                              "SELECT name FROM schema_migrations ORDER BY name").fetchall()])
         fixture.configure()

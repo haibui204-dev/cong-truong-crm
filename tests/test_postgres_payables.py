@@ -204,6 +204,35 @@ class PayablesTests(LoopbackProcessFixture, BrowserFixture):
         return claim_id
 
     # --- payable helpers -------------------------------------------------
+    def extra_manager(self, login, display_name):
+        """A further eligible manager account for OD-4 distinct actors."""
+        account, password, salt = uuid4(), token_urlsafe(18), token_bytes(16)
+        login = f"{login}-{uuid4().hex[:8]}"
+        with self.fixture.owner.transaction():
+            self.fixture.owner.execute("INSERT INTO accounts VALUES (%s)", (account,))
+            self.fixture.owner.execute(
+                "INSERT INTO project_members VALUES (%s,%s,%s,'manager')",
+                (self.author["workspace"], self.author["project"], account))
+            self.fixture.owner.execute(
+                """INSERT INTO sandbox_credentials
+                   (account_id,login,display_name,salt,verifier) VALUES (%s,%s,%s,%s,%s)""",
+                (account, login, display_name, salt,
+                 password_verifier(password, salt)))
+        account_row = {"workspace": self.author["workspace"],
+                       "project": self.author["project"], "account": account,
+                       "login": login, "password": password}
+        return account_row, self.user(account_row)
+
+    def finance_actors(self, setup):
+        """Distinct allocator + approver managers alongside the recognizer."""
+        allocator_account, allocator = self.extra_manager(
+            "allocator", "Người phân bổ")
+        approver_account, approver = self.extra_manager(
+            "approver", "Người phê duyệt điều chỉnh")
+        setup.update(allocator=allocator, allocator_account=allocator_account,
+                     approver=approver, approver_account=approver_account)
+        return setup
+
     def post_payable(self, caller, payload):
         return self.http(caller, "POST", self.payables_path, payload)
 
@@ -231,15 +260,17 @@ class PayablesTests(LoopbackProcessFixture, BrowserFixture):
         self.assertEqual(201, status, payable)
         setup.update(claim_id=claim_id, payable_id=payable["payable_id"],
                      payable=payable)
-        return setup
+        # Recognizer stays setup["manager"]; allocator/approver are distinct.
+        return self.finance_actors(setup)
 
     def count(self, table):
         return self.fixture.owner.execute(f"SELECT count(*) AS n FROM {table}").fetchone()["n"]
 
     # --- card fixture ----------------------------------------------------
     def test_finance_fixture_recognize_evidence_allocate_replay(self):
-        setup = self.setup_basis()
+        setup = self.finance_actors(self.setup_basis())
         manager, party = setup["manager"], setup["party_id"]
+        allocator = setup["allocator"]
 
         # Approve 30,000,000 -> 0 unapproved remainder. Approval alone is not an
         # obligation: a submitted (unapproved) revision can never be recognized.
@@ -301,8 +332,9 @@ class PayablesTests(LoopbackProcessFixture, BrowserFixture):
         evidence_id = evidence["evidence_id"]
 
         # Explicit allocation 10,000,000 -> payable 20,000,000; evidence consumed exactly.
+        # OD-4: the allocator is a distinct manager from recognizer/verifier.
         allocate = self.allocate_payload(evidence_id, payable_id, 10_000_000)
-        status, allocation = self.post_payable(manager, allocate)
+        status, allocation = self.post_payable(allocator, allocate)
         self.assertEqual(201, status, allocation)
         self.assertEqual((10_000_000, 0),
                          (allocation["allocated_vnd"], allocation["unallocated_vnd"]))
@@ -328,7 +360,7 @@ class PayablesTests(LoopbackProcessFixture, BrowserFixture):
         status, again = self.post_payable(manager, evidence_command)
         self.assertEqual(201, status, again)
         self.assertEqual(evidence, again)
-        status, again = self.post_payable(manager, allocate)
+        status, again = self.post_payable(allocator, allocate)
         self.assertEqual(201, status, again)
         self.assertEqual(allocation, again)
         self.assertEqual((1, 1, 1),
@@ -342,8 +374,42 @@ class PayablesTests(LoopbackProcessFixture, BrowserFixture):
         self.assertEqual(409, self.post_payable(
             manager, self.recognize_payload(claim_id))[0])
         self.assertEqual(409, self.post_payable(
-            manager, self.allocate_payload(evidence_id, payable_id, 1))[0])
+            allocator, self.allocate_payload(evidence_id, payable_id, 1))[0])
         self.assertEqual((1, 1), (self.count("payables"), self.count("payable_allocations")))
+
+    def test_allocate_independence_denials_leave_no_state_or_receipt(self):
+        # OD-4: verifier != allocator and recognizer != allocator, each 403
+        # (visible-but-forbidden) with no allocation row and no receipt.
+        setup = self.recognized_basis()
+        manager, allocator, approver = (setup["manager"], setup["allocator"],
+                                        setup["approver"])
+        party, payable_id = setup["party_id"], setup["payable_id"]
+
+        status, evidence = self.post_payable(
+            manager, self.evidence_payload(party, 10_000_000, "UNC-IND-1"))
+        self.assertEqual(201, status, evidence)
+        denied = self.allocate_payload(evidence["evidence_id"], payable_id, 10_000_000)
+        status, error = self.post_payable(manager, denied)
+        self.assertEqual(403, status, error)
+        self.assertEqual(0, self.count("payable_allocations"))
+        self.assertEqual(404, self.http(
+            manager, "GET", f"{self.payables_path}/commands/{denied['key']}")[0])
+
+        # Evidence verified by the allocator: allocator (verifier) and the
+        # recognizer are each forbidden; a third manager may allocate.
+        status, evidence2 = self.post_payable(
+            allocator, self.evidence_payload(party, 10_000_000, "UNC-IND-2"))
+        self.assertEqual(201, status, evidence2)
+        for caller in (manager, allocator):
+            attempt = self.allocate_payload(evidence2["evidence_id"], payable_id, 10_000_000)
+            self.assertEqual(403, self.post_payable(caller, attempt)[0])
+            self.assertEqual(404, self.http(
+                caller, "GET", f"{self.payables_path}/commands/{attempt['key']}")[0])
+            self.assertEqual(0, self.count("payable_allocations"))
+        status, allocation = self.post_payable(
+            approver, self.allocate_payload(evidence2["evidence_id"], payable_id, 10_000_000))
+        self.assertEqual(201, status, allocation)
+        self.assertEqual(1, self.count("payable_allocations"))
 
     def test_concurrent_split_evidence_exhaustion_and_same_evidence_race(self):
         setup = self.recognized_basis()
@@ -357,9 +423,10 @@ class PayablesTests(LoopbackProcessFixture, BrowserFixture):
             manager, self.evidence_payload(party, 6_000_000, "UNC-SPLIT-6"))
         self.assertEqual(201, status, second)
 
-        # Two independent connections allocate the split evidence concurrently.
+        # Two independent connections allocate the split evidence concurrently,
+        # as the distinct allocator (never the verifier/recognizer manager).
         scope = Scope(self.author["workspace"], self.author["project"],
-                      self.manager["account"])
+                      setup["allocator_account"]["account"])
         commands = [self.allocate_payload(first["evidence_id"], payable_id, 4_000_000),
                     self.allocate_payload(second["evidence_id"], payable_id, 6_000_000)]
         connections = [self.fixture.runtime(), self.fixture.runtime()]
@@ -389,7 +456,7 @@ class PayablesTests(LoopbackProcessFixture, BrowserFixture):
 
         # Consumed evidence cannot fund a further 1 VND allocation.
         status, error = self.post_payable(
-            manager, self.allocate_payload(first["evidence_id"], payable_id, 1))
+            setup["allocator"], self.allocate_payload(first["evidence_id"], payable_id, 1))
         self.assertEqual(409, status, error)
         self.assertEqual(10_000_000, self.fixture.owner.execute(
             "SELECT COALESCE(sum(amount_vnd),0)::bigint AS s FROM payable_allocations"
@@ -434,14 +501,15 @@ class PayablesTests(LoopbackProcessFixture, BrowserFixture):
             manager, self.evidence_payload(other_party, 10_000_000, "UNC-FOREIGN-1"))
         self.assertEqual(201, status, foreign)
         status, error = self.post_payable(
-            manager, self.allocate_payload(foreign["evidence_id"], payable_id, 10_000_000))
+            setup["allocator"], self.allocate_payload(
+                foreign["evidence_id"], payable_id, 10_000_000))
         self.assertEqual(409, status, error)
         self.assertEqual(0, self.count("payable_allocations"))
 
         # The same rejection holds for a direct service call on a runtime connection.
         connection = self.fixture.runtime()
         scope = Scope(self.author["workspace"], self.author["project"],
-                      self.manager["account"])
+                      setup["allocator_account"]["account"])
         with self.assertRaises(MaterialError) as denied:
             payables.change(connection, scope, self.allocate_payload(
                 foreign["evidence_id"], payable_id, 10_000_000))
@@ -486,31 +554,86 @@ class PayablesTests(LoopbackProcessFixture, BrowserFixture):
     def test_adjustments_replay_and_schema_backstops(self):
         setup = self.recognized_basis()
         manager, party = setup["manager"], setup["party_id"]
+        allocator, approver = setup["allocator"], setup["approver"]
         payable_id = setup["payable_id"]
         status, evidence = self.post_payable(
             manager, self.evidence_payload(party, 20_000_000, "UNC-ADJ-1"))
         self.assertEqual(201, status, evidence)
         status, allocation = self.post_payable(
-            manager, self.allocate_payload(evidence["evidence_id"], payable_id, 20_000_000))
+            allocator, self.allocate_payload(
+                evidence["evidence_id"], payable_id, 20_000_000))
         self.assertEqual(201, status, allocation)
 
-        # A correction is an authorized adjustment with a reason, never a rewrite.
-        adjust = dict(action="adjust", key=str(uuid4()), payable_id=payable_id,
-                      delta_vnd=-10_000_000, reason="Giảm theo biên bản đối chiếu")
-        status, adjusted = self.post_payable(manager, adjust)
-        self.assertEqual(201, status, adjusted)
-        self.assertEqual((20_000_000, 20_000_000, 0),
-                         (adjusted["adjusted_vnd"], adjusted["allocated_vnd"],
-                          adjusted["remaining_vnd"]))
-        status, replay = self.post_payable(manager, adjust)
-        self.assertEqual(201, status, replay)
-        self.assertEqual(adjusted, replay)
-        self.assertEqual(1, self.count("payable_adjustments"))
-        # A further decrease below the allocated value is refused.
-        status, error = self.post_payable(manager, dict(
-            action="adjust", key=str(uuid4()), payable_id=payable_id,
+        # OD-4 two-step: the allocator proposes (pending, no balance effect);
+        # a second tiny proposal is valid now but stale after the first lands.
+        propose = dict(action="propose_adjustment", key=str(uuid4()),
+                       payable_id=payable_id, delta_vnd=-10_000_000,
+                       reason="Giảm theo biên bản đối chiếu")
+        status, proposed = self.post_payable(allocator, propose)
+        self.assertEqual(201, status, proposed)
+        self.assertEqual(("propose_adjustment", "pending", None),
+                         (proposed["action"], proposed["status"],
+                          proposed["approved_by"]))
+        self.assertEqual(str(setup["allocator_account"]["account"]),
+                         proposed["proposed_by"])
+        self.assertEqual((30_000_000, 20_000_000, 10_000_000),
+                         (proposed["adjusted_vnd"], proposed["allocated_vnd"],
+                          proposed["remaining_vnd"]))
+        status, proposed_b = self.post_payable(allocator, dict(
+            action="propose_adjustment", key=str(uuid4()), payable_id=payable_id,
             delta_vnd=-1, reason="Không được âm"))
-        self.assertEqual(409, status, error)
+        self.assertEqual(201, status, proposed_b)
+        status, detail = self.read_payable(manager, payable_id)
+        self.assertEqual((0, 10_000_000),
+                         (detail["adjustment_vnd"], detail["remaining_vnd"]))
+        self.assertEqual([("pending", None), ("pending", None)],
+                         [(row["status"], row["approved_by"])
+                          for row in detail["adjustments"]])
+
+        # Proposer and recognizer may not approve: 403, no state, no receipt.
+        for caller in (allocator, manager):
+            attempt = dict(action="approve_adjustment", key=str(uuid4()),
+                           adjustment_id=proposed["adjustment_id"])
+            self.assertEqual(403, self.post_payable(caller, attempt)[0])
+            self.assertEqual(404, self.http(
+                caller, "GET", f"{self.payables_path}/commands/{attempt['key']}")[0])
+        self.assertEqual(2, self.count("payable_adjustments"))
+
+        # The independent approver lands the first proposal exactly once.
+        approve = dict(action="approve_adjustment", key=str(uuid4()),
+                       adjustment_id=proposed["adjustment_id"])
+        status, approved = self.post_payable(approver, approve)
+        self.assertEqual(201, status, approved)
+        self.assertEqual(("approve_adjustment", "approved",
+                          str(setup["approver_account"]["account"])),
+                         (approved["action"], approved["status"],
+                          approved["approved_by"]))
+        self.assertEqual((20_000_000, 20_000_000, 0),
+                         (approved["adjusted_vnd"], approved["allocated_vnd"],
+                          approved["remaining_vnd"]))
+        # Exact replays return the committed receipts (receipt lookup precedes
+        # independence/state checks): approve again by the approver, propose
+        # again by the proposer, both unchanged instead of 409/403.
+        status, replay = self.post_payable(approver, approve)
+        self.assertEqual(201, status, replay)
+        self.assertEqual(approved, replay)
+        status, replay = self.post_payable(allocator, propose)
+        self.assertEqual(201, status, replay)
+        self.assertEqual(proposed, replay)
+        self.assertEqual(2, self.count("payable_adjustments"))
+
+        # The stale second proposal would take the balance negative at
+        # approval time: 409, still pending, and no receipt for the attempt.
+        stale = dict(action="approve_adjustment", key=str(uuid4()),
+                     adjustment_id=proposed_b["adjustment_id"])
+        self.assertEqual(409, self.post_payable(approver, stale)[0])
+        self.assertEqual(404, self.http(
+            approver, "GET", f"{self.payables_path}/commands/{stale['key']}")[0])
+        status, detail = self.read_payable(manager, payable_id)
+        self.assertEqual({proposed["adjustment_id"]: "approved",
+                          proposed_b["adjustment_id"]: "pending"},
+                         {row["adjustment_id"]: row["status"]
+                          for row in detail["adjustments"]})
 
         # History is immutable even for the schema owner.
         for statement, params in (
@@ -546,7 +669,7 @@ class PayablesTests(LoopbackProcessFixture, BrowserFixture):
                         evidence_id, payable_id, amount_vnd, actor_id)
                        VALUES (%s,%s,%s,%s,%s,20000001,%s)""",
                     (self.author["workspace"], self.author["project"], uuid4(),
-                     evidence["evidence_id"], payable_id, self.manager["account"]))
+                     evidence["evidence_id"], payable_id, setup["allocator_account"]["account"]))
 
         # Manager authority and integer-only money at both API and service layers.
         member = setup["member"]
@@ -572,8 +695,11 @@ class PayablesTests(LoopbackProcessFixture, BrowserFixture):
             allocations=[dict(payable_id=payable_id, amount_vnd=1),
                          dict(payable_id=payable_id, amount_vnd=1)]))[0])
         self.assertEqual(400, self.post_payable(manager, dict(
-            action="adjust", key=str(uuid4()), payable_id=payable_id, delta_vnd=0,
-            reason="Không đổi"))[0])
+            action="propose_adjustment", key=str(uuid4()), payable_id=payable_id,
+            delta_vnd=0, reason="Không đổi"))[0])
+        self.assertEqual(400, self.post_payable(manager, dict(
+            action="adjust", key=str(uuid4()), payable_id=payable_id,
+            delta_vnd=-1, reason="Lệnh một bước cũ"))[0])
         self.assertEqual(400, self.post_payable(manager, {"action": "unknown"})[0])
         self.assertEqual(404, self.http(manager, "GET",
                                         f"{self.payables_path}/{uuid4()}")[0])
