@@ -19,7 +19,8 @@ from psycopg import errors
 from foundation.browser_app import App, password_verifier
 from foundation.migrate import MIGRATIONS
 from foundation.runtime_roles import validate_runtime
-from postgres_fixture import (PostgresFixture, SplitBodyPost, app_body_read_post, held_membership,
+from postgres_fixture import (PostgresFixture, SplitBodyPost, app_body_read_post,
+                              arm_expiry_for_lock_wait, held_membership,
                               historical_material, historical_snapshot, session_token,
                               wait_until_blocked, wait_until_expired)
 from test_postgres_browser_app import BrowserFixture
@@ -279,10 +280,6 @@ class ScheduleTests(LoopbackProcessFixture, BrowserFixture):
             with self.subTest(scenario=scenario):
                 self.restore_membership()
                 manager = self.user(self.manager)
-                if scenario == "expiry":
-                    self.db.execute("""UPDATE sandbox_sessions
-                        SET expires_at=clock_timestamp()+make_interval(secs=>2)
-                        WHERE account_id=%s""", (account,))
                 outcome = {}
 
                 def run():
@@ -293,6 +290,8 @@ class ScheduleTests(LoopbackProcessFixture, BrowserFixture):
 
                 with held_membership(self.fixture, workspace, project, account) as blocker:
                     worker = Thread(target=run, daemon=True)
+                    if scenario == "expiry":
+                        arm_expiry_for_lock_wait(self.db, account)
                     worker.start()
                     wait_until_blocked(self.db, blocker.info.backend_pid,
                                        "schedule read never blocked on the held membership lock")
@@ -320,10 +319,6 @@ class ScheduleTests(LoopbackProcessFixture, BrowserFixture):
                 self.restore_membership()
                 manager = self.user(self.manager)
                 payload = baseline(version, item(title="Bản chờ khóa"))
-                if scenario == "expiry":
-                    self.db.execute("""UPDATE sandbox_sessions
-                        SET expires_at=clock_timestamp()+make_interval(secs=>2)
-                        WHERE account_id=%s""", (account,))
                 outcome = {}
 
                 def run():
@@ -339,6 +334,8 @@ class ScheduleTests(LoopbackProcessFixture, BrowserFixture):
                         "SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || '/' || %s, 4708))",
                         (f"{workspace}/{project}",))
                     worker = Thread(target=run, daemon=True)
+                    if scenario == "expiry":
+                        arm_expiry_for_lock_wait(self.db, account)
                     worker.start()
                     wait_until_blocked(self.db, blocker.info.backend_pid,
                                        "schedule publish never blocked on the held project lock")

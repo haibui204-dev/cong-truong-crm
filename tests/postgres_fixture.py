@@ -89,6 +89,8 @@ class PostgresFixture:
             ("certification_certificates", "decided_at"),
             ("claim_decisions", "decided_at"),
             ("payables", "recognized_at"),
+            ("payment_evidence", "verified_at"),
+            ("payable_allocations", "allocated_at"),
         }
         if ((table, column) not in allowed
                 or not self.schema.startswith("crm_test_")
@@ -123,6 +125,18 @@ def wait_until_blocked(admin, blocker_pid, message="request never blocked on the
         if monotonic() > deadline:
             raise AssertionError(message)
         sleep(0.01)
+
+
+def arm_expiry_for_lock_wait(admin, account):
+    """Leave time to observe expiry and release the blocker before the 2 s lock timeout."""
+    # The request holds a share lock on its session before it blocks. Set the
+    # deadline up front and still require both the wait graph and database
+    # clock checks before releasing the second lock.
+    updated = admin.execute("""UPDATE sandbox_sessions
+        SET expires_at=clock_timestamp()+make_interval(secs=>1)
+        WHERE account_id=%s""", (account,))
+    if updated.rowcount != 1:
+        raise AssertionError("Expected one active fixture session")
 
 
 def wait_until_expired(admin, account, message="session did not reach its expiry"):

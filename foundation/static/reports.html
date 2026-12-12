@@ -11,9 +11,13 @@
 <div class="card row">
   <label>Từ ngày<input id="from" type="date" required></label>
   <label>Đến ngày<input id="to" type="date" required></label>
+  <label>Xác minh đến ngày (tùy chọn)<input id="verified-through" type="date" aria-describedby="verification-help"></label>
   <button id="load" type="button">Xem kỳ</button>
   <a id="csv" href="#" hidden>Tải CSV</a>
 </div>
+<p id="verification-help" class="hint">Để trống để xem bản gốc với các khoản thanh toán đã xác minh đến hết kỳ. Chọn ngày sau kỳ báo cáo để bổ sung các khoản đã xác minh muộn. Khối lượng, nghĩa vụ, phân bổ và tạm ứng vẫn theo kỳ gốc.</p>
+<div id="period-results" hidden>
+<p id="payment-view" role="status" aria-live="polite"></p>
 <section class="card"><h2>Tổng hợp kỳ</h2><p id="reports-totals" aria-live="polite"></p></section>
 <div class="columns">
 <section class="card"><h2>Khối lượng theo BoQ</h2><ul id="reports-quantities" aria-label="Khối lượng theo BoQ"></ul></section>
@@ -22,6 +26,7 @@
 <div class="columns">
 <section class="card"><h2>Đề nghị thanh toán</h2><ul id="reports-claims" aria-label="Đề nghị thanh toán"></ul></section>
 <section class="card"><h2>Đã chi</h2><ul id="reports-payments" aria-label="Đã chi"></ul></section>
+</div>
 </div>
 </section>
 </main></body></html>
