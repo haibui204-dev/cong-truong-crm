@@ -162,6 +162,19 @@ def _authorize(db, scope, *, manager=False, session_hash=None):
     return role
 
 
+def _assert_distinct_actor(actor, forbidden, message):
+    """OD-5 separation: ``actor`` must not be in ``forbidden`` (403, no writes).
+
+    Identity is the pilot ``account_id`` only: distinct accounts stand in for
+    distinct people until Workstream C SSO supplies one person identity per
+    subject. The same person holding two accounts is therefore not detectable
+    here, and no person column exists to compare; thresholds/delegation do
+    not soften this check.
+    """
+    if actor in forbidden:
+        raise MaterialError(403, message)
+
+
 def _receipt(db, scope, key):
     return db.execute(f"""SELECT {RECEIPT}, fingerprint FROM quantity_events
         WHERE workspace_id=%s AND project_id=%s AND actor_id=%s AND command_key=%s""",
@@ -266,10 +279,17 @@ def _revise(db, scope, project, data, key, fingerprint, *, release):
         raise MaterialError(409, "Measurement unit does not match the pinned BoQ line; held")
     if not head["evidence"]:
         raise MaterialError(400, "Release requires evidence references")
-    # A correction version (version > 1) is written by recorded_by: that writer is
-    # as ineligible as the original author, not just the identity author.
-    if scope.actor in (head["author_id"], head["recorded_by"]):
-        raise MaterialError(403, "The author or writer of this measurement version cannot release it")
+    # OD-5 (production-decisions §1): the releaser of the exact head version N
+    # must differ from everyone who recorded/corrected into version N.
+    # ``recorded_by`` is that writer (the v1 recorder for N=1, the corrector
+    # for N>1); ``author_id`` is the immutable original recorder carried to
+    # every version by the correction trigger (011), so both are ineligible.
+    # This runs after authorization and the receipt lookup in ``change`` (an
+    # exact committed retry returns its original receipt first) and before
+    # any write, so a denial leaves no state change, event or receipt.
+    _assert_distinct_actor(
+        scope.actor, (head["author_id"], head["recorded_by"]),
+        "The author or writer of this measurement version cannot release it")
     # Pin the exact approving diary event of the exact pinned revision. Existence
     # of *some* approval for the date/revision is not enough: the decision must be
     # an approve event at the stated version and must still be the current one.

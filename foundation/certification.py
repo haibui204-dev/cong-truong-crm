@@ -18,6 +18,15 @@ only when every active link pins the current release and the combined active
 allocation fits the released source; accepted debits above the active allocation
 remain flagged exceptions (current shortfall plus preserved history) rather than
 negative headroom.
+
+OD-5 separation (production-decisions 2026-12-12 §1), enforced here in
+transaction after authorization/locks and the receipt lookup, before writes:
+the actor creating any allocation pinning a released measurement version
+(allocate/remap/cross/split/merge) must differ by ``account_id`` from that
+version's ``released_by``, and a certifier must differ from every
+``actor_id`` that allocated the certified allocation identity. Denial is
+403 with no state change and no receipt; distinct accounts stand in for
+distinct people until Workstream C SSO person identity exists.
 """
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
@@ -188,6 +197,22 @@ def _authorize(db, scope, *, manager=False, session_hash=None):
     if manager and role != "manager":
         raise MaterialError(403, "Manager required")
     return role
+
+
+def _assert_distinct_actor(actor, forbidden, message):
+    """OD-5 separation: ``actor`` must not be in ``forbidden`` (403, no writes).
+
+    Identity is the pilot ``account_id`` only: distinct accounts stand in for
+    distinct people until Workstream C SSO supplies one person identity per
+    subject. The same person holding two accounts is therefore not detectable
+    here, and no person column exists to compare; thresholds/delegation do
+    not soften this check. Callers invoke this after authorization, the
+    measurement/basis locks and the receipt lookup in ``change`` (an exact
+    committed retry returns its original receipt first), and before the
+    allocation/certificate writes of the action.
+    """
+    if actor in forbidden:
+        raise MaterialError(403, message)
 
 
 def _receipt(db, scope, key):
@@ -403,7 +428,7 @@ def commit_succession(db, project, successor_id, successor_version, *, released_
 def _latest_released(db, project, measurement, *, lock=False):
     suffix = " FOR SHARE" if lock else ""
     return db.execute(f"""SELECT id, version, state, quantity::text AS quantity, boq_version,
-            boq_item_id, unit, direction FROM quantity_measurements
+            boq_item_id, unit, direction, released_by FROM quantity_measurements
         WHERE workspace_id=%s AND project_id=%s AND id=%s AND state='released'{suffix}""",
                       (*project, measurement)).fetchone()
 
@@ -455,6 +480,11 @@ def _allocate(db, scope, project, data, key, fingerprint):
         raise MaterialError(409, "Allocation needs a released measurement")
     if _superseded_predecessor(db, project, released["id"]):
         raise MaterialError(409, "Measurement is superseded by an explicit cross-ID successor")
+    # OD-5: the allocator of this exact released measurement version must
+    # differ from its releaser (``released_by`` of that version row).
+    _assert_distinct_actor(
+        scope.actor, (released["released_by"],),
+        "The releaser of this measurement version cannot allocate it")
     party = _party(db, project, data["party_id"], data["party_type"])
     agreement, line = _contract(db, project, data["agreement_id"], data["line_id"])
     if agreement["counterparty_id"] != data["party_id"]:
@@ -522,6 +552,12 @@ def _remap(db, scope, project, data, key, fingerprint):
         raise MaterialError(409, "Measurement has no released source")
     if _superseded_predecessor(db, project, head["measurement_id"]):
         raise MaterialError(409, "Measurement is superseded; use an explicit cross-ID successor link")
+    # OD-5: a remap creates the allocation version pinning the current
+    # release, so its actor (the new allocator) must differ from that
+    # version's releaser, exactly as in ``_allocate``.
+    _assert_distinct_actor(
+        scope.actor, (released["released_by"],),
+        "The releaser of this measurement version cannot allocate it")
     # The predecessor is the only active link for this identity; its quantity is
     # replaced by the successor, so the successor alone must fit the source.
     source = Decimal(released["quantity"])
@@ -588,6 +624,16 @@ def _certify(db, scope, project, data, key, fingerprint):
         raise MaterialError(409, "Allocation does not pin the latest released measurement")
     if _superseded_predecessor(db, project, head["measurement_id"]):
         raise MaterialError(409, "Measurement is superseded; no new certification is available")
+    # OD-5: the certifier must differ from the allocator of this allocation.
+    # The allocator set is the ``actor_id`` of every version of this
+    # allocation identity (the initial allocate plus any remap versions),
+    # not only the pinned version, so remapping cannot launder the allocator.
+    allocators = db.execute("""SELECT actor_id FROM certification_allocations
+        WHERE workspace_id=%s AND project_id=%s AND id=%s""",
+                            (*project, head["id"])).fetchall()
+    _assert_distinct_actor(
+        scope.actor, {row["actor_id"] for row in allocators},
+        "The allocator of this allocation cannot certify it")
     allocated, certified = _aggregate(db, project, basis)
     unassigned = _held_debit(db, project, basis)
     if unassigned > ZERO:
@@ -761,6 +807,11 @@ def _cross(db, scope, project, data, key, fingerprint):
     released = _latest_released(db, project, successor_measurement, lock=True)
     if released is None:
         raise MaterialError(409, "Successor measurement has no released source")
+    # OD-5: a cross creates the successor allocation pinning the successor
+    # release, so its actor must differ from that version's releaser.
+    _assert_distinct_actor(
+        scope.actor, (released["released_by"],),
+        "The releaser of this measurement version cannot allocate it")
     if (released["unit"], released["direction"]) != (head["uom"], head["direction"]):
         raise MaterialError(409, "Successor measurement does not keep the same unit and direction")
     party = _party(db, project, head["party_id"], head["party_type"])
@@ -872,6 +923,11 @@ def _split(db, scope, project, data, key, fingerprint):
     released = _latest_released(db, project, head["measurement_id"], lock=True)
     if released is None or released["version"] != head["measurement_version"]:
         raise MaterialError(409, "Allocation does not pin the latest released measurement")
+    # OD-5: split successors are new allocations pinning this released
+    # version; their actor must differ from that version's releaser.
+    _assert_distinct_actor(
+        scope.actor, (released["released_by"],),
+        "The releaser of this measurement version cannot allocate it")
     link_debit = _link_debit(db, project, head["id"])
     total_quantity = sum((share["quantity"] for share in data["shares"]), ZERO)
     total_debit = sum((share["debit"] for share in data["shares"]), ZERO)
@@ -975,6 +1031,11 @@ def _merge(db, scope, project, data, key, fingerprint):
     if released is None or any(head["measurement_version"] != released["version"]
                               for head in locked):
         raise MaterialError(409, "Allocation does not pin the latest released measurement")
+    # OD-5: the merged allocation pins this released version; its actor
+    # must differ from that version's releaser, as in ``_allocate``.
+    _assert_distinct_actor(
+        scope.actor, (released["released_by"],),
+        "The releaser of this measurement version cannot allocate it")
     total_quantity = sum((Decimal(head["quantity"]) for head in locked), ZERO)
     link_debits = [_link_debit(db, project, head["id"]) for head in locked]
     total_debit = sum(link_debits, ZERO)
