@@ -16,7 +16,7 @@ service's own runtime connections. The executed card fixture is:
   sums of their own rows;
 * an empty period returns zero totals and a foreign project sees 404.
 """
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from secrets import token_bytes, token_urlsafe
 from urllib.request import urlopen
@@ -220,10 +220,15 @@ class BudgetCashflowTests(LoopbackProcessFixture, BrowserFixture):
         self.assertEqual(201, status, payable)
         return payable
 
-    def evidence(self, manager, party_id, amount, reference, paid_on):
-        status, row = self.http(manager, "POST", self.payables_path, dict(
-            action="evidence", key=str(uuid4()), counterparty_id=party_id,
-            amount_vnd=amount, paid_on=paid_on, reference=reference, note=None))
+    def evidence(self, manager, party_id, amount, reference, paid_on, *, verified_at=None):
+        # Historical payment fixtures must remain deterministic after the
+        # reporting knowledge cutoff is enforced. Only the disposable owner
+        # pins the server default; no client can supply an audit timestamp.
+        instant = verified_at or paid_on + "T12:00:00+07:00"
+        with self.fixture.fixed_audit_default("payment_evidence", "verified_at", instant):
+            status, row = self.http(manager, "POST", self.payables_path, dict(
+                action="evidence", key=str(uuid4()), counterparty_id=party_id,
+                amount_vnd=amount, paid_on=paid_on, reference=reference, note=None))
         self.assertEqual(201, status, row)
         return row
 
@@ -260,10 +265,11 @@ class BudgetCashflowTests(LoopbackProcessFixture, BrowserFixture):
         self.assertEqual(200, status, result)
         return result
 
-    def read_cashflow(self, caller, date_from, date_to):
+    def read_cashflow(self, caller, date_from, date_to, *, verified_through=None):
+        suffix = "" if verified_through is None else f"&verified_through={verified_through}"
         status, result = self.http(
             caller, "GET",
-            f"{self.cashflow_path}?from={date_from}&to={date_to}")
+            f"{self.cashflow_path}?from={date_from}&to={date_to}{suffix}")
         self.assertEqual(200, status, result)
         return result
 
@@ -562,6 +568,56 @@ class BudgetCashflowTests(LoopbackProcessFixture, BrowserFixture):
                           "recorded_vs_expected_variance_vnd": 0,
                           "expected_vnd": 0, "recorded_vnd": 0,
                           "net_position_vnd": 0}, empty["totals"])
+
+    def test_cashflow_verification_cutoff_and_explicit_restatement(self):
+        manager = self.user(self.manager)
+        party = self.supplier(manager, "Synthetic cutoff supplier")
+        before = self.evidence(manager, party, 1_000_000, "BEFORE-MIDNIGHT", "2026-12-31",
+                               verified_at="2026-12-31T23:59:59.999999+07:00")
+        midnight = self.evidence(manager, party, 2_000_000, "AT-MIDNIGHT", "2026-12-31",
+                                 verified_at="2027-01-01T00:00:00+07:00")
+        late = self.evidence(manager, party, 3_000_000, "VERIFIED-JAN-2", "2026-12-31",
+                             verified_at="2027-01-02T09:00:00+07:00")
+        # A wider verification horizon never widens the paid-on period.
+        self.evidence(manager, party, 4_000_000, "PAID-JAN-2", "2027-01-02",
+                      verified_at="2027-01-02T10:00:00+07:00")
+        # The restatement horizon is also exclusive at Vietnam midnight.
+        self.evidence(manager, party, 5_000_000, "AFTER-RESTATEMENT", "2026-12-31",
+                      verified_at="2027-01-03T00:00:00+07:00")
+        original = self.read_cashflow(manager, "2026-12-01", "2026-12-31")
+        self.assertEqual(("original", "2026-12-31", "2027-01-01T00:00:00+07:00"),
+                         (original["payment_view"], original["verified_through"],
+                          original["verification_cutoff"]))
+        self.assertEqual([before["evidence_id"]],
+                         [row["source_id"] for row in original["recorded_rows"]])
+        restated = self.read_cashflow(manager, "2026-12-01", "2026-12-31",
+                                      verified_through="2027-01-02")
+        self.assertEqual(("restatement", "2027-01-02", "2027-01-03T00:00:00+07:00"),
+                         (restated["payment_view"], restated["verified_through"],
+                          restated["verification_cutoff"]))
+        rows = {row["source_id"]: row for row in restated["recorded_rows"]}
+        self.assertEqual({row["evidence_id"] for row in (before, midnight, late)}, set(rows))
+        for evidence in (before, midnight, late):
+            row = rows[evidence["evidence_id"]]
+            self.assertEqual("2026-12-31", row["business_date"])
+            self.assertEqual(datetime.fromisoformat(evidence["verified_at"]),
+                             datetime.fromisoformat(row["verified_at"]))
+        self.assertEqual(1_000_000, original["totals"]["disbursements_vnd"])
+        self.assertEqual(6_000_000, restated["totals"]["disbursements_vnd"])
+        self.assertEqual(original["expected_rows"], restated["expected_rows"])
+        self.assertEqual(original, self.read_cashflow(manager, "2026-12-01", "2026-12-31"))
+
+    def test_cashflow_restatement_rejects_invalid_horizons(self):
+        manager = self.user(self.manager)
+        for suffix in ("", "2026-12-31", "2026-12-30", "2027-02-30", "20270102",
+                       "2027-1-2", "2101-01-01", "2027-01-02T00:00:00Z",
+                       "2027-01-02&verified_through=2027-01-03",
+                       "2027-01-02&verified_through=2027-01-02",
+                       "&verified_through=2027-01-02"):
+            with self.subTest(verified_through=suffix):
+                status, error = self.http(manager, "GET", self.cashflow_path
+                    + "?from=2026-12-01&to=2026-12-31&verified_through=" + suffix)
+                self.assertEqual(400, status, error)
 
     def test_cashflow_ten_in_ten_out_signed_zero_gross_twenty(self):
         """A3 card: VND 10m in + 10m out -> signed movement 0, gross 20m."""

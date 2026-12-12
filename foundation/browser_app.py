@@ -1150,14 +1150,17 @@ class App:
         scope = Scope(uuid(match[1]), uuid(match[2]), identity["id"])
         try:
             fields = parse_qs(query, keep_blank_values=True, strict_parsing=True,
-                              max_num_fields=2)
-            if (set(fields) != {"from", "to"}
+                              max_num_fields=3)
+            if (set(fields) - {"from", "to", "verified_through"}
+                    or "from" not in fields or "to" not in fields
                     or any(len(value) != 1 for value in fields.values())):
                 raise ValueError
         except ValueError as error:
             raise MaterialError(400, "Invalid cash-flow period") from error
         result = cashflow.read(db, scope, date_from=fields["from"][0],
-                               date_to=fields["to"][0], session_hash=session_hash)
+                               date_to=fields["to"][0],
+                               verified_through=fields.get("verified_through", [None])[0],
+                               session_hash=session_hash)
         result.update(account_id=identity["id"], account_name=identity["display_name"])
         return 200, result, []
 
@@ -1167,8 +1170,8 @@ class App:
         scope = Scope(uuid(match[1]), uuid(match[2]), identity["id"])
         try:
             fields = parse_qs(query, keep_blank_values=True, strict_parsing=True,
-                              max_num_fields=3)
-            if (set(fields) - {"from", "to", "format"} or "from" not in fields
+                              max_num_fields=4)
+            if (set(fields) - {"from", "to", "format", "verified_through"} or "from" not in fields
                     or "to" not in fields
                     or any(len(value) != 1 for value in fields.values())
                     or fields.get("format", ["json"])[0] not in ("json", "csv")):
@@ -1176,7 +1179,9 @@ class App:
         except ValueError as error:
             raise MaterialError(400, "Invalid report period") from error
         result = reports.read(db, scope, date_from=fields["from"][0],
-                              date_to=fields["to"][0], session_hash=session_hash)
+                              date_to=fields["to"][0],
+                              verified_through=fields.get("verified_through", [None])[0],
+                              session_hash=session_hash)
         if fields.get("format", ["json"])[0] == "csv":
             return 200, reports.csv_export(result), [
                 ("Content-Type", "text/csv; charset=utf-8"),

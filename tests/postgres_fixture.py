@@ -89,6 +89,8 @@ class PostgresFixture:
             ("certification_certificates", "decided_at"),
             ("claim_decisions", "decided_at"),
             ("payables", "recognized_at"),
+            ("payment_evidence", "verified_at"),
+            ("payable_allocations", "allocated_at"),
         }
         if ((table, column) not in allowed
                 or not self.schema.startswith("crm_test_")

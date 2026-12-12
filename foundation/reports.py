@@ -21,8 +21,10 @@ Sections, each bounded by the Vietnam business date of the row's own date:
   preserving party_type/party_id, agreement, contract version and direction.
 * ``claims`` - payables recognized in period (``recognized_at`` date), with
   adjustments and allocations counted only up to the period cut-off.
-* ``payments`` - verified payment evidence (``paid_on``), with allocations
-  counted only up to the period cut-off.
+* ``payments`` - payment evidence with ``paid_on`` in period and verification
+  strictly before the knowledge cut-off. The original view uses period end;
+  an explicit ``verified_through`` requests a labelled verification restatement.
+  Allocations remain bounded by the original period cut-off in both views.
 
 The result carries its full scope (workspace/project ids, period,
 ``effective_at`` cut-off, ``export_version``) and the CSV export is generated
@@ -40,17 +42,19 @@ from .claims import _authorize
 from .effective_measurements import latest_released_before
 from .material_requests import MaterialError
 from .progress import FIRST_DAY, LAST_DAY, cutoff_at
+from .payment_verification import verification_scope
 
 MILLI = Decimal("0.001")
 ZERO = Decimal(0)
 VIETNAM = "Asia/Ho_Chi_Minh"
-EXPORT_VERSION = "reports-v2"
+EXPORT_VERSION = "reports-v3"
 CSV_COLUMNS = ("section", "key", "work_item_id", "boq_version", "unit", "party_type",
                "party_id", "quantity", "amount_vnd", "source_count",
                "project_id", "date_from", "date_to", "effective_at", "export_version",
                "source_ids", "revision", "direction", "agreement_id", "contract_version",
                "recognized_vnd", "adjustment_vnd", "allocated_vnd", "outstanding_vnd",
-               "verified_vnd", "unallocated_vnd")
+               "verified_vnd", "unallocated_vnd", "paid_on", "verified_at",
+               "payment_view", "verified_through", "verification_cutoff")
 
 
 def _quantity(value):
@@ -166,15 +170,17 @@ def _claims(db, project, start, end, cutoff):
     return items
 
 
-def _payments(db, project, start, end, cutoff):
+def _payments(db, project, start, end, cutoff, verification_cutoff):
     rows = db.execute("""SELECT e.counterparty_id, e.paid_on, e.amount_vnd::bigint AS amount_vnd,
             COALESCE((SELECT sum(x.amount_vnd) FROM payable_allocations x
                        WHERE x.workspace_id=e.workspace_id AND x.project_id=e.project_id
                          AND x.evidence_id=e.id AND x.allocated_at < %s), 0)::bigint AS allocated_vnd,
-            e.id AS evidence_id, e.reference
+            e.id AS evidence_id, e.reference, e.verified_at
         FROM payment_evidence e
         WHERE e.workspace_id=%s AND e.project_id=%s AND e.paid_on BETWEEN %s AND %s
-        ORDER BY e.paid_on, e.id""", (cutoff, *project, start, end)).fetchall()
+          AND e.verified_at < %s
+        ORDER BY e.paid_on, e.id""",
+                      (cutoff, *project, start, end, verification_cutoff)).fetchall()
     items = []
     for row in rows:
         verified = int(row["amount_vnd"])
@@ -189,6 +195,7 @@ def _payments(db, project, start, end, cutoff):
                       "agreement_id": None, "contract_version": None,
                       "claim_revision": None,
                       "paid_on": row["paid_on"].isoformat(),
+                      "verified_at": row["verified_at"].isoformat(),
                       "reference": row["reference"], "source_count": 1,
                       "source_ids": [str(row["evidence_id"])]})
     return items
@@ -264,9 +271,10 @@ def _section(items, *, quantities=False, stage=None):
     return {"items": items, "totals": totals}
 
 
-def read(db, scope, *, date_from, date_to, session_hash=None):
+def read(db, scope, *, date_from, date_to, verified_through=None, session_hash=None):
     start, end = _period(date_from, date_to)
     cutoff = cutoff_at(end)
+    verification_cutoff, payment_scope = verification_scope(end, verified_through)
     project = (scope.workspace, scope.project)
     with db.transaction():
         role = _authorize(db, scope, session_hash=session_hash)
@@ -275,10 +283,12 @@ def read(db, scope, *, date_from, date_to, session_hash=None):
         quantities = _section(_quantities(db, project, start, end, cutoff), quantities=True)
         acceptance = _section(_acceptance(db, project, start, end), quantities=True)
         claims = _section(_claims(db, project, start, end, cutoff), stage="claims")
-        payments = _section(_payments(db, project, start, end, cutoff), stage="payments")
+        payments = _section(_payments(db, project, start, end, cutoff,
+                                      verification_cutoff), stage="payments")
         sections = {"quantities": quantities, "acceptance": acceptance,
                     "claims": claims, "payments": payments}
         return {"role": role, "project_name": project_name,
+                **payment_scope,
                 "workspace_id": str(scope.workspace), "project_id": str(scope.project),
                 "date_from": start.isoformat(), "date_to": end.isoformat(),
                 "period": {"from": start.isoformat(), "to": end.isoformat()},
@@ -298,7 +308,10 @@ def _scope_cells(result):
             "date_from": result.get("date_from") or "",
             "date_to": result.get("date_to") or "",
             "effective_at": result.get("effective_at") or result.get("as_of_cutoff") or "",
-            "export_version": result.get("export_version") or EXPORT_VERSION}
+            "export_version": result.get("export_version") or EXPORT_VERSION,
+            "payment_view": result.get("payment_view") or "",
+            "verified_through": result.get("verified_through") or "",
+            "verification_cutoff": result.get("verification_cutoff") or ""}
 
 
 def _item_cells(name, item, scope):
@@ -314,6 +327,8 @@ def _item_cells(name, item, scope):
         "amount_vnd": "" if item.get("amount_vnd") is None else str(item["amount_vnd"]),
         "source_count": str(item.get("source_count", "")),
         "source_ids": ";".join(item.get("source_ids") or []),
+        "paid_on": item.get("paid_on") or "",
+        "verified_at": item.get("verified_at") or "",
         "revision": "" if item.get("claim_revision") is None else str(item["claim_revision"]),
         "direction": item.get("direction") or "",
         "agreement_id": item.get("agreement_id") or "",
