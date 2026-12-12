@@ -38,11 +38,13 @@ ALTER TABLE payable_adjustments
         OR (status = 'approved' AND approved_by IS NOT NULL AND approved_at IS NOT NULL));
 
 -- The receipt namespace grows by the two adjustment steps; the historical
--- single-step 'adjust' action stays valid for rows already recorded.
+-- single-step 'adjust' action stays valid for rows already recorded. The
+-- 019 budget actions must stay in the rebuilt list.
 ALTER TABLE commercial_commands DROP CONSTRAINT commercial_commands_action_check;
 ALTER TABLE commercial_commands ADD CONSTRAINT commercial_commands_action_check
     CHECK (action IN ('create', 'submit', 'return', 'amend', 'approve', 'advance',
                       'settlement', 'recognize', 'evidence', 'allocate', 'adjust',
+                      'budget', 'revise_budget',
                       'propose_adjustment', 'approve_adjustment'));
 
 -- Allocation backstop from 018, corrected to count approved adjustments only.
