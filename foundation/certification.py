@@ -27,7 +27,6 @@ from uuid import UUID, uuid4
 
 from psycopg.types.json import Jsonb
 
-from .claims import _timestamp
 from .material_requests import MaterialError, _membership, _session, _short
 
 MAX_BODY = 64 * 1024
@@ -107,19 +106,13 @@ def _parse_remap(record):
 
 
 def _parse_certify(record):
-    fields = {"action", "key", "allocation_id", "allocation_version", "quantity",
-              "evidence", "note"}
-    # Optional explicit decided_at (A4-adjacent): reports date acceptance by
-    # it, so tests/imports may pin the business instant instead of the
-    # database clock; omitted keeps clock_timestamp() behavior.
-    if not isinstance(record, dict) or set(record) not in (fields, fields | {"decided_at"}):
-        raise MaterialError(400, "Invalid certificate fields")
+    _expect(record, {"action", "key", "allocation_id", "allocation_version", "quantity",
+                     "evidence", "note"}, "Invalid certificate fields")
     note = record["note"]
     return {"allocation_id": _uuid(record["allocation_id"]),
             "allocation_version": _version(record["allocation_version"], "Invalid allocation version"),
             "quantity": _quantity(record["quantity"], positive=True),
             "evidence": _evidence(record["evidence"]),
-            "decided_at": _timestamp(record.get("decided_at"), "Invalid certificate timestamp"),
             "note": None if note is None else _short(note, 1000)}
 
 
@@ -614,15 +607,14 @@ def _certify(db, scope, project, data, key, fingerprint):
     decided = db.execute("""INSERT INTO certification_certificates (workspace_id, project_id, id,
         allocation_id, allocation_version, measurement_id, measurement_version, agreement_id,
         line_id, contract_version, party_type, party_id, direction, uom, quantity, decision,
-        actor_id, decided_at, evidence, note, command_key, fingerprint)
-        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'accepted',%s,
-                COALESCE(%s::timestamptz, clock_timestamp()),%s,%s,%s,%s)
+        actor_id, evidence, note, command_key, fingerprint)
+        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'accepted',%s,%s,%s,%s,%s)
         RETURNING decided_at""",
                (*project, certificate, head["id"], head["version"], head["measurement_id"],
                 head["measurement_version"], head["agreement_id"], head["line_id"],
                 head["contract_version"], head["party_type"], head["party_id"], head["direction"],
-                head["uom"], str(data["quantity"]), scope.actor, data.get("decided_at"),
-                data["evidence"], data["note"], key, fingerprint)).fetchone()
+                head["uom"], str(data["quantity"]), scope.actor, data["evidence"], data["note"],
+                key, fingerprint)).fetchone()
     # Durable accepted-debit attribution: one immutable lot per certificate and one
     # active share pinned to the allocation identity that earned it. It is distinct
     # from the certificate's own immutable references and moves only through the

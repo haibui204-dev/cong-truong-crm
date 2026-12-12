@@ -182,17 +182,15 @@ class BudgetCashflowTests(LoopbackProcessFixture, BrowserFixture):
         self.assertEqual(201, status, submitted)
         approve = dict(action="approve", key=str(uuid4()), claim_id=claim_id,
                        revision=1, note="Đã duyệt")
-        if decided_at is not None:
-            approve["decided_at"] = decided_at
-        status, approved = self.http(setup["manager"], "POST", self.claims_path, approve)
+        with self.fixture.fixed_audit_default("claim_decisions", "decided_at", decided_at):
+            status, approved = self.http(setup["manager"], "POST", self.claims_path, approve)
         self.assertEqual(201, status, approved)
         return claim_id
 
     def recognize(self, manager, claim_id, *, recognized_at=None):
         payload = dict(action="recognize", key=str(uuid4()), claim_id=claim_id, revision=1)
-        if recognized_at is not None:
-            payload["recognized_at"] = recognized_at
-        status, payable = self.http(manager, "POST", self.payables_path, payload)
+        with self.fixture.fixed_audit_default("payables", "recognized_at", recognized_at):
+            status, payable = self.http(manager, "POST", self.payables_path, payload)
         self.assertEqual(201, status, payable)
         return payable
 
