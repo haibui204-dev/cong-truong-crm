@@ -39,12 +39,12 @@ QUANTITIES = r"/api/workspaces/([^/]+)/projects/([^/]+)/quantities(?:/(commands/
 PROGRESS = r"/api/workspaces/([^/]+)/projects/([^/]+)/progress"
 COUNTERPARTIES = r"/api/workspaces/([^/]+)/projects/([^/]+)/counterparties"
 AGREEMENTS = r"/api/workspaces/([^/]+)/projects/([^/]+)/agreements"
-ALLOWANCES = r"/api/workspaces/([^/]+)/projects/([^/]+)/allowances"
-PURCHASE_ORDERS = r"/api/workspaces/([^/]+)/projects/([^/]+)/purchase-orders"
+ALLOWANCES = r"/api/workspaces/([^/]+)/projects/([^/]+)/allowances(?:/(commands/[^/]+))?"
+PURCHASE_ORDERS = r"/api/workspaces/([^/]+)/projects/([^/]+)/purchase-orders(?:/(commands/[^/]+))?"
 STOCK_SITES = r"/api/workspaces/([^/]+)/projects/([^/]+)/stock-sites(?:/(commands/[^/]+))?"
 DELIVERIES = r"/api/workspaces/([^/]+)/projects/([^/]+)/deliveries(?:/(commands/[^/]+))?"
 STOCK = r"/api/workspaces/([^/]+)/projects/([^/]+)/stock(?:/(commands/[^/]+))?"
-ATTENDANCE = r"/api/workspaces/([^/]+)/projects/([^/]+)/attendance"
+ATTENDANCE = r"/api/workspaces/([^/]+)/projects/([^/]+)/attendance(?:/(commands/[^/]+))?"
 CERTIFICATIONS = r"/api/workspaces/([^/]+)/projects/([^/]+)/certifications(?:/(commands/[^/]+))?"
 CLAIMS = r"/api/workspaces/([^/]+)/projects/([^/]+)/claims(?:/(commands/[^/]+|[0-9a-fA-F-]{36}))?"
 ADVANCES = r"/api/workspaces/([^/]+)/projects/([^/]+)/advances"
@@ -887,6 +887,14 @@ class App:
 
     def supply_api(self, db, identity, method, match, query, record, view, session_hash=None):
         scope = Scope(uuid(match[1]), uuid(match[2]), identity["id"])
+        route = match[3]
+        if route and route.startswith("commands/"):
+            if record is not None or method != "GET":
+                raise MaterialError(400, "Unexpected supply path")
+            if query:
+                raise MaterialError(400, "Unexpected query")
+            return 200, supply.command_status(db, scope, route.split("/")[1],
+                                              session_hash=session_hash), []
         if record is not None:
             action = record.get("action")
             if view == "allowances" and action not in ("allowance", "revise_allowance"):
@@ -1187,6 +1195,14 @@ class App:
 
     def attendance_api(self, db, identity, method, match, query, record, session_hash=None):
         scope = Scope(uuid(match[1]), uuid(match[2]), identity["id"])
+        route = match[3]
+        if route and route.startswith("commands/"):
+            if record is not None or method != "GET":
+                raise MaterialError(400, "Unexpected attendance path")
+            if query:
+                raise MaterialError(400, "Unexpected query")
+            return 200, attendance.command_status(db, scope, route.split("/")[1],
+                                                  session_hash=session_hash), []
         if record is not None:
             action = record.get("action")
             if action not in ("record", "correct"):

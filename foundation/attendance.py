@@ -238,6 +238,15 @@ def change(db, scope, record, session_hash=None):
         raise MaterialError(409, "Attendance record changed; reload before retry") from error
 
 
+def command_status(db, scope, key, session_hash=None):
+    with db.transaction():
+        _authorize(db, scope, session_hash=session_hash)
+        receipt = _receipt(db, scope, identifier(key))
+        if receipt is None:
+            raise MaterialError(404, "Unknown attendance command")
+        return receipt["result"]
+
+
 def _window(start, end):
     first = _day(start, "start business date")
     last = _day(end, "end business date")

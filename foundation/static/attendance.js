@@ -4,7 +4,11 @@ const project=new URLSearchParams(location.search).get("project") || "";
 const base=/^\/api\/workspaces\/[0-9a-f-]{36}\/projects\/[0-9a-f-]{36}\/materials$/.test(project)
   ? project : null;
 const attendanceBase=base ? base.replace(/materials$/, "attendance") : null;
+const UUID=/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+const REJECTED_WRITE=[400,401,403,404,405,409,422];
+const PENDING_WRITE_NOTICE="Chưa xác nhận lệnh đã được ghi. Kiểm tra kết quả ghi hoặc gửi lại lệnh gốc trong thẻ này. Không tải lại trang hoặc tạo lệnh mới.";
 let accountId=null, busy=false, after=null, loadedRange=null, correcting=null;
+const pendingWrites=new Map();
 function notice(message="") { $("notice").textContent=message; $("notice").hidden=!message; }
 function el(tag,text) { const node=document.createElement(tag); if (text!==undefined) node.textContent=text; return node; }
 const vietnamDate=new Intl.DateTimeFormat("en-GB",{
@@ -15,16 +19,24 @@ async function api(url,method="GET",payload=null) {
   const options={cache:"no-store",signal:AbortSignal.timeout(9000),headers:{},method};
   if (accountId) options.headers["X-CRM-Account"]=accountId;
   if (payload!==null) { options.headers["Content-Type"]="application/json"; options.body=JSON.stringify(payload); }
-  const response=await fetch(url,options); let result={};
-  try { result=await response.json(); } catch (_) { /* keep the generic message */ }
-  if (!response.ok) throw Object.assign(new Error(result.message || "Không thực hiện được."),{status:response.status});
+  const response=await fetch(url,options); let result;
+  try { result=await response.json(); } catch (_) { /* handled below */ }
+  const failure=typeof result?.message==="string" && result.message;
+  if (!response.ok) throw Object.assign(new Error(failure || "Không thực hiện được."),{
+    status:response.status, definitive:Boolean(failure) && REJECTED_WRITE.includes(response.status)
+  });
+  // An unreadable successful response is never an empty success: the write
+  // may have committed, so it stays an unknown outcome for the caller.
+  if (!result || typeof result!=="object" || Array.isArray(result)) {
+    throw new Error("Phản hồi không hợp lệ. Vui lòng thử lại.");
+  }
   return result;
 }
 async function run(fn) {
   if (busy) return; busy=true; syncPaging(); notice();
   try { await fn(); } catch (error) {
     if ([401,403,404].includes(error.status)) { $("workspace").hidden=true; }
-    notice(error.message || "Không kết nối được. Vui lòng thử lại.");
+    notice((error.message || "Không kết nối được. Vui lòng thử lại.")+(pendingWrites.size ? " "+PENDING_WRITE_NOTICE : ""));
   } finally { busy=false; syncPaging(); }
 }
 function entryRow(item) {
@@ -38,6 +50,7 @@ function entryRow(item) {
   if (item.state==="active") {
     const correct=el("button","Sửa ngày công"); correct.type="button";
     correct.onclick=()=>{
+      if (pendingWrites.has("correct")) { notice(PENDING_WRITE_NOTICE); return; }
       correcting={item};
       $("correct-target").textContent=`${item.business_date} · ${item.crew} · ${item.member} (bản ${item.version})`;
       $("correct-role").value=item.role; $("correct-hours").value=item.hours; $("correct-reason").value="";
@@ -66,6 +79,9 @@ function syncPaging() {
   const more=$("more");
   more.hidden=!after;
   more.disabled=busy || hasUnappliedRange();
+  $("pending-panel").hidden=pendingWrites.size===0;
+  $("check-write").disabled=busy;
+  $("retry-write").disabled=busy;
 }
 async function load(append=false) {
   if (append && (!after || hasUnappliedRange())) return;
@@ -96,6 +112,7 @@ async function load(append=false) {
   if (!append) {
     loadedRange={from,to};
     $("loaded-range").textContent=`Đang xem: ${from} → ${to}`;
+    $("list-stale").hidden=true;
   }
 }
 function prefillDates() {
@@ -109,25 +126,134 @@ function prefillDates() {
   if (!$("range-to").value) $("range-to").value=today;
   if (!$("record-date").value) $("record-date").value=today;
 }
-$("reload").onclick=()=>run(()=>load(false));
-$("range-load").onclick=()=>run(()=>load(false));
+const validId=value=>typeof value==="string" && UUID.test(value);
+const sameId=(actual,expected)=>validId(actual) && typeof expected==="string"
+  && actual.toLowerCase()===expected.toLowerCase();
+// Align command text with the server's strip operation.
+const commandText=value=>value.replace(/^[\p{White_Space}\u001c-\u001f]+|[\p{White_Space}\u001c-\u001f]+$/gu,"");
+// Server hours are rendered with exactly two decimals.
+const hoursText=value=>{ const [whole,frac=""]=String(value).split("."); return whole+"."+(frac+"00").slice(0,2); };
+function matchesWrite(result,payload) {
+  if (!result || result.action!==payload.action) return false;
+  if (payload.action==="record") {
+    return validId(result.entry_id) && result.business_date===payload.business_date
+      && result.crew===payload.crew && result.member===payload.member && result.role===payload.role
+      && hoursText(result.hours)===hoursText(payload.hours) && result.version===1 && result.state==="active";
+  }
+  return validId(result.entry_id) && sameId(result.supersedes_id,payload.entry_id)
+    && result.version===payload.expected_version+1 && result.state==="active"
+    && result.role===payload.role && hoursText(result.hours)===hoursText(payload.hours)
+    && result.reason===payload.reason;
+}
+// One reusable pending-write helper for both attendance forms: the payload
+// and key are minted once and kept until a matching receipt is confirmed.
+const WRITES={
+  record:{url:attendanceBase,form:"record-form",success:"Đã ghi nhận ngày công.",
+    build:()=>({action:"record",business_date:$("record-date").value,crew:commandText($("record-crew").value),
+      member:commandText($("record-member").value),role:commandText($("record-role").value),
+      hours:$("record-hours").value})},
+  correct:{url:attendanceBase,form:"correct-form",success:"Đã ghi bản sửa ngày công.",
+    build:()=>{ if (!correcting) throw new Error("Hãy chọn ngày công cần sửa.");
+      return {action:"correct",entry_id:correcting.item.entry_id,expected_version:correcting.item.version,
+        role:commandText($("correct-role").value),hours:$("correct-hours").value,
+        reason:commandText($("correct-reason").value)}; }}
+};
+function finishWrite(slot,pending) {
+  pendingWrites.delete(slot); syncPaging();
+  const spec=WRITES[slot];
+  // Only clear the record form when it still holds the confirmed payload;
+  // edits made while the outcome was unknown belong to the user.
+  let unchanged=false;
+  try { unchanged=JSON.stringify(spec.build())===pending.fingerprint; } catch (_) {}
+  if (slot==="record" && unchanged) { $(spec.form).reset(); prefillDates(); }
+  if (slot==="correct") { correcting=null; $("correct-form").hidden=true; }
+  return spec.success;
+}
+async function refreshAfterWrite(message) {
+  try {
+    await load(false);
+    notice(message);
+  } catch (error) {
+    // The write itself is confirmed; only the refresh failed. This is a
+    // saved outcome, distinct from an unknown pending outcome.
+    if ([401,403,404].includes(error.status)) $("workspace").hidden=true;
+    $("list-stale").hidden=false;
+    notice(message+" Chưa tải lại được dữ liệu. Bấm Tải bản mới nhất, không ghi lại lệnh đã xác nhận.");
+  }
+}
+async function sendWrite(slot,pending,retrying) {
+  try {
+    // Use the original command, not form fields that may have changed since.
+    const result=await api(pending.url,"POST",{...pending.payload,key:pending.key});
+    if (!matchesWrite(result,pending.payload)) throw new Error("Phản hồi ghi không hợp lệ.");
+  } catch (error) {
+    // A subsequent rejection does not resolve an earlier lost response. In
+    // particular, the server can reject authorization before checking any
+    // existing command receipt.
+    if (!retrying && error.definitive) {
+      pendingWrites.delete(slot); syncPaging();
+      if ([401,403,404].includes(error.status)) $("workspace").hidden=true;
+      notice(error.message);
+      return;
+    }
+    if ([401,403].includes(error.status)) $("workspace").hidden=true;
+    notice(([401,403].includes(error.status) ? "Khôi phục quyền rồi tiếp tục trong thẻ này. " : "")+PENDING_WRITE_NOTICE);
+    return;
+  }
+  const message=finishWrite(slot,pending);
+  await refreshAfterWrite(message+(pendingWrites.size ? " "+PENDING_WRITE_NOTICE : ""));
+}
+async function saveWrite(slot) {
+  const payload=WRITES[slot].build();
+  const fingerprint=JSON.stringify(payload);
+  const prior=pendingWrites.get(slot);
+  if (prior && prior.fingerprint!==fingerprint) {
+    notice(PENDING_WRITE_NOTICE);
+    return;
+  }
+  const pending=prior || {key:crypto.randomUUID(),fingerprint,payload,url:WRITES[slot].url};
+  pendingWrites.set(slot,pending); syncPaging();
+  await sendWrite(slot,pending,Boolean(prior));
+}
+async function retryWrites() {
+  await run(async()=>{
+    for (const [slot,pending] of [...pendingWrites]) await sendWrite(slot,pending,true);
+  });
+}
+async function checkWrites() {
+  await run(async()=>{
+    const confirmed=[];
+    for (const [slot,pending] of [...pendingWrites]) {
+      try {
+        // Scoped by workspace, project, account, and the original key. A
+        // missing receipt can race an in-flight POST, so only a matching
+        // positive result resolves the pending write.
+        const result=await api(`${pending.url}/commands/${encodeURIComponent(pending.key)}`);
+        if (matchesWrite(result,pending.payload)) confirmed.push(finishWrite(slot,pending));
+      } catch (error) {
+        if ([401,403].includes(error.status)) $("workspace").hidden=true;
+      }
+    }
+    const remaining=pendingWrites.size ? PENDING_WRITE_NOTICE : "";
+    if (confirmed.length) await refreshAfterWrite([...confirmed,remaining].filter(Boolean).join(" "));
+    else notice(remaining);
+  });
+}
+$("reload").onclick=()=>run(async()=>{ await load(false); if (pendingWrites.size) notice(PENDING_WRITE_NOTICE); });
+$("range-load").onclick=()=>run(async()=>{ await load(false); if (pendingWrites.size) notice(PENDING_WRITE_NOTICE); });
+$("check-write").onclick=()=>checkWrites();
+$("retry-write").onclick=()=>retryWrites();
 $("more").onclick=()=>run(()=>load(true));
 $("range-from").oninput=$("range-to").oninput=syncPaging;
-$("correct-dismiss").onclick=()=>{ correcting=null; $("correct-form").hidden=true; };
-$("record-form").onsubmit=event=>run(async()=>{
-  event.preventDefault();
-  await api(attendanceBase,"POST",{action:"record",key:crypto.randomUUID(),
-    business_date:$("record-date").value,crew:$("record-crew").value,
-    member:$("record-member").value,role:$("record-role").value,hours:$("record-hours").value});
-  event.target.reset(); prefillDates(); await load(false);
-});
+$("correct-dismiss").onclick=()=>{
+  if (pendingWrites.has("correct")) { notice(PENDING_WRITE_NOTICE); return; }
+  correcting=null; $("correct-form").hidden=true;
+};
+$("record-form").onsubmit=event=>run(async()=>{ event.preventDefault(); await saveWrite("record"); });
 $("correct-form").onsubmit=event=>run(async()=>{
   event.preventDefault();
   if (!correcting) return;
-  await api(attendanceBase,"POST",{action:"correct",key:crypto.randomUUID(),
-    entry_id:correcting.item.entry_id,expected_version:correcting.item.version,
-    role:$("correct-role").value,hours:$("correct-hours").value,reason:$("correct-reason").value});
-  correcting=null; $("correct-form").hidden=true; await load(false);
+  await saveWrite("correct");
 });
 async function start() {
   if (!base) throw new Error("Hãy chọn dự án tại màn hình đề xuất mua vật tư.");

@@ -357,6 +357,15 @@ def change(db, scope, record, session_hash=None):
         raise MaterialError(409, "Supply record changed; reload before retry") from error
 
 
+def command_status(db, scope, key, session_hash=None):
+    with db.transaction():
+        _authorize(db, scope, session_hash=session_hash)
+        receipt = _receipt(db, scope, _uuid(key))
+        if receipt is None:
+            raise MaterialError(404, "Unknown supply command")
+        return receipt["result"]
+
+
 def _allowance_rows(db, project, limit, after):
     rows = db.execute("""
         SELECT a.id AS allowance_id, v.version, v.supersedes_version, v.boq_version,
