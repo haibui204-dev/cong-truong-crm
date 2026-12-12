@@ -107,6 +107,22 @@ class CertificationTests(LoopbackProcessFixture, BrowserFixture):
         return {"workspace": self.author["workspace"], "project": self.author["project"],
                 "account": account, "login": login, "password": password}
 
+    def allocator_manager(self):
+        """Cached allocator caller: distinct from releaser and certifier (OD-5)."""
+        if getattr(self, "_allocator", None) is None:
+            info = self.second_manager("manager-allocator")
+            self._allocator = self.user(info)
+            self._allocator_account = info["account"]
+        return self._allocator
+
+    def certifier_manager(self):
+        """Cached certifier caller: distinct from releaser and allocator (OD-5)."""
+        if getattr(self, "_certifier", None) is None:
+            info = self.second_manager("manager-certifier")
+            self._certifier = self.user(info)
+            self._certifier_account = info["account"]
+        return self._certifier
+
     def record_payload(self, day, revision, quantity, unit="m3", evidence=None):
         return dict(action="record", key=str(uuid4()), diary_date=day, diary_revision=revision,
                     quantity=quantity, unit=unit, crew="Tổ móng A", location="Trục A",
@@ -179,11 +195,12 @@ class CertificationTests(LoopbackProcessFixture, BrowserFixture):
             party_id, agreement_id, line_id = self.counterparty(
                 manager, role, f"Đối tác {party_type} {index}", code=f"C{index + 1}",
                 kind=kind, boq_version=boq_version, item_id=item_id)
-            status, allocation = self.allocate(manager, measurement, party_type, party_id,
+            status, allocation = self.allocate(self.allocator_manager(), measurement, party_type, party_id,
                                                agreement_id, line_id, quantity)
             self.assertEqual(201, status, allocation)
             if party_type == parties[0]:
-                status, certificate = self.certify(manager, allocation["allocation_id"], 1,
+                status, certificate = self.certify(self.certifier_manager(),
+                                                   allocation["allocation_id"], 1,
                                                   certified)
                 self.assertEqual(201, status, certificate)
             setup[party_type] = dict(party_id=party_id, agreement_id=agreement_id,
@@ -271,13 +288,13 @@ class CertificationTests(LoopbackProcessFixture, BrowserFixture):
         # Same-key replay returns the original receipt and leaves one certificate;
         # a changed payload under the same key is a 409 without a second decision.
         payload = self.certify_payload(owner["allocation"]["allocation_id"], 1, "1.000")
-        status, replay = self.http(manager, "POST", self.certifications_path, payload)
+        status, replay = self.http(self.certifier_manager(), "POST", self.certifications_path, payload)
         self.assertEqual(201, status, replay)
         self.assertEqual("1.000", replay["quantity"])
-        status, again = self.http(manager, "POST", self.certifications_path, payload)
+        status, again = self.http(self.certifier_manager(), "POST", self.certifications_path, payload)
         self.assertEqual(201, status, again)
         self.assertEqual(replay["certificate_id"], again["certificate_id"])
-        status, changed = self.http(manager, "POST", self.certifications_path,
+        status, changed = self.http(self.certifier_manager(), "POST", self.certifications_path,
                                     {**payload, "quantity": "2.000"})
         self.assertEqual(409, status, changed)
         self.assertEqual(2, self.fixture.owner.execute(
@@ -431,10 +448,10 @@ class CertificationTests(LoopbackProcessFixture, BrowserFixture):
 
         # Cross-party / cross-kind allocation is refused: the agreement owner is
         # the client, so it cannot back a subcontract basis and vice versa.
-        status, denied = self.allocate(manager, measurement, "subcontract", owner["party_id"],
+        status, denied = self.allocate(self.allocator_manager(), measurement, "subcontract", owner["party_id"],
                                        owner["agreement_id"], owner["line_id"], "1.000")
         self.assertEqual(409, status, denied)
-        status, denied = self.allocate(manager, measurement, "owner", subcontract["party_id"],
+        status, denied = self.allocate(self.allocator_manager(), measurement, "owner", subcontract["party_id"],
                                        subcontract["agreement_id"], subcontract["line_id"], "1.000")
         self.assertEqual(409, status, denied)
         # A unit cannot be combined either: an agreement line pinned to m2 is
@@ -473,7 +490,8 @@ class CertificationTests(LoopbackProcessFixture, BrowserFixture):
         locker.execute("BEGIN")
         locker.execute("""SELECT pg_advisory_xact_lock(hashtextextended(
             current_schema() || '/certification/' || %s, 4713))""", (token,))
-        scope = Scope(self.author["workspace"], self.author["project"], self.manager["account"])
+        self.allocator_manager()
+        scope = Scope(self.author["workspace"], self.author["project"], self._allocator_account)
         scope_b = Scope(self.author["workspace"], self.author["project"], manager_b["account"])
         payloads = {"allocate": self.allocate_payload(measurement, "owner", party_id, agreement_id,
                                                       line_id, "32.000"),
@@ -546,16 +564,16 @@ class CertificationTests(LoopbackProcessFixture, BrowserFixture):
         agreement_b, line_b = self.agreement_line(
             manager, party_id, code="ENT-B", kind="owner", boq_version=boq_version,
             item_id=item_id)
-        status, link_a = self.allocate(manager, measurement, "owner", party_id,
+        status, link_a = self.allocate(self.allocator_manager(), measurement, "owner", party_id,
                                        agreement_a, line_a, "1.000")
         self.assertEqual(201, status, link_a)
-        status, link_b = self.allocate(manager, measurement, "owner", party_id,
+        status, link_b = self.allocate(self.allocator_manager(), measurement, "owner", party_id,
                                        agreement_b, line_b, "31.000")
         self.assertEqual(201, status, link_b)
         status, first = self.certify(manager, link_a["allocation_id"], 1, "0.100")
         self.assertEqual(201, status, first)
         # Carry the 0.100 debit onto a retired version of link A.
-        status, remapped = self.remap(manager, link_a["allocation_id"], 1, "1.000")
+        status, remapped = self.remap(self.allocator_manager(), link_a["allocation_id"], 1, "1.000")
         self.assertEqual(201, status, remapped)
         status, denied = self.certify(manager, link_a["allocation_id"],
                                       remapped["allocation_version"], "2.000")
@@ -584,10 +602,10 @@ class CertificationTests(LoopbackProcessFixture, BrowserFixture):
         agreement_b, line_b = self.agreement_line(
             manager, party_id, code="STL-B", kind="owner", boq_version=boq_version,
             item_id=item_id)
-        status, link_a = self.allocate(manager, measurement, "owner", party_id,
+        status, link_a = self.allocate(self.allocator_manager(), measurement, "owner", party_id,
                                        agreement_a, line_a, "10.000")
         self.assertEqual(201, status, link_a)
-        status, link_b = self.allocate(manager, measurement, "owner", party_id,
+        status, link_b = self.allocate(self.allocator_manager(), measurement, "owner", party_id,
                                        agreement_b, line_b, "10.000")
         self.assertEqual(201, status, link_b)
         status, certificate = self.certify(manager, link_a["allocation_id"], 1, "5.000")
@@ -776,9 +794,9 @@ class CertificationTests(LoopbackProcessFixture, BrowserFixture):
         party, agreement, line = self.counterparty(
             manager, "client", "Chủ đầu tư M1", code="M1-OWN", kind="owner",
             boq_version=boq1, item_id=item1, quantity="4.000")
-        status, allocation = self.allocate(manager, m1, "owner", party, agreement, line, "4.000")
+        status, allocation = self.allocate(self.allocator_manager(), m1, "owner", party, agreement, line, "4.000")
         self.assertEqual(201, status, allocation)
-        status, certificate = self.certify(manager, allocation["allocation_id"], 1, "4.000")
+        status, certificate = self.certify(self.certifier_manager(), allocation["allocation_id"], 1, "4.000")
         self.assertEqual(201, status, certificate)
         certificate_before = self.fixture.owner.execute(
             "SELECT * FROM certification_certificates").fetchone()
@@ -849,10 +867,10 @@ class CertificationTests(LoopbackProcessFixture, BrowserFixture):
         party, agreement, line = self.counterparty(
             manager, "client", "Chủ đầu tư 32/25/20", code="HOLD", kind="owner",
             boq_version=boq_version, item_id=item_id)
-        status, allocation = self.allocate(manager, measurement, "owner", party,
+        status, allocation = self.allocate(self.allocator_manager(), measurement, "owner", party,
                                            agreement, line, "25.000")
         self.assertEqual(201, status, allocation)
-        status, certificate = self.certify(manager, allocation["allocation_id"], 1, "20.000")
+        status, certificate = self.certify(self.certifier_manager(), allocation["allocation_id"], 1, "20.000")
         self.assertEqual(201, status, certificate)
         manager_b = self.user(self.second_manager())
         status, correction = self.correct(manager, measurement, 1, "29.000")
@@ -947,9 +965,9 @@ class CertificationTests(LoopbackProcessFixture, BrowserFixture):
         party, agreement, line = self.counterparty(
             manager, "client", "Chủ đầu tư M1 lỗi", code="NEG-M1", kind="owner",
             boq_version=boq1, item_id=item1, quantity="4.000")
-        status, allocation = self.allocate(manager, m1, "owner", party, agreement, line, "4.000")
+        status, allocation = self.allocate(self.allocator_manager(), m1, "owner", party, agreement, line, "4.000")
         self.assertEqual(201, status, allocation)
-        status, certificate = self.certify(manager, allocation["allocation_id"], 1, "4.000")
+        status, certificate = self.certify(self.certifier_manager(), allocation["allocation_id"], 1, "4.000")
         self.assertEqual(201, status, certificate)
         manager, member, m2 = self.successor_work("3.000")
         status, replaced = self.http(manager, "POST", self.certifications_path,
@@ -975,13 +993,13 @@ class CertificationTests(LoopbackProcessFixture, BrowserFixture):
         other, other_agreement, other_line = self.counterparty(
             manager, "subcontractor", "Nhà thầu khác", code="NEG-SUB", kind="subcontract",
             boq_version=boq1, item_id=item1, quantity="3.000")
-        status, refused = self.http(manager, "POST", self.certifications_path,
+        status, refused = self.http(self.allocator_manager(), "POST", self.certifications_path,
                                     self.cross_payload(allocation["allocation_id"], 1, m2,
                                                        other_agreement, other_line, "3.000"))
         self.assertEqual(409, status, refused)
         # A partial explicit assignment leaves the rest as a held debit share and
         # blocks new certification until QS resolves it.
-        status, crossed = self.http(manager, "POST", self.certifications_path,
+        status, crossed = self.http(self.allocator_manager(), "POST", self.certifications_path,
                                     self.cross_payload(allocation["allocation_id"], 1, m2,
                                                        agreement, line, "3.000", debit="2.000"))
         self.assertEqual(201, status, crossed)
@@ -1006,7 +1024,8 @@ class CertificationTests(LoopbackProcessFixture, BrowserFixture):
                                        [("20.000", "18.000"), ("12.000", "12.000")])
                     for _ in range(2)]
         connections = [self.fixture.runtime(), self.fixture.runtime()]
-        scope = Scope(self.author["workspace"], self.author["project"], self.manager["account"])
+        self.allocator_manager()
+        scope = Scope(self.author["workspace"], self.author["project"], self._allocator_account)
 
         def draw(connection, payload):
             barrier.wait()
@@ -1026,6 +1045,85 @@ class CertificationTests(LoopbackProcessFixture, BrowserFixture):
         result, row = self.basis(member, measurement)
         self.assertEqual(("32.000", "30.000"), (row["active_allocated"],
                                                 row["accepted_certified"]))
+
+    # --- OD-5: release / allocation / certification separation -----------
+    def test_od5_release_allocation_certification_separation(self):
+        manager, member, measurement, boq_version, item_id = self.released_measurement("32.000")
+        allocator, certifier = self.allocator_manager(), self.certifier_manager()
+        party_id, agreement_id, line_id = self.counterparty(
+            manager, "client", "Chủ đầu tư OD-5", code="OD5", kind="owner",
+            boq_version=boq_version, item_id=item_id)
+        allocations = lambda: self.fixture.owner.execute(
+            "SELECT count(*) AS n FROM certification_allocations").fetchone()["n"]
+        commands = lambda action: self.fixture.owner.execute(
+            "SELECT count(*) AS n FROM certification_commands WHERE action=%s",
+            (action,)).fetchone()["n"]
+
+        # The releaser of v1 (primary manager) cannot allocate v1: 403, and
+        # no allocation row, basis row or receipt is left behind.
+        status, denied = self.allocate(manager, measurement, "owner", party_id,
+                                       agreement_id, line_id, "32.000")
+        self.assertEqual(403, status, denied)
+        self.assertEqual((0, 0), (allocations(), commands("allocate")))
+        status, result = self.read(member, measurement)
+        self.assertEqual([], result["basis"])
+
+        payload = self.allocate_payload(measurement, "owner", party_id, agreement_id,
+                                        line_id, "32.000")
+        status, allocation = self.http(allocator, "POST", self.certifications_path, payload)
+        self.assertEqual(201, status, allocation)
+        status, again = self.http(allocator, "POST", self.certifications_path, payload)
+        self.assertEqual(allocation["allocation_id"], again["allocation_id"])
+        self.assertEqual(1, allocations())
+
+        # The allocator cannot certify their own allocation; a distinct
+        # certifier can, and an exact retry returns the same certificate.
+        cert_payload = self.certify_payload(allocation["allocation_id"], 1, "10.000")
+        status, denied = self.http(allocator, "POST", self.certifications_path, cert_payload)
+        self.assertEqual(403, status, denied)
+        self.assertEqual((0, 0), (self.fixture.owner.execute(
+            "SELECT count(*) AS n FROM certification_certificates").fetchone()["n"],
+            commands("certify")))
+        status, certificate = self.http(certifier, "POST", self.certifications_path, cert_payload)
+        self.assertEqual(201, status, certificate)
+        status, again = self.http(certifier, "POST", self.certifications_path, cert_payload)
+        self.assertEqual(certificate["certificate_id"], again["certificate_id"])
+        self.assertEqual(1, self.fixture.owner.execute(
+            "SELECT count(*) AS n FROM certification_certificates").fetchone()["n"])
+
+        # Correction written by the primary manager, released by manager_b:
+        # manager_b (releaser of v2) cannot remap into v2, the allocator can,
+        # and the allocator still cannot certify the remapped allocation.
+        manager_b = self.user(self.second_manager("manager-od5"))
+        status, correction = self.correct(manager, measurement, 1, "29.000")
+        self.assertEqual(201, status, correction)
+        status, released = self.http(manager_b, "POST", self.quantities_path,
+                                     self.release_payload(measurement, 2))
+        self.assertEqual(201, status, released)
+        status, denied = self.remap(manager_b, allocation["allocation_id"], 1, "29.000")
+        self.assertEqual(403, status, denied)
+        self.assertEqual((1, 0), (allocations(), commands("remap")))
+        status, remapped = self.remap(allocator, allocation["allocation_id"], 1, "29.000")
+        self.assertEqual(201, status, remapped)
+        status, denied = self.certify(allocator, allocation["allocation_id"], 2, "5.000")
+        self.assertEqual(403, status, denied)
+        status, second = self.certify(certifier, allocation["allocation_id"], 2, "5.000")
+        self.assertEqual(201, status, second)
+
+        # Split successors pin v2: their creator (allocator) cannot certify a
+        # share, and the v2 releaser cannot create the split at all.
+        split = self.split_payload(allocation["allocation_id"], 2,
+                                   [("20.000", "10.000"), ("9.000", "5.000")])
+        status, denied = self.http(manager_b, "POST", self.certifications_path, split)
+        self.assertEqual(403, status, denied)
+        self.assertEqual(2, allocations())
+        status, split_result = self.http(allocator, "POST", self.certifications_path, split)
+        self.assertEqual(201, status, split_result)
+        share = split_result["shares"][0]["allocation_id"]
+        status, denied = self.certify(allocator, share, 1, "1.000")
+        self.assertEqual(403, status, denied)
+        status, third = self.certify(certifier, share, 1, "1.000")
+        self.assertEqual(201, status, third)
 
     # --- schema backstops ------------------------------------------------
     def test_schema_refuses_certificate_rewrite_and_non_manager_write(self):

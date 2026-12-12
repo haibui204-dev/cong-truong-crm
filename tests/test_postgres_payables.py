@@ -11,11 +11,13 @@ a further 1 VND with no over-allocation, negative balance or rounding drift.
 """
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from secrets import token_bytes, token_urlsafe
 from threading import Barrier
 from urllib.request import urlopen
 from uuid import uuid4
 
 from foundation import payables
+from foundation.browser_app import password_verifier
 from foundation.material_requests import MaterialError, Scope
 from test_postgres_browser_app import BrowserFixture
 from test_postgres_processes import LoopbackProcessFixture
@@ -130,19 +132,40 @@ class PayablesTests(LoopbackProcessFixture, BrowserFixture):
         self.assertEqual(201, status, agreement)
         return party["counterparty_id"], agreement["agreement_id"], agreement["lines"][0]["line_id"]
 
+    def qs_callers(self):
+        """Distinct allocator/certifier managers (OD-5: releaser != allocator != certifier)."""
+        callers = []
+        for login in ("manager-allocator", "manager-certifier"):
+            account, password, salt = uuid4(), token_urlsafe(18), token_bytes(16)
+            login = f"{login}-{uuid4().hex[:8]}"
+            with self.fixture.owner.transaction():
+                self.fixture.owner.execute("INSERT INTO accounts VALUES (%s)", (account,))
+                self.fixture.owner.execute(
+                    "INSERT INTO project_members VALUES (%s,%s,%s,'manager')",
+                    (self.author["workspace"], self.author["project"], account))
+                self.fixture.owner.execute(
+                    """INSERT INTO sandbox_credentials
+                       (account_id,login,display_name,salt,verifier) VALUES (%s,%s,%s,%s,%s)""",
+                    (account, login, "Quản lý QS", salt, password_verifier(password, salt)))
+            callers.append(self.user(
+                {"workspace": self.author["workspace"], "project": self.author["project"],
+                 "account": account, "login": login, "password": password}))
+        return callers
+
     def setup_basis(self, quantity="32.000", certified="30.000"):
         manager, member, measurement, boq_version, item_id = self.released_measurement(quantity)
         party_id, agreement_id, line_id = self.counterparty(
             manager, "client", "Chủ đầu tư A", code="C1", kind="owner",
             boq_version=boq_version, item_id=item_id)
+        allocator, certifier = self.qs_callers()
         status, allocation = self.http(
-            manager, "POST", self.certifications_path, dict(
+            allocator, "POST", self.certifications_path, dict(
                 action="allocate", key=str(uuid4()), measurement_id=measurement,
                 party_type="owner", party_id=party_id, agreement_id=agreement_id,
                 line_id=line_id, quantity=quantity, note=None))
         self.assertEqual(201, status, allocation)
         status, certificate = self.http(
-            manager, "POST", self.certifications_path, dict(
+            certifier, "POST", self.certifications_path, dict(
                 action="certify", key=str(uuid4()), allocation_id=allocation["allocation_id"],
                 allocation_version=1, quantity=certified,
                 evidence=["biên bản nghiệm thu"], note=None))
