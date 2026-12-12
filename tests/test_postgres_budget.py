@@ -18,12 +18,14 @@ service's own runtime connections. The executed card fixture is:
 """
 from datetime import timedelta
 from pathlib import Path
+from secrets import token_bytes, token_urlsafe
 from urllib.request import urlopen
 from uuid import uuid4
 
 from psycopg import errors
 
 from foundation import budget as budget_module
+from foundation.browser_app import password_verifier
 from foundation import cashflow as cashflow_module
 from foundation.material_requests import MaterialError, Scope
 from test_postgres_browser_app import BrowserFixture
@@ -250,12 +252,37 @@ class BudgetCashflowTests(LoopbackProcessFixture, BrowserFixture):
     def count(self, table):
         return self.fixture.owner.execute(f"SELECT count(*) AS n FROM {table}").fetchone()["n"]
 
+    def extra_manager(self, login, display_name):
+        """A second eligible manager account (OD-4 distinct-actor fixtures)."""
+        account, password, salt = uuid4(), token_urlsafe(18), token_bytes(16)
+        login = f"{login}-{uuid4().hex[:8]}"
+        with self.fixture.owner.transaction():
+            self.fixture.owner.execute("INSERT INTO accounts VALUES (%s)", (account,))
+            self.fixture.owner.execute(
+                "INSERT INTO project_members VALUES (%s,%s,%s,'manager')",
+                (self.author["workspace"], self.author["project"], account))
+            self.fixture.owner.execute(
+                """INSERT INTO sandbox_credentials
+                   (account_id,login,display_name,salt,verifier) VALUES (%s,%s,%s,%s,%s)""",
+                (account, login, display_name, salt, password_verifier(password, salt)))
+        account_row = {"workspace": self.author["workspace"],
+                       "project": self.author["project"], "account": account,
+                       "login": login, "password": password}
+        return account_row, self.user(account_row)
+
     def finance_fixture(self):
         """100,000,000 budget; 30,000,000 recognized + 25,000,000 committed."""
         setup = self.certified_basis()
         manager = setup["manager"]
         claim_id = self.approved_claim(setup, 30_000_000)
         payable = self.recognize(manager, claim_id)
+        # OD-4: allocations of this payable's evidence need an allocator who
+        # is neither its recognizer (manager) nor its verifier, so the shared
+        # fixture carries a distinct allocator account/client for callers
+        # (recovery/keyset) that allocate.
+        allocator_account, allocator = self.extra_manager(
+            "allocator", "Người phân bổ")
+        setup.update(allocator=allocator, allocator_account=allocator_account)
         supplier_id = self.supplier(manager, "Nhà cung cấp B")
         order = self.issued_order(manager, supplier_id, setup["boq_version"],
                                   setup["item_id"])

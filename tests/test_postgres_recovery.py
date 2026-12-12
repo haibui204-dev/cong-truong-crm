@@ -151,7 +151,7 @@ class RecoveryTests(unittest.TestCase):
         source.migrate()
         source_ledger = ledger(source)
         source_indexes = indexes(source)
-        self.assertEqual(before, source_ledger[:-1])
+        self.assertEqual(before, source_ledger[:-2])
         self.assertEqual(rows, snapshot(source))
         target = self.fixture_for(target_dsn)
         target.schema = source.schema
@@ -170,7 +170,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(source_ledger, ledger(target))
         self.assertEqual(source_indexes, indexes(target))
         self.assertEqual(rows, snapshot(target))
-        target.migrate()  # Exact 001–021 restore remains a no-op.
+        target.migrate()  # Exact 001–022 restore remains a no-op.
         self.assertEqual(source_ledger, ledger(target))
         self.assertEqual(rows, snapshot(target))
         # Reconfigure the new runtime role and invalidate archived sessions before serving.
@@ -306,7 +306,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual((1, 2, 4), tuple(len(rows) for rows in dossiers_before.values()))
         before = historical_snapshot(source.owner, include_dossiers=True)
         migration_records = source.owner.execute("SELECT * FROM schema_migrations ORDER BY name").fetchall()
-        self.assertEqual(21, len(migration_records))
+        self.assertEqual(22, len(migration_records))
         self.assertEqual(["001_material_requests.sql", "002_browser_sessions.sql",
                           "003_runtime_membership_lock.sql", "004_project_tasks.sql",
                           "005_task_noop_receipts.sql", "006_technical_dossiers.sql",
@@ -316,7 +316,8 @@ class RecoveryTests(unittest.TestCase):
                           "013_allowances_purchases.sql", "014_deliveries_stock.sql",
                           "015_site_attendance.sql", "016_certification.sql",
                           "017_claims_advances.sql", "018_payables.sql",
-                          "019_budget_cashflow.sql", "020_successor_debit.sql", "021_claim_list_indexes.sql"],
+                          "019_budget_cashflow.sql", "020_successor_debit.sql",
+                          "021_claim_list_indexes.sql", "022_payable_adjustment_approval.sql"],
                          [row["name"] for row in migration_records])
         self.assertEqual([415_670_181, 415_670_183],
                          [row["estimate_vnd"] for row in before["material_revisions"]])

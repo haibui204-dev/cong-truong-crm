@@ -1,4 +1,5 @@
 """Prove the claims indexes append to the exact, populated owner successor-debit schema."""
+from contextlib import contextmanager
 from pathlib import Path
 from shutil import copy
 from tempfile import TemporaryDirectory
@@ -7,6 +8,7 @@ from unittest.mock import patch
 from urllib.parse import urlencode
 from uuid import uuid4
 
+from foundation import runtime_roles
 from foundation.migrate import MIGRATIONS, apply
 from postgres_fixture import PostgresFixture
 import test_postgres_budget as budget_fixtures
@@ -16,7 +18,27 @@ PAYABLES = "018_payables.sql"
 BUDGET = "019_budget_cashflow.sql"
 SUCCESSION = "020_successor_debit.sql"
 PAGINATION = "021_claim_list_indexes.sql"
+APPROVAL = "022_payable_adjustment_approval.sql"
 INDEXES = ("payment_claims_party_created", "payment_claims_project_created")
+PRE_022_PAYABLE_ADJUSTMENTS = ("workspace_id", "project_id", "id", "payable_id",
+                                 "delta_vnd", "reason", "actor_id", "adjusted_at")
+
+
+@contextmanager
+def pre_022_runtime_columns():
+    """Let runtime validation describe a pre-022 schema during population.
+
+    The current runtime contract expects the 022 adjustment columns; a schema
+    populated through 020/021 has none of them yet. Population code runs
+    against that older shape, then the real migrate() applies 021/022 and
+    fixture.configure() re-grants under the current contract.
+    """
+    original = runtime_roles.EXPECTED_COLUMNS["payable_adjustments"]
+    runtime_roles.EXPECTED_COLUMNS["payable_adjustments"] = PRE_022_PAYABLE_ADJUSTMENTS
+    try:
+        yield
+    finally:
+        runtime_roles.EXPECTED_COLUMNS["payable_adjustments"] = original
 
 
 def ledger(fixture):
@@ -58,48 +80,53 @@ def populated_020(test):
     directory = through_020(test)
     case = budget_fixtures.BudgetCashflowTests()
     test.addCleanup(case.doCleanups)
-    # Exact owner filenames/bytes, not a 021 schema with indexes removed.
-    with patch("foundation.seed_browser.apply", side_effect=lambda db: apply(db, directory)):
-        case.setUp()
-    fixture = case.fixture
-    before = ledger(fixture)
-    test.assertEqual(20, len(before))
-    test.assertEqual([PAYABLES,BUDGET,SUCCESSION], [r["name"] for r in before[-3:]])
-    test.assertEqual([], indexes(fixture))
-    setup = case.finance_fixture()
-    caller = setup["manager"]
-    start, end = (d.isoformat() for d in case.period_of_fixture(setup))
-    evidence = case.evidence(caller, setup["party_id"], 10_000_000, "SYNTHETIC-KEYSET-20", start)
-    payable_id = setup["payable"]["payable_id"]
-    allocation = dict(action="allocate", key=str(uuid4()), evidence_id=evidence["evidence_id"],
-                      allocations=[dict(payable_id=payable_id, amount_vnd=10_000_000)])
-    status, receipt = case.http(caller, "POST", case.payables_path, allocation)
-    test.assertEqual(201, status, receipt)
-    for _ in range(53):
-        status, draft = case.http(caller, "POST", case.claims_path, dict(
-            action="create", key=str(uuid4()), party_type="owner", party_id=setup["party_id"],
-            amount_vnd=1, certificates=[dict(certificate_id=setup["certificate_id"],
-                                            amount_vnd=1)], note=None))
-        test.assertEqual(201, status, draft)
-    paths = (case.payables_path + "/" + payable_id, case.budget_path,
-             case.cashflow_path + "?" + urlencode({"from":start,"to":end}))
-    projections = [case.http(caller, "GET", url) for url in paths]
-    test.assertEqual([200,200,200], [s for s,_ in projections])
-    payable, budget, cashflow = (value for _,value in projections)
-    test.assertEqual(20_000_000, payable["remaining_vnd"])
-    # Preserve the owner's current report semantics, not business approval of those semantics.
-    # A3 (PR #59): actual_vnd is now recognized cost only (30m), variance is
-    # budget - recognized (70m); the 25m issued PO is commitments/exposure,
-    # no longer conflated into actuals.
-    test.assertEqual((100_000_000,30_000_000,70_000_000), tuple(
-        budget["totals"][k] for k in ("budget_vnd","actual_vnd","variance_vnd")))
-    test.assertEqual((55_000_000,10_000_000), tuple(
-        cashflow["totals"][k] for k in ("expected_vnd","recorded_vnd")))
-    rows = snapshot(fixture)
-    test.assertEqual((54,1,1,1), tuple(len(rows[k]) for k in (
-        "payment_claims","payable_allocations","budget_line_versions","purchase_orders")))
-    test.assertEqual((1,1,1), tuple(len(rows[k]) for k in (
-        "certification_certificates","certification_debits","certification_debit_assignments")))
+    with pre_022_runtime_columns():
+        # Exact owner filenames/bytes, not a 021 schema with indexes removed.
+        with patch("foundation.seed_browser.apply", side_effect=lambda db: apply(db, directory)):
+            case.setUp()
+        fixture = case.fixture
+        before = ledger(fixture)
+        test.assertEqual(20, len(before))
+        test.assertEqual([PAYABLES,BUDGET,SUCCESSION], [r["name"] for r in before[-3:]])
+        test.assertEqual([], indexes(fixture))
+        setup = case.finance_fixture()
+        # OD-4: manager recognizes and verifies; the allocation must come
+        # from the distinct allocator carried by the shared finance fixture.
+        caller = setup["manager"]
+        allocator = setup["allocator"]
+        start, end = (d.isoformat() for d in case.period_of_fixture(setup))
+        evidence = case.evidence(caller, setup["party_id"], 10_000_000, "SYNTHETIC-KEYSET-20", start)
+        payable_id = setup["payable"]["payable_id"]
+        allocation = dict(action="allocate", key=str(uuid4()), evidence_id=evidence["evidence_id"],
+                          allocations=[dict(payable_id=payable_id, amount_vnd=10_000_000)])
+        status, receipt = case.http(allocator, "POST", case.payables_path, allocation)
+        test.assertEqual(201, status, receipt)
+        for _ in range(53):
+            status, draft = case.http(caller, "POST", case.claims_path, dict(
+                action="create", key=str(uuid4()), party_type="owner", party_id=setup["party_id"],
+                amount_vnd=1, certificates=[dict(certificate_id=setup["certificate_id"],
+                                                amount_vnd=1)], note=None))
+            test.assertEqual(201, status, draft)
+        caller = allocator
+        paths = (case.payables_path + "/" + payable_id, case.budget_path,
+                 case.cashflow_path + "?" + urlencode({"from":start,"to":end}))
+        projections = [case.http(caller, "GET", url) for url in paths]
+        test.assertEqual([200,200,200], [s for s,_ in projections])
+        payable, budget, cashflow = (value for _,value in projections)
+        test.assertEqual(20_000_000, payable["remaining_vnd"])
+        # Preserve the owner's current report semantics, not business approval of those semantics.
+        # A3 (PR #59): actual_vnd is now recognized cost only (30m), variance is
+        # budget - recognized (70m); the 25m issued PO is commitments/exposure,
+        # no longer conflated into actuals.
+        test.assertEqual((100_000_000,30_000_000,70_000_000), tuple(
+            budget["totals"][k] for k in ("budget_vnd","actual_vnd","variance_vnd")))
+        test.assertEqual((55_000_000,10_000_000), tuple(
+            cashflow["totals"][k] for k in ("expected_vnd","recorded_vnd")))
+        rows = snapshot(fixture)
+        test.assertEqual((54,1,1,1), tuple(len(rows[k]) for k in (
+            "payment_claims","payable_allocations","budget_line_versions","purchase_orders")))
+        test.assertEqual((1,1,1), tuple(len(rows[k]) for k in (
+            "certification_certificates","certification_debits","certification_debit_assignments")))
     return case, caller, before, rows, paths, projections, allocation, receipt
 
 
@@ -109,8 +136,9 @@ class PayablesKeysetUpgradeTests(unittest.TestCase):
         fixture = case.fixture
         fixture.migrate()
         after = ledger(fixture)
-        self.assertEqual(before, after[:-1])  # Includes original filenames, hashes, timestamps.
-        self.assertEqual(PAGINATION, after[-1]["name"])
+        self.assertEqual(before, after[:-2])  # Includes original filenames, hashes, timestamps.
+        self.assertEqual([PAGINATION, APPROVAL], [row["name"] for row in after[-2:]])
+        fixture.configure()
         self.assertEqual([(name,True,True) for name in INDEXES], indexes(fixture))
         self.assertEqual(rows, snapshot(fixture))
         self.assertEqual(projections, [case.http(caller, "GET", url) for url in paths])
