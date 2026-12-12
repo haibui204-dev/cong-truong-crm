@@ -3,7 +3,7 @@ from contextlib import ExitStack, contextmanager
 from http.cookiejar import CookieJar
 import json
 from pathlib import Path
-from secrets import token_bytes
+from secrets import token_bytes, token_urlsafe
 from threading import Thread
 import unittest
 from urllib.error import HTTPError
@@ -13,7 +13,7 @@ from uuid import uuid4
 from playwright.sync_api import expect, sync_playwright
 from waitress import create_server
 
-from foundation.browser_app import App
+from foundation.browser_app import App, password_verifier
 from foundation.material_requests import Scope, command
 from foundation.migrate import MIGRATIONS
 from foundation.seed_browser import seed
@@ -76,6 +76,33 @@ class BrowserFixture(unittest.TestCase):
         self.assertEqual(200,self.http(client,"POST","/api/session",{
             "login": account["login"],"password": account["password"]})[0])
         return client
+
+    def independent_manager(self, login="manager-b"):
+        """One extra project-manager account for this test, created once per login.
+
+        Returns (client, account_id). OD-2/OD-3 fixtures use it as the
+        independent decider (and, with distinct logins, as distinct
+        creator/amender/submitter actors) instead of one manager doing
+        every step. Each test runs on a fresh schema, so logins are
+        unique within the test by construction.
+        """
+        cache=getattr(self,"_independent_managers",None)
+        if cache is None:
+            cache=self._independent_managers={}
+        if login not in cache:
+            account_id=uuid4()
+            password=token_urlsafe(18)
+            salt=token_bytes(16)
+            self.db.execute("INSERT INTO accounts VALUES (%s)",(account_id,))
+            self.db.execute(
+                "INSERT INTO project_members VALUES (%s,%s,%s,'manager')",
+                (self.author["workspace"],self.author["project"],account_id))
+            self.db.execute(
+                "INSERT INTO sandbox_credentials"
+                " (account_id,login,display_name,salt,verifier) VALUES (%s,%s,%s,%s,%s)",
+                (account_id,login,"Quản lý độc lập",salt,password_verifier(password,salt)))
+            cache[login]=(self.user({"login":login,"password":password}),account_id)
+        return cache[login]
 
     @staticmethod
     def purchase(title="Mẫu"):
