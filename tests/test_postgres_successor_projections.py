@@ -30,9 +30,9 @@ class SuccessorProjectionTests(TestCase):
         party, agreement, line = case.counterparty(manager, "client", "Chủ đầu tư giả lập",
             code="A28-PROJ", kind="owner", boq_version=boq, item_id=str(row["boq_item_id"]),
             quantity="5.000")
-        status, allocation = case.allocate(manager, first, "owner", party, agreement, line, "4.000")
+        status, allocation = case.allocate(case.allocator_manager(), first, "owner", party, agreement, line, "4.000")
         self.assertEqual(201, status, allocation)
-        status, cert = case.certify(manager, allocation["allocation_id"], 1, "4.000")
+        status, cert = case.certify(case.certifier_manager(), allocation["allocation_id"], 1, "4.000")
         self.assertEqual(201, status, cert)
         certificate = db.execute("SELECT * FROM certification_certificates WHERE id=%s",
                                  (cert["certificate_id"],)).fetchone()
@@ -237,9 +237,9 @@ class AllowanceSuccessorTests(TestCase):
         party, agreement, line = case.counterparty(manager, "client", "Chủ đầu tư giả lập",
             code="A2-ONLY", kind="owner", boq_version=boq, item_id=str(pin["boq_item_id"]),
             quantity="5.000")
-        status, allocation = case.allocate(manager, first, "owner", party, agreement, line, "4.000")
+        status, allocation = case.allocate(case.allocator_manager(), first, "owner", party, agreement, line, "4.000")
         self.assertEqual(201, status, allocation)
-        status, cert = case.certify(manager, allocation["allocation_id"], 1, "4.000")
+        status, cert = case.certify(case.certifier_manager(), allocation["allocation_id"], 1, "4.000")
         self.assertEqual(201, status, cert)
         certificate = db.execute("SELECT * FROM certification_certificates WHERE id=%s",
                                  (cert["certificate_id"],)).fetchone()
