@@ -123,6 +123,8 @@ def json_default(value):
 
 
 class App:
+    _claims_pilot = None
+
     def __init__(self, dsn, schema, origin, cursor_key, *, object_store=None):
         if not re.fullmatch(r"crm_(?:sandbox|test)_[a-z0-9_]{1,40}", schema):
             raise ValueError("Use a dedicated synthetic schema")
@@ -180,7 +182,7 @@ class App:
                      "/dossiers":("dossiers.html","text/html"), "/dossiers.js":("dossiers.js","text/javascript"),
                      "/":("index.html","text/html"), "/app.js":("app.js","text/javascript"),
                      "/style.css":("style.css","text/css")}.get(path)
-            if asset and method == "GET":
+            if asset and method == "GET" and self._claims_pilot is None:
                 filename, media = asset
                 status, payload, mime = 200, (STATIC / filename).read_bytes(), media + "; charset=utf-8"
             else:
@@ -999,7 +1001,8 @@ class App:
         if record is not None:
             if match[3] is not None:
                 raise MaterialError(400, "Unexpected claim path")
-            return 201, claims.change(db, scope, record, session_hash=session_hash), []
+            return 201, claims.change(db, scope, record, session_hash=session_hash,
+                                      pilot=self._claims_pilot), []
         if method != "GET":
             raise MaterialError(405, "Unsupported")
         route = match[3]
@@ -1007,11 +1010,13 @@ class App:
             if query:
                 raise MaterialError(400, "Unexpected query")
             return 200, claims.command_status(db, scope, route.split("/")[1],
-                                              session_hash=session_hash), []
+                                              session_hash=session_hash,
+                                              pilot=self._claims_pilot), []
         if route:
             if query:
                 raise MaterialError(400, "Unexpected query")
-            result = claims.read(db, scope, route, session_hash=session_hash)
+            result = claims.read(db, scope, route, session_hash=session_hash,
+                                 pilot=self._claims_pilot)
             result.update(account_id=identity["id"], account_name=identity["display_name"])
             return 200, result, []
         try:
@@ -1042,7 +1047,8 @@ class App:
             anchor = (CLAIM_CURSOR_EPOCH + ticks * CLAIM_CURSOR_MICROSECOND,
                       UUID(bytes=raw[8:]))
         result = claims.list_claims(db, scope, party_type=party_type, party_id=party_id,
-                                   limit=limit, after=anchor, session_hash=session_hash)
+                                   limit=limit, after=anchor, session_hash=session_hash,
+                                   pilot=self._claims_pilot)
         next_anchor = result["after"]
         if next_anchor is not None:
             created_at, claim_id = next_anchor
@@ -1313,6 +1319,33 @@ class App:
         result = command(db,scope, session_hash=session_hash, **record)
         return (201 if action=="submit" else 200),result,[]
 
+
+class SyntheticClaimsApp(App):
+    """One-project HTTP harness, constructed explicitly by synthetic fixtures.
+
+    It is API-only and not wired into the launcher. Other routes stay closed,
+    so legacy Payables/Budget receipt paths cannot read a Claims pilot receipt.
+    A test fixture may seed before this harness starts; do not serve a legacy
+    listener against the same pilot schema outside controlled regression tests.
+    """
+
+    def __init__(self, dsn, schema, origin, cursor_key, *, pilot):
+        from .claims_pilot import ClaimsPilot
+
+        match = re.fullmatch(r"crm_test_([0-9a-f]{32})", schema)
+        parts = psycopg.conninfo.conninfo_to_dict(dsn)
+        if (type(pilot) is not ClaimsPilot or not match or parts.get("host") != "127.0.0.1"
+                or set(parts) - {"host", "port", "dbname", "user", "password"}
+                or not re.fullmatch(r"[0-9]+", parts.get("port", ""))
+                or parts.get("user") != f"crm_test_runtime_{match[1]}"):
+            raise ValueError("Use the explicit isolated loopback Claims fixture")
+        super().__init__(dsn, schema, origin, cursor_key)
+        self._claims_pilot = pilot
+
+    def api(self, env, method, path):
+        if path != "/api/session" and not re.fullmatch(CLAIMS, path):
+            raise MaterialError(404, "Outside the synthetic Claims pilot")
+        return super().api(env, method, path)
 
 def detail(db, scope, request, before=None, session_hash=None):
     # One snapshot, at most 20 immutable events plus continuation indication.
