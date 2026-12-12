@@ -1,4 +1,5 @@
 """Synthetic fresh-draft A28 physical replacement read controls."""
+from csv import DictReader
 from datetime import date, timedelta
 from decimal import Decimal
 from unittest import TestCase
@@ -108,6 +109,12 @@ class SuccessorProjectionTests(TestCase):
             self.assertEqual(Decimal("3.000"), case.installed(member, boq, at))
             self.assertEqual(Decimal("3.000"), case.installed(member, boq, at+eps))
             self.assertEqual(Decimal("3.000"), case.installed(member, boq))
+        # The synthetic release can occur across Vietnam midnight. Exercise
+        # the real current-date cutoff on a period including the release day.
+        release_day = at.astimezone(VIETNAM).date()
+        query = urlencode({"from":min(diary,certified_day),
+                           "to":max(diary,certified_day,release_day)})
+        as_of = max(as_of, release_day)
         current = report()
         with self.subTest(check="current report uses successor only"):
             self.assertEqual(quantity_totals(current["quantities"], "3.000"),
@@ -129,11 +136,72 @@ class SuccessorProjectionTests(TestCase):
                 self.assertEqual(("4.000","unverified"), progress())
             with patch("foundation.progress.cutoff_at",return_value=at+eps):
                 self.assertEqual(("3.000","unverified"), progress())
+        # Both release and replacement use the same exclusive cutoff. Keep
+        # the original diary date when the successor is released later.
+        for cutoff, source, quantity in (
+                (at-eps, first, "4.000"), (at, first, "4.000"),
+                (at+eps, second, "3.000")):
+            with self.subTest(check="Reports cutoff", cutoff=cutoff):
+                with patch("foundation.reports.cutoff_at", return_value=cutoff):
+                    snapshot = report()
+                [item] = snapshot["quantities"]["items"]
+                self.assertEqual((quantity, [source]), (item["quantity"], item["source_ids"]))
+                self.assertEqual(quantity_totals(snapshot["quantities"], quantity),
+                                 snapshot["quantities"]["totals"])
+                self.assertEqual(provisional["acceptance"], snapshot["acceptance"])
+                url = case.primary + case.project_path + "/reports?" + query + "&format=csv"
+                with patch("foundation.reports.cutoff_at", return_value=cutoff):
+                    with member.open(url, timeout=10) as response:
+                        self.assertEqual(200, response.status)
+                        csv_rows = list(DictReader(response.read().decode("utf-8-sig").splitlines()))
+                quantity_rows = [row for row in csv_rows if row["section"] == "quantities"]
+                self.assertEqual([(quantity, source), (quantity, source)],
+                    [(row["quantity"], row["source_ids"]) for row in quantity_rows])
         self.assertEqual(provisional["acceptance"],current["acceptance"])
         self.assertEqual(certificate, db.execute("SELECT * FROM certification_certificates WHERE id=%s",
                          (cert["certificate_id"],)).fetchone())
         self.assertEqual(physical_before, db.execute("SELECT * FROM quantity_measurements WHERE id=%s",
                          (first,)).fetchone())
+
+    def test_reports_selects_latest_released_version_per_identity_at_cutoff(self):
+        case = fixtures.CertificationTests()
+        self.addCleanup(case.doCleanups)
+        case.setUp()
+        manager, member, measurement, _, _ = case.released_measurement("4.000")
+        db = case.fixture.owner
+        first_at = db.execute(
+            "SELECT released_at FROM quantity_measurements WHERE id=%s AND version=1",
+            (measurement,)).fetchone()["released_at"]
+        manager_b = case.user(case.second_manager())
+        status, draft = case.correct(manager, measurement, 1, "3.000")
+        self.assertEqual(201, status, draft)
+        query = urlencode({"from":fixtures.DIARY_DAY, "to":fixtures.DIARY_DAY})
+
+        def items_at(cutoff):
+            with patch("foundation.reports.cutoff_at", return_value=cutoff):
+                status, reply = case.http(member, "GET", case.project_path + "/reports?" + query)
+            self.assertEqual(200, status, reply)
+            return reply["sections"]["quantities"]["items"]
+
+        def assert_version(cutoff, quantity):
+            [item] = items_at(cutoff)
+            self.assertEqual((quantity, [measurement], 1),
+                             (item["quantity"], item["source_ids"], item["source_count"]))
+
+        eps = timedelta(microseconds=1)
+        with self.subTest(check="first release equals exclusive cutoff"):
+            self.assertEqual([], items_at(first_at))
+        assert_version(first_at+eps, "4.000")
+        status, released = case.release(manager_b, measurement, 2)
+        self.assertEqual(201, status, released)
+        second_at = db.execute(
+            "SELECT released_at FROM quantity_measurements WHERE id=%s AND version=2",
+            (measurement,)).fetchone()["released_at"]
+        self.assertLess(first_at, second_at)
+        for cutoff, quantity in ((second_at-eps, "4.000"), (second_at, "4.000"),
+                                 (second_at+eps, "3.000")):
+            with self.subTest(cutoff=cutoff):
+                assert_version(cutoff, quantity)
 
 
 class AllowanceSuccessorTests(TestCase):

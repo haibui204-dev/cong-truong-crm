@@ -14,9 +14,9 @@ a compatibility alias of recognized/verified respectively.
 Sections, each bounded by the Vietnam business date of the row's own date:
 
 * ``quantities`` - effective released installed measurements (``diary_date``
-  in period; a successor committed before the period cut-off replaces its
-  predecessor, a pending or later-committed one does not, so a saved period
-  is reproducible after later corrections).
+  in period; only the latest version released strictly before the period
+  cut-off counts. A successor committed before that instant replaces its
+  predecessor; a pending or later successor does not).
 * ``acceptance`` - accepted certification certificates (``decided_at`` date),
   preserving party_type/party_id, agreement, contract version and direction.
 * ``claims`` - payables recognized in period (``recognized_at`` date), with
@@ -37,7 +37,7 @@ from io import StringIO
 from uuid import UUID
 
 from .claims import _authorize
-from .effective_measurements import current_released_as_of
+from .effective_measurements import latest_released_before
 from .material_requests import MaterialError
 from .progress import FIRST_DAY, LAST_DAY, cutoff_at
 
@@ -79,10 +79,10 @@ def _quantities(db, project, start, end, cutoff):
         FROM quantity_measurements q
         WHERE q.workspace_id=%s AND q.project_id=%s
           AND q.diary_date BETWEEN %s AND %s
-          AND {current_released_as_of('q')}
+          AND {latest_released_before('q')}
         GROUP BY q.boq_version, q.boq_item_id, q.unit, q.direction
         ORDER BY q.boq_version, q.boq_item_id, q.unit, q.direction""",
-                          (*project, start, end, cutoff)).fetchall()
+                          (*project, start, end, cutoff, cutoff, cutoff)).fetchall()
     return [{"key": f"{row['boq_item_id']}|{row['unit']}|{row['direction']}",
              "work_item_id": str(row["boq_item_id"]),
              "boq_version": int(row["boq_version"]), "unit": row["unit"],
