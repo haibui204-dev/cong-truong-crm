@@ -12,9 +12,9 @@ function hasVerificationMetadata(result) {
   return ["original","restatement"].includes(result.payment_view) && /^\d{4}-\d{2}-\d{2}$/.test(result.verified_through||"") && Number.isFinite(Date.parse(result.verification_cutoff));
 }
 function verificationLabel(result) {
-  if (!hasVerificationMetadata(result)) return "Chưa xác định mốc xác minh";
-  const view=result.payment_view==="restatement" ? "Bản điều chỉnh xác minh thanh toán" : "Bản gốc";
-  return `${view} · xác minh đến hết ${vietnamDate(result.verified_through)} · trước ${vietnamTime(result.verification_cutoff)} (giờ Việt Nam)`;
+  if (!hasVerificationMetadata(result)) return "Chưa xác định mốc xác minh khoản chi";
+  const view=result.payment_view==="restatement" ? "Bản điều chỉnh" : "Bản gốc";
+  return `Xác minh khoản chi · ${view} · đến hết ${vietnamDate(result.verified_through)} · trước ${vietnamTime(result.verification_cutoff)} (giờ Việt Nam)`;
 }
 const filterIds=["from","to","verified-through"];
 let filterRevision=0;
@@ -40,7 +40,7 @@ function periodQuery() {
   const from=$("from").value, to=$("to").value, verified=$("verified-through").value;
   if (!from || !to) { notice("Chọn ngày bắt đầu và kết thúc kỳ."); return null; }
   if (from>to) { notice("Ngày bắt đầu phải trước hoặc bằng ngày kết thúc kỳ."); return null; }
-  if (verified && verified<=to) { notice("Ngày xác minh phải sau ngày kết thúc kỳ. Để trống để xem bản gốc."); return null; }
+  if (verified && verified<=to) { notice("Mốc xác minh khoản chi phải sau ngày kết thúc kỳ. Để trống để dùng mốc cuối kỳ."); return null; }
   return `?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}` + (verified ? `&verified_through=${encodeURIComponent(verified)}` : "");
 }
 
