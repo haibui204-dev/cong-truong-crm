@@ -4,14 +4,18 @@
 <body><header><strong>Công Trường CRM</strong><a href="/">Đề xuất mua vật tư</a></header><main>
 <h1>Công việc dự án</h1><p id="context"></p><p role="status" id="notice"></p>
 <section hidden id="workspace"><div class="columns"><section class="card"><h2>Danh sách công việc</h2>
-<button id="reload">Tải lại</button><ul id="list"></ul><button id="more" hidden>Xem thêm công việc</button></section>
+<div class="row"><button id="mine" type="button" aria-pressed="false" aria-controls="list">Việc của tôi</button>
+<button id="reload">Tải lại</button></div>
+<p id="filter" aria-live="polite">Tất cả công việc trong dự án.</p>
+<p id="empty" hidden>Không có công việc phù hợp.</p>
+<ul id="list"></ul><button id="more" hidden>Xem thêm công việc</button></section>
 <section class="card"><form hidden id="assign"><h2>Giao việc</h2>
 <label>Tên công việc<input name="title" required maxlength="150"></label><label>Người nhận<select name="assignee" required></select></label>
 <button type="button" id="more-members" hidden>Xem thêm thành viên</button>
 <label>Phạm vi<textarea name="scope" required maxlength="2000"></textarea></label>
 <label>Tiêu chí hoàn thành<textarea name="acceptance" required maxlength="1500"></textarea></label>
 <label>Hạn hoàn thành<input type="date" name="due" required></label><button type="submit">Giao công việc</button></form>
-<article hidden id="detail"><h2 id="title"></h2><p id="summary"></p><p id="scope"></p><p id="acceptance"></p>
+<article hidden id="detail"><p class="overline">Công việc đang mở · không phụ thuộc bộ lọc</p><h2 id="title"></h2><p id="summary"></p><p id="scope"></p><p id="acceptance"></p>
 <form id="update"><label>Trạng thái mới<select name="status"></select></label><button>Cập nhật trạng thái</button></form>
 <h3>Lịch sử</h3><ol id="events"></ol><button id="older" hidden>Xem lịch sử trước đó</button></article>
 <button id="retry" hidden>Thử lại lần gửi</button><button id="refresh" hidden>Tải công việc đã lưu</button>

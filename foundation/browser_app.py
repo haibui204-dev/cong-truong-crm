@@ -579,14 +579,32 @@ class App:
                     raise MaterialError(405,"Unsupported")
                 binding = f"tasks/{scope.workspace}/{scope.project}/{scope.actor}/{item}/"
                 history = item not in (None,"members")
+                session_hash = self.token_hash(env)
+                mine = False
                 anchor = None
-                if query:
+                if item is None and query:
+                    try:
+                        fields = parse_qs(query, keep_blank_values=True, strict_parsing=True, max_num_fields=2)
+                    except ValueError as error:
+                        raise MaterialError(400, "Invalid page") from error
+                    if (set(fields) - {"view", "after"} or len(fields.get("after", [])) > 1
+                            or ("view" in fields and fields["view"] != ["mine"])):
+                        raise MaterialError(400, "Invalid page")
+                    mine = "view" in fields
+                    if mine:
+                        # Preserve the all-project cursor contract; never reuse it for personal pages.
+                        binding += f"mine/{session_hash.hex()}/"
+                    if "after" in fields:
+                        anchor = UUID(bytes=self.cursor(binding, token=fields["after"][0]))
+                elif query:
                     if not re.fullmatch(r"after=[A-Za-z0-9_-]+",query):
                         raise MaterialError(400,"Invalid page")
                     raw = self.cursor(binding,token=query[6:],size=4 if history else 16)
                     anchor = int.from_bytes(raw,"big") if history else UUID(bytes=raw)
                 try:
-                    result, after = tasks.read(db,scope,item,anchor, session_hash=self.token_hash(env))
+                    result, after = tasks.read(db,scope,item,anchor,session_hash=session_hash,mine=mine)
+                    if mine:
+                        result.update(view="mine", account_id=scope.actor)
                 except psycopg.errors.SerializationFailure as error:
                     # A task read raced a committed revocation/demotion: fail
                     # closed as 404 so the browser clears private task state

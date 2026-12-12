@@ -662,11 +662,16 @@ class BrowserTests(BrowserFixture):
                 expect(manager.locator("#summary")).to_contain_text("Chưa bắt đầu")
                 self.browser_login(worker,self.author)
                 worker.get_by_role("link",name="Công việc dự án").click()
+                worker.get_by_role("button",name="Việc của tôi").click()
+                expect(worker.locator("#mine")).to_have_attribute("aria-pressed","true")
                 worker.get_by_role("button",name=title,exact=False).click()
                 worker.get_by_label("Trạng thái mới").select_option("done")
                 worker.get_by_role("button",name="Cập nhật trạng thái").click()
                 expect(worker.locator("#summary")).to_contain_text("Hoàn tất")
                 expect(worker.locator("#update")).to_be_hidden()
+                expect(worker.locator("#list")).not_to_contain_text(title)
+                worker.locator("#mine").click()
+                expect(worker.locator("#list")).to_contain_text(title)
                 manager.reload()
                 manager.get_by_role("button",name=title,exact=False).click()
                 expect(manager.locator("#events li")).to_have_count(2)
@@ -676,6 +681,102 @@ class BrowserTests(BrowserFixture):
                 expect(manager.locator("#events li")).to_have_count(3)
                 manager.close()
                 worker.close()
+
+    def test_personal_tasks_are_open_assignments_not_management_rights(self):
+        manager, worker, outsider = map(self.user, (self.manager, self.author, self.outsider))
+        path = self.path.replace("/materials", "/tasks")
+        mine = path + "?view=mine"
+
+        def post(client, **fields):
+            code, data = self.http(client, "POST", path, dict(key=str(uuid4()), **fields))
+            self.assertEqual(200, code)
+            return data
+
+        def listed(client):
+            code, page = self.http(client, "GET", mine)
+            self.assertEqual(200, code)
+            return {row["id"]: row["status"] for row in page["items"]}
+
+        common = dict(title="Kiểm tra", scope="A", acceptance="Biên bản", due="2026-12-02")
+        own = post(manager, assignee=str(self.manager["account"]), **common)["id"]
+        task = post(manager, assignee=str(self.author["account"]), **common)["id"]
+        self.assertEqual({own: "todo"}, listed(manager))
+        self.assertEqual(404, self.http(outsider, "GET", mine)[0])
+        self.assertEqual(403, self.http(worker, "GET", mine,
+                         headers={"X-CRM-Account": str(self.manager["account"])})[0])
+        for version, state in enumerate(("todo", "doing", "blocked", "done"), 1):
+            if version > 1:
+                post(worker, task=task, version=version-1, status=state)
+            self.assertEqual({} if state == "done" else {task: state}, listed(worker))
+        self.assertEqual([4, 3, 2, 1], [e["version"] for e in
+                         self.http(worker, "GET", path + "/" + task)[1]["history"]])
+        self.assertEqual({task, own}, {r["id"] for r in self.http(worker, "GET", path)[1]["items"]})
+        reopen = dict(task=task, version=4, status="doing")
+        self.assertEqual(403, self.http(worker, "POST", path, dict(key=str(uuid4()), **reopen))[0])
+        post(manager, **reopen)
+        self.assertEqual({task: "doing"}, listed(worker))
+        self.assertEqual({own: "todo"}, listed(manager))
+        for suffix in ("?view=all", "?view=", "?view=mine&view=mine", "?view=mine&after=",
+                       "?view=mine&assignee=x", "/members?view=mine", f"/{task}?view=mine"):
+            self.assertEqual(400, self.http(manager, "GET", path + suffix)[0], suffix)
+        self.assertEqual(405, self.http(manager, "POST", mine, dict(key=str(uuid4()), **reopen))[0])
+        self.assertEqual(6, self.db.execute("SELECT count(*) AS n FROM task_events").fetchone()["n"])
+
+    def test_personal_task_pages_filter_before_limit_and_bind_scope(self):
+        manager, worker = map(self.user, (self.manager, self.author))
+        path = self.path.replace("/materials", "/tasks")
+        mine = path + "?view=mine"
+        account = str(self.author["account"])
+
+        def assign(route, actor):
+            body = dict(key=str(uuid4()), assignee=actor, title="Việc", scope="A",
+                        acceptance="Biên bản", due="2026-12-02")
+            code, row = self.http(manager, "POST", route, body)
+            self.assertEqual(200, code)
+            return row["id"]
+
+        # The earliest personal id is done: limiting before filtering will lose a row.
+        closed, *expected = sorted(assign(path, account) for _ in range(52))
+        self.assertEqual(200, self.http(worker, "POST", path,
+                         dict(key=str(uuid4()), task=closed, version=1, status="done"))[0])
+        unrelated = assign(path, str(self.manager["account"]))
+        other_paths = []
+        for ws, project in ((self.author["workspace"], uuid4()),
+                            (self.outsider["workspace"], self.author["project"])):
+            self.db.execute("INSERT INTO projects VALUES (%s,%s)", (ws, project))
+            for actor, role in ((account, "member"), (self.manager["account"], "manager")):
+                self.db.execute("INSERT INTO project_members VALUES (%s,%s,%s,%s)", (ws, project, actor, role))
+            other = f"/api/workspaces/{ws}/projects/{project}/tasks"
+            assign(other, account)
+            other_paths.append(other)
+
+        code, first = self.http(worker, "GET", mine)
+        self.assertEqual(200, code)
+        self.assertEqual(("mine", account, 50), (first["view"], first["account_id"], len(first["items"])))
+        cursor = first["after"]
+        self.assertTrue(cursor)
+        more = mine + "&after=" + cursor
+        code, second = self.http(worker, "GET", more, base=self.replica)
+        self.assertEqual((200, 1, None), (code, len(second["items"]), second["after"]))
+        self.assertEqual(expected, [r["id"] for r in first["items"] + second["items"]])
+        self.assertEqual(second, self.http(worker, "GET", path + "?after=" + cursor + "&view=mine")[1])
+        all_page = self.http(worker, "GET", path)[1]
+        self.assertEqual({"role", "project_name", "items", "after"}, set(all_page))
+        all_more = self.http(worker, "GET", path + "?after=" + all_page["after"])[1]
+        self.assertEqual(sorted(expected + [unrelated, closed]),
+                         [r["id"] for r in all_page["items"] + all_more["items"]])
+        self.assertEqual(400, self.http(manager, "GET", more)[0])
+        self.assertEqual(400, self.http(worker, "GET", mine + "&after=" + all_page["after"])[0])
+        self.assertEqual(400, self.http(worker, "GET", path + "?after=" + cursor)[0])
+        for other in other_paths:
+            self.assertEqual(400, self.http(worker, "GET", other + "?view=mine&after=" + cursor)[0])
+        fresh = self.user(self.author)
+        self.assertEqual(401, self.http(worker, "GET", more)[0])
+        self.assertEqual(400, self.http(fresh, "GET", more)[0])
+        renewed = self.http(fresh, "GET", mine)[1]["after"]
+        self.db.execute("DELETE FROM project_members WHERE account_id=%s", (account,))
+        self.assertEqual(404, self.http(fresh, "GET", mine + "&after=" + renewed)[0])
+        self.assertEqual(56, self.db.execute("SELECT count(*) AS n FROM task_events").fetchone()["n"])
 
     def test_task_access_replay_and_competing_status_changes(self):
         from concurrent.futures import ThreadPoolExecutor
