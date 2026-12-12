@@ -25,7 +25,7 @@ function detailFixture(role) {
     revision_detail:{crew:"Tổ A",work_done:"Đổ móng",weather:"sunny",temperature_c:28,conditions_note:null,
       schedule_title:"Đổ bê tông móng",boq_code:"MONG",boq_name:"Móng",planned_start_on:"2026-12-01",
       planned_finish_on:"2026-12-31",schedule_revision:1,schedule_item_id:itemId,labor_count:0,material_count:0},
-    labor:[],materials:[],history:[]};
+    labor:[],materials:[],...historyPage(manager?3:1)};
 }
 function quantityItemsFixture(role) {
   if (role!=="manager") return [];
@@ -592,4 +592,89 @@ test("diary dates: role change keeps unknown manager writes receipt-only",async(
   assert.deepEqual(p.calls.slice(before).map(c=>[c.method,c.path]),[["GET","quantities/commands/key-1"]]);
   assert.equal(p.get("quantity-pending-panel").hidden,true);
   assert.equal(p.calls.filter(c=>c.method==="POST").length,1);
+});
+
+function historyPage(upper,first=upper) {
+  return {
+    history_upper_version:upper,history_truncated:first>20,history_after:first>20?"before-"+(first-19):null,
+    history:Array.from({length:Math.min(first,20)},(_,i)=>({
+      version:first-i,revision:1,action:"save",state:"draft",actor:"Thử",occurred_at:"2026-12-12T00:00:00Z"
+    }))
+  };
+}
+function longDay() {
+  return {...detailFixture("member"),version:41,revision:2,selected_revision:2,...historyPage(41)};
+}
+function continuation(first,changes={}) {
+  return {diary_date:"2026-12-02",selected_revision:2,role:"member",account_id:account,
+    ...historyPage(41,first),...changes};
+}
+const olderPath="diary/2026-12-02/history?revision=2&after=before-22";
+const shownVersions=p=>p.get("history").children.map(row=>Number(row.dataset.version));
+
+test("history appends 20+20+1 once without refreshing the day, notes, draft or quantities",async()=>{
+  assert.match(markup,/id="older-history" type="button" aria-controls="history" hidden/);
+  let finish;
+  const p=await startPreview({handle:c=>{
+    if (c.path==="diary/2026-12-02") return [200,longDay()];
+    if (c.path===olderPath) return new Promise(resolve=>{finish=resolve;});
+    if (c.path==="diary/2026-12-02/history?revision=2&after=before-2") return [200,continuation(1)];
+  }});
+  const before=p.calls.length;
+  p.get("work-done").value="Đang sửa";
+  p.get("decision-note").value="Ghi chú";
+  p.get("quantity-location").value="Đang nhập";
+  const pending=p.click("older-history");
+  assert.equal(p.get("older-history").disabled,true);
+  await p.get("older-history").onclick();
+  assert.deepEqual(p.calls.slice(before).map(c=>[c.method,c.path,c.headers["X-CRM-Account"]]),[["GET",olderPath,account]]);
+  finish([200,continuation(21)]);
+  await pending;
+  await p.click("older-history");
+  assert.deepEqual(shownVersions(p),Array.from({length:41},(_,i)=>41-i));
+  assert.equal(p.get("older-history").hidden,true);
+  assert.equal(p.get("work-done").value,"Đang sửa");
+  assert.equal(p.get("decision-note").value,"Ghi chú");
+  assert.equal(p.get("quantity-location").value,"Đang nhập");
+  assert.equal(p.calls.length,before+2);
+  assert.equal(p.keyCount(),0);
+});
+
+test("a failed or overlapping history page preserves its boundary for a safe retry",async()=>{
+  const pages=[[503,{}],[200,continuation(22)],[200,continuation(21,{history_after:"before-22"})],
+    [200,continuation(21)]];
+  const p=await startPreview({handle:c=>{
+    if (c.path==="diary/2026-12-02") return [200,longDay()];
+    if (c.path===olderPath) return pages.shift();
+  }});
+  for(let n=0;n<3;n++){
+    await p.click("older-history");
+    assert.equal(shownVersions(p).length,20);
+    assert.equal(p.get("notice").hidden,false);
+  }
+  await p.click("older-history");
+  assert.equal(shownVersions(p).length,40);
+  await p.click("reload");
+  assert.equal(shownVersions(p).length,20);
+});
+
+test("history loses authority or context: clear private data but retain the original quantity receipt",async()=>{
+  for(const response of [[400,{}],[401,{}],[403,{}],[404,{}],
+    ...[{role:"manager"},{account_id:"other"},{diary_date:"2026-12-01"},
+      {selected_revision:1},{history_upper_version:42}].map(change=>[200,continuation(21,change)])]){
+    const p=await startPreview({handle:c=>{
+      if (c.path==="diary/2026-12-02") return [200,longDay()];
+      if (c.path===olderPath) return response;
+      if (c.method==="POST") return [201,undefined];
+    }});
+    await p.submit("quantity-form");
+    await p.click("older-history");
+    assert.equal(p.get("workspace").hidden,true);
+    assert.equal(p.get("older-history").hidden,true);
+    assert.deepEqual(shownVersions(p),[]);
+    assert.equal(p.get("quantity-receipt-only").hidden,false);
+    await p.click("quantity-check-write");
+    assert.equal(p.get("quantity-pending-panel").hidden,true);
+    assert.equal(p.calls.filter(c=>c.method==="POST").length,1);
+  }
 });

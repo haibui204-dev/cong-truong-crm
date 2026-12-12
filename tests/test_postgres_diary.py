@@ -685,6 +685,93 @@ class DiaryTests(LoopbackProcessFixture, BrowserFixture):
         self.assertEqual(0, self.db.execute(
             "SELECT count(*) AS n FROM diary_days WHERE diary_date='2026-12-03'").fetchone()["n"])
 
+    def test_detail_pins_approval_and_history_to_the_read_head(self):
+        from unittest.mock import patch
+        from foundation import diary
+
+        manager, item = self.setup_work()
+        author = self.user(self.author)
+        day = "2026-12-02"
+        self.save(author, diary_save(item))
+        self.save(author, decision("submit", day, 1, 1))
+        read_head = diary._day
+
+        def append_after_head(*args):
+            head = read_head(*args)
+            self.save(manager, decision("approve", day, 1, 2), base=self.replica)
+            return head
+
+        with patch.object(diary, "_day", append_after_head):
+            detail = self.read(author, "/" + day)
+        self.assertEqual((2, None, [2, 1]), (detail["version"], detail["approved_revision"],
+                                               [e["version"] for e in detail["history"]]))
+        fresh = self.read(author, "/" + day)
+        self.assertEqual((3, 1, 3), (fresh["version"], fresh["approved_revision"],
+                                     fresh["history"][0]["version"]))
+
+    def test_history_keyset_uses_workflow_version_and_preserves_the_snapshot(self):
+        manager, item = self.setup_work()
+        author = self.user(self.author)
+        day = "2026-12-02"
+        for n in range(20):
+            self.save(author, diary_save(item, base_revision=n, version=n))
+        first = self.read(manager, "/" + day)
+        self.assertEqual((20, False, None), (len(first["history"]), first["history_truncated"],
+                                             first["history_after"]))
+        for version in range(20, 41, 3):
+            self.save(author, decision("submit", day, 20, version))
+            self.save(manager, decision("approve", day, 20, version + 1))
+            self.save(manager, decision("reopen", day, 20, version + 2, reason="Bổ sung"))
+        detail = self.read(manager, "/" + day + "?revision=1")
+        self.assertEqual((1, [], 41), (detail["selected_revision"], detail["actions"],
+                                        detail["history_upper_version"]))
+        self.save(author, decision("submit", day, 20, 41))
+        versions = [e["version"] for e in detail["history"]]
+        for size in (20, 1):
+            suffix = "/" + day + "/history?revision=1&after=" + detail["history_after"]
+            detail = self.read(manager, suffix, base=self.replica)
+            self.assertEqual(detail, self.read(manager, suffix))
+            self.assertEqual((day, 1, 41, size), (detail["diary_date"], detail["selected_revision"],
+                                                   detail["history_upper_version"], len(detail["history"])))
+            self.assertFalse({"actions", "revision_detail", "version"} & detail.keys())
+            for event in detail["history"]:
+                self.assertFalse({"command_key", "fingerprint", "actor_id"} & event.keys())
+                versions.append(event["version"])
+        self.assertEqual(list(range(41, 0, -1)), versions)
+        self.assertEqual((False, None), (detail["history_truncated"], detail["history_after"]))
+        self.assertEqual(42, self.read(manager, "/" + day)["history_upper_version"])
+        self.assertEqual(42, self.db.execute("SELECT count(*) AS n FROM diary_events").fetchone()["n"])
+
+    def test_history_continuation_requires_the_same_live_context(self):
+        manager, item = self.setup_work()
+        author = self.user(self.author)
+        for n in range(21):
+            self.save(author, diary_save(item, base_revision=n, version=n))
+        self.save(author, diary_save(item, day="2026-12-01"))
+        token = self.read(manager, "/2026-12-02")["history_after"]
+        suffix = "/2026-12-02/history?revision=21&after=" + token
+        last = self.read(manager, suffix)
+        self.assertEqual([1], [e["version"] for e in last["history"]])
+        list_cursor = self.read(manager, "?limit=1")["after"]
+        for invalid in (suffix.replace("12-02", "12-01", 1), suffix.replace("revision=21", "revision=1"),
+                        suffix.replace(token, list_cursor), suffix + "&limit=20", suffix + "&after=" + token,
+                        "/2026-12-02/history", "/2026-12-02/history?revision=21&after="):
+            self.assertEqual(400, self.http(manager, "GET", self.path + invalid)[0])
+        self.assertEqual(405, self.http(manager, "POST", self.path + suffix)[0])
+        self.assertEqual(400, self.http(author, "GET", self.path + suffix)[0])
+        account = self.manager["account"]
+        self.db.execute("UPDATE project_members SET role='member' WHERE account_id=%s", (account,))
+        self.assertEqual(403, self.http(manager, "GET", self.path + suffix)[0])
+        renewed = self.user(self.manager)
+        self.assertEqual(401, self.http(manager, "GET", self.path + suffix)[0])
+        self.assertEqual(400, self.http(renewed, "GET", self.path + suffix)[0])
+        suffix = "/2026-12-02/history?revision=21&after=" + self.read(renewed, "/2026-12-02")["history_after"]
+        self.db.execute("DELETE FROM project_members WHERE account_id=%s", (account,))
+        status, body = self.http(renewed, "GET", self.path + suffix)
+        self.assertEqual((404, {"message"}), (status, set(body)))
+        self.assertEqual(22, self.db.execute("SELECT count(*) AS n FROM diary_events").fetchone()["n"])
+
+
     def test_list_historical_and_receipt_reads_wait_then_deny_without_content(self):
         manager, item_id = self.setup_work()
         member = self.user(self.author)
@@ -798,9 +885,12 @@ class DiaryTests(LoopbackProcessFixture, BrowserFixture):
         _, item_id = self.setup_work()
         member = self.user(self.author)
         self.save(member, diary_save(item_id, day="2026-12-02", work_done="Nội dung riêng tư"))
+        for n in range(1, 21):
+            self.save(member, diary_save(item_id, base_revision=n, version=n))
         workspace, project, account = (self.author[field] for field in
                                        ("workspace", "project", "account"))
-        for scenario, status in (("expiry", 401), ("revoked", 404)):
+        for scenario, status in (("expiry", 401), ("revoked", 404),
+                                 ("history-expiry", 401), ("history-revoked", 404)):
             with self.subTest(scenario=scenario):
                 self.db.execute("UPDATE sandbox_credentials SET enabled=true WHERE account_id=%s",
                                 (account,))
@@ -808,23 +898,27 @@ class DiaryTests(LoopbackProcessFixture, BrowserFixture):
                     ON CONFLICT (workspace_id,project_id,account_id) DO UPDATE SET role='member'""",
                                 (workspace, project, account))
                 member = self.user(self.author)
+                suffix = "/2026-12-02"
+                if scenario.startswith("history-"):
+                    token = self.read(member, suffix)["history_after"]
+                    suffix += "/history?revision=21&after=" + token
                 outcome = {}
 
                 def run():
                     try:
                         outcome["status"], outcome["body"] = self.http(
-                            member, "GET", self.path + "/2026-12-02")
+                            member, "GET", self.path + suffix)
                     except Exception as error:  # noqa: BLE001 - captured for assertion
                         outcome["error"] = error
 
                 with held_membership(self.fixture, workspace, project, account) as blocker:
                     worker = Thread(target=run, daemon=True)
-                    if scenario == "expiry":
+                    if scenario.endswith("expiry"):
                         arm_expiry_for_lock_wait(self.db, account)
                     worker.start()
                     wait_until_blocked(self.db, blocker.info.backend_pid,
                                        "diary read never blocked on the held membership lock")
-                    if scenario == "expiry":
+                    if scenario.endswith("expiry"):
                         wait_until_expired(self.db, account)
                     else:
                         blocker.execute("""DELETE FROM project_members
