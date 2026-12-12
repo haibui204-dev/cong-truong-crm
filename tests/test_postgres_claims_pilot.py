@@ -131,6 +131,73 @@ class ClaimsPilotTests(BrowserFixture):
         self.assertEqual(404, command(review_user, approve)[0])
         self.assertEqual((before_approval[0], before_approval[1]+1, before_approval[2]+1), counts())
 
+    def test_synthetic_pilot_claims_independence_spans_all_revisions(self):
+        setup = self.setup_basis()
+        creator = self.manager
+        early_submitter, early_amender, submitter_alias, amender_alias, reviewer = (
+            self.pilot_actor() for _ in range(5))
+        submitter_person, amender_person = uuid4(), uuid4()
+        preparer = frozenset({"read", "prepare"})
+        decider = frozenset({"read", "review", "receipt"})
+        origin = self.pilot_origin({
+            creator["account"]: Principal(uuid4(), preparer),
+            early_submitter["account"]: Principal(submitter_person, preparer),
+            early_amender["account"]: Principal(amender_person, preparer),
+            submitter_alias["account"]: Principal(submitter_person, decider),
+            amender_alias["account"]: Principal(amender_person, decider),
+            reviewer["account"]: Principal(uuid4(), decider),
+        })
+        owner, prior_submit, prior_amend, prior_submit_alias, prior_amend_alias, independent = (
+            self.pilot_login(origin, actor) for actor in (
+                creator, early_submitter, early_amender, submitter_alias, amender_alias, reviewer))
+
+        def command(client, payload):
+            return self.http(client, "POST", self.claims_path, payload, base=origin)
+
+        code, created = command(owner, self.create_payload(
+            setup["party_id"], 1, setup["certificate_id"]))
+        self.assertEqual(201, code, created)
+        claim_id = created["claim_id"]
+
+        def decision(action, revision):
+            details = {"return": {"reason": "Đối chiếu giả lập"}, "approve": {"note": None}}
+            return dict(action=action, key=str(uuid4()), claim_id=claim_id,
+                        revision=revision, **details.get(action, {}))
+
+        self.assertEqual(201, command(prior_submit, decision("submit", 1))[0])
+        self.assertEqual(201, command(independent, decision("return", 1))[0])
+        self.assertEqual(201, command(prior_amend, self.amend_payload(
+            claim_id, 1, 1, setup["certificate_id"]))[0])
+        self.assertEqual(201, command(owner, decision("submit", 2))[0])
+        self.assertEqual(201, command(independent, decision("return", 2))[0])
+        self.assertEqual(201, command(owner, self.amend_payload(
+            claim_id, 2, 1, setup["certificate_id"]))[0])
+        self.assertEqual(201, command(owner, decision("submit", 3))[0])
+
+        def counts():
+            return tuple(self.fixture.owner.execute(f"SELECT count(*) AS n FROM {table}").fetchone()["n"]
+                         for table in ("claim_revisions", "claim_decisions", "commercial_commands"))
+
+        before = counts()
+        # Both aliases differ from the current preparer and submitter account.
+        # The person rule must still cover the prior submit and amend records.
+        for actor in (prior_submit_alias, prior_amend_alias):
+            for action in ("return", "approve"):
+                with self.subTest(actor=actor is prior_submit_alias, action=action):
+                    record = decision(action, 3)
+                    self.assertEqual(403, command(actor, record)[0])
+                    self.assertEqual(before, counts())
+                    self.assertEqual(404, self.http(actor, "GET",
+                        f"{self.claims_path}/commands/{record['key']}", base=origin)[0])
+
+        accepted_record = decision("approve", 3)
+        code, accepted = command(independent, accepted_record)
+        self.assertEqual(201, code, accepted)
+        self.assertEqual(("approved", 3, 1),
+                         (accepted["state"], accepted["revision"], accepted["amount_vnd"]))
+        self.assertEqual((201, accepted), command(independent, accepted_record))
+        self.assertEqual((before[0], before[1] + 1, before[2] + 1), counts())
+
     def test_synthetic_pilot_claims_single_project_and_no_legacy_receipt_aliases(self):
         setup = self.setup_basis()
         manager = setup["manager"]
