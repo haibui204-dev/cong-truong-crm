@@ -8,6 +8,16 @@ line version rate). Lifecycle: submit -> return with a mandatory reason ->
 amend as a distinct revision -> resubmit -> approve. Every decision is an
 append-only actor/time snapshot; an approved revision can never be overwritten.
 
+OD-2/OD-3 (owner decisions, 2026-12-12): whoever returns or approves a
+revision must be independent of everyone who prepared, amended or submitted
+any revision of the claim -- claim-wide, at any amount, enforced
+in-transaction before the decision row is inserted (403, leaving no decision
+row and no receipt). Identity today is `accounts.id` (`sandbox_credentials`
+is one row per account with a unique login and there is no person-linkage
+column), so the comparison is by distinct `account_id` via
+`_actor_identity`; person-level enforcement across multiple accounts awaits
+the Workstream C SSO subject, which that one helper will swap to.
+
 Advances are integer VND against one counterparty/agreement. A settlement
 records its own value and applies advance lines; one advance can be applied at
 most once (database unique constraint), so its outstanding recovery balance is
@@ -172,6 +182,53 @@ def _claim(db, project, claim_id):
     return row
 
 
+def _actor_identity(scope):
+    """Separation-of-duties identity key for the acting account (OD-2/OD-3).
+
+    Today `accounts.id` is the only person identifier available:
+    `sandbox_credentials` holds one row per account with a unique login and
+    there is no person-linkage column, so distinct `account_id` is the
+    enforced approximation. Workstream C SSO replaces this key with the
+    one-subject-per-person identity; this single helper is the swap point,
+    so person-level enforcement ("even through another account") lands
+    here without touching the callers.
+    """
+    return scope.actor
+
+
+def _require_independent_decider(db, scope, project, claim_id):
+    """OD-3: a decider must be independent of the claim's preparers.
+
+    Claim-wide, not revision-scoped: anyone who ever created the claim,
+    authored/amended any revision (`claim_revisions.actor_id`, which also
+    covers creation of revision 1) or submitted any revision
+    (`claim_decisions` action='submit') may not return or approve any
+    revision of this claim, at any amount. A prior returner is not a
+    preparer and may later approve. Called from the decision handlers --
+    i.e. inside the transaction, after `_authorize`, the command lock and
+    the receipt lookup in `change()` (so an exact committed replay by the
+    original approver still returns its receipt), under the per-claim
+    lock, and before any decision row or receipt is written. Denial is
+    403 (the claim is visible to project managers; the action is
+    forbidden, per OD-8) and leaves no decision row and no receipt.
+    """
+    identity = _actor_identity(scope)
+    prepared = db.execute("""SELECT
+        EXISTS (SELECT 1 FROM payment_claims c
+                WHERE c.workspace_id=%s AND c.project_id=%s AND c.id=%s
+                  AND c.created_by=%s)
+        OR EXISTS (SELECT 1 FROM claim_revisions r
+                WHERE r.workspace_id=%s AND r.project_id=%s AND r.claim_id=%s
+                  AND r.actor_id=%s)
+        OR EXISTS (SELECT 1 FROM claim_decisions d
+                WHERE d.workspace_id=%s AND d.project_id=%s AND d.claim_id=%s
+                  AND d.action='submit' AND d.actor_id=%s) AS prepared""",
+                          (*project, claim_id, identity, *project, claim_id, identity,
+                           *project, claim_id, identity)).fetchone()["prepared"]
+    if prepared:
+        raise MaterialError(403, "Claim decision requires an independent manager")
+
+
 def _header(db, project, claim_id):
     return db.execute("""SELECT r.revision, r.supersedes_revision, r.amount_vnd, r.note,
             r.reason, r.actor_id, r.created_at,
@@ -301,6 +358,7 @@ def _return(db, scope, project, data, key, fingerprint):
     decisions = _decisions_of(db, project, data["claim_id"], data["revision"])
     if _state(decisions) != "submitted":
         raise MaterialError(409, "Only a submitted claim revision can be returned")
+    _require_independent_decider(db, scope, project, data["claim_id"])
     links = _links_of(db, project, data["claim_id"], data["revision"])
     _lock_certificates(db, project, links)
     db.execute("""INSERT INTO claim_decisions (workspace_id, project_id, claim_id, revision,
@@ -345,6 +403,7 @@ def _approve(db, scope, project, data, key, fingerprint):
     decisions = _decisions_of(db, project, data["claim_id"], data["revision"])
     if _state(decisions) != "submitted":
         raise MaterialError(409, "Only a submitted claim revision can be approved")
+    _require_independent_decider(db, scope, project, data["claim_id"])
     links = _links_of(db, project, data["claim_id"], data["revision"])
     _lock_certificates(db, project, links)
     _hold_capacity(db, project, links, projected=False)
