@@ -194,7 +194,10 @@ class PayablesTests(LoopbackProcessFixture, BrowserFixture):
         status, submitted = self.post_claim(setup["manager"], dict(
             action="submit", key=str(uuid4()), claim_id=claim_id, revision=1))
         self.assertEqual(201, status, submitted)
-        status, approved = self.post_claim(setup["manager"], dict(
+        # OD-3: approval must come from a manager independent of the
+        # creator/submitter above.
+        reviewer, _ = self.independent_manager()
+        status, approved = self.post_claim(reviewer, dict(
             action="approve", key=str(uuid4()), claim_id=claim_id, revision=1, note="Đã duyệt"))
         self.assertEqual(201, status, approved)
         self.assertEqual("approved", approved["state"])
@@ -253,7 +256,8 @@ class PayablesTests(LoopbackProcessFixture, BrowserFixture):
         status, error = self.post_payable(manager, self.recognize_payload(claim_id))
         self.assertEqual(409, status, error)
         self.assertEqual(0, self.count("payables"))
-        status, approved = self.post_claim(manager, dict(
+        reviewer, _ = self.independent_manager()
+        status, approved = self.post_claim(reviewer, dict(
             action="approve", key=str(uuid4()), claim_id=claim_id, revision=1, note="Đã duyệt"))
         self.assertEqual(201, status, approved)
         self.assertEqual("approved", approved["state"])

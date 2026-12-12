@@ -194,9 +194,21 @@ class ClaimsTests(LoopbackProcessFixture, BrowserFixture):
     def read_claim(self, caller, claim_id):
         return self.http(caller, "GET", f"{self.claims_path}/{claim_id}")
 
+    def claim_decision_count(self, claim_id):
+        return self.fixture.owner.execute(
+            "SELECT count(*) AS n FROM claim_decisions WHERE claim_id=%s",
+            (claim_id,)).fetchone()["n"]
+
+    def claim_receipt_count(self, account_id, key):
+        return self.fixture.owner.execute(
+            "SELECT count(*) AS n FROM commercial_commands"
+            " WHERE actor_id=%s AND command_key=%s",
+            (account_id, key)).fetchone()["n"]
+
     def test_claim_ceiling_return_amend_approve_and_history(self):
         setup = self.setup_basis()
         manager, member = setup["manager"], setup["member"]
+        reviewer, reviewer_id = self.independent_manager()
         party_id, certificate = setup["party_id"], setup["certificate_id"]
 
         # 30,000,001 over a 30,000,000 certificate is rejected and leaves no claim.
@@ -227,7 +239,8 @@ class ClaimsTests(LoopbackProcessFixture, BrowserFixture):
         status, error = self.post_claim(manager, dict(
             action="return", key=str(uuid4()), claim_id=claim_id, revision=1))
         self.assertEqual(400, status, error)
-        status, returned = self.post_claim(manager, dict(
+        # OD-3: the returner must be independent of the creator/submitter.
+        status, returned = self.post_claim(reviewer, dict(
             action="return", key=str(uuid4()), claim_id=claim_id, revision=1,
             reason="Thiếu biên bản đối chiếu khối lượng"))
         self.assertEqual(201, status, returned)
@@ -251,9 +264,10 @@ class ClaimsTests(LoopbackProcessFixture, BrowserFixture):
         status, resubmitted = self.post_claim(manager, dict(
             action="submit", key=str(uuid4()), claim_id=claim_id, revision=2))
         self.assertEqual(201, status, resubmitted)
+        # OD-3: approval by the independent reviewer, not the author.
         approve_payload = dict(action="approve", key=str(uuid4()), claim_id=claim_id,
                                revision=2, note="Đã duyệt theo bản sửa đổi")
-        status, approved = self.post_claim(manager, approve_payload)
+        status, approved = self.post_claim(reviewer, approve_payload)
         self.assertEqual(201, status, approved)
         self.assertEqual("approved", approved["state"])
         self.assertTrue(approved["approved_at"])
@@ -289,18 +303,143 @@ class ClaimsTests(LoopbackProcessFixture, BrowserFixture):
             """SELECT actor_id, decided_at FROM claim_decisions
                WHERE claim_id=%s AND revision=2 AND action='approve'""",
             (claim_id,)).fetchone()
-        self.assertIsNotNone(decision["actor_id"])
+        self.assertEqual(reviewer_id, decision["actor_id"])
         self.assertIsNotNone(decision["decided_at"])
         # Replaying the approve command returns the same receipt and changes nothing.
-        status, replay = self.post_claim(manager, approve_payload)
+        status, replay = self.post_claim(reviewer, approve_payload)
         self.assertEqual(201, status, replay)
         self.assertEqual(approved, replay)
         self.assertEqual(4, self.fixture.owner.execute(
             "SELECT count(*) AS n FROM claim_decisions").fetchone()["n"])
 
+    def test_claim_return_and_approve_require_independent_actor(self):
+        setup = self.setup_basis()
+        manager = setup["manager"]
+        reviewer, reviewer_id = self.independent_manager()
+        party_id, certificate = setup["party_id"], setup["certificate_id"]
+        manager_id = self.manager["account"]
+
+        status, draft = self.post_claim(
+            manager, self.create_payload(party_id, 30_000_000, certificate))
+        self.assertEqual(201, status, draft)
+        claim_id = draft["claim_id"]
+        status, submitted = self.post_claim(manager, dict(
+            action="submit", key=str(uuid4()), claim_id=claim_id, revision=1))
+        self.assertEqual(201, status, submitted)
+        self.assertEqual(1, self.claim_decision_count(claim_id))
+
+        # OD-2/OD-3: the creator/submitter may neither return nor approve
+        # their own claim, at any amount. Denial is 403 and leaves no
+        # decision row and no receipt; the claim stays submitted.
+        for payload in (dict(action="return", reason="Tự trả lại"),
+                        dict(action="approve", note="Tự duyệt")):
+            key = str(uuid4())
+            status, error = self.post_claim(manager, dict(
+                key=key, claim_id=claim_id, revision=1, **payload))
+            self.assertEqual(403, status, error)
+            self.assertEqual(1, self.claim_decision_count(claim_id))
+            self.assertEqual(0, self.claim_receipt_count(manager_id, key))
+            status, detail = self.read_claim(manager, claim_id)
+            self.assertEqual(200, status, detail)
+            self.assertEqual("submitted", detail["state"])
+
+        # An independent manager returns revision 1; the author amends and
+        # resubmits revision 2, but still cannot approve it (cross-revision:
+        # creator/submitter/amender of any revision is barred claim-wide).
+        status, returned = self.post_claim(reviewer, dict(
+            action="return", key=str(uuid4()), claim_id=claim_id, revision=1,
+            reason="Cần sửa số tiền"))
+        self.assertEqual(201, status, returned)
+        status, amended = self.post_claim(
+            manager, self.amend_payload(claim_id, 1, 28_000_000, certificate))
+        self.assertEqual(201, status, amended)
+        status, resubmitted = self.post_claim(manager, dict(
+            action="submit", key=str(uuid4()), claim_id=claim_id, revision=2))
+        self.assertEqual(201, status, resubmitted)
+        self.assertEqual(3, self.claim_decision_count(claim_id))
+        key = str(uuid4())
+        status, error = self.post_claim(manager, dict(
+            action="approve", key=key, claim_id=claim_id, revision=2, note=None))
+        self.assertEqual(403, status, error)
+        self.assertEqual(3, self.claim_decision_count(claim_id))
+        self.assertEqual(0, self.claim_receipt_count(manager_id, key))
+
+        # The independent reviewer approves, and the exact committed retry
+        # by the original approver still returns its receipt unchanged.
+        approve_payload = dict(action="approve", key=str(uuid4()),
+                               claim_id=claim_id, revision=2, note="Đã duyệt")
+        status, approved = self.post_claim(reviewer, approve_payload)
+        self.assertEqual(201, status, approved)
+        self.assertEqual("approved", approved["state"])
+        self.assertEqual(str(reviewer_id), approved["approved_by"])
+        status, replay = self.post_claim(reviewer, approve_payload)
+        self.assertEqual(201, status, replay)
+        self.assertEqual(approved, replay)
+        self.assertEqual(4, self.claim_decision_count(claim_id))
+        self.assertEqual(1, self.claim_receipt_count(
+            reviewer_id, approve_payload["key"]))
+
+    def test_claim_deciders_must_differ_from_creator_amender_and_submitter(self):
+        setup = self.setup_basis()
+        creator, party_id, certificate = (setup["manager"], setup["party_id"],
+                                          setup["certificate_id"])
+        creator_id = self.manager["account"]
+        reviewer, _ = self.independent_manager("manager-b")
+        amender, amender_id = self.independent_manager("manager-c")
+        submitter, submitter_id = self.independent_manager("manager-d")
+        actors = (("creator", creator, creator_id), ("amender", amender, amender_id),
+                  ("submitter", submitter, submitter_id))
+
+        status, draft = self.post_claim(
+            creator, self.create_payload(party_id, 30_000_000, certificate))
+        self.assertEqual(201, status, draft)
+        claim_id = draft["claim_id"]
+        status, submitted = self.post_claim(creator, dict(
+            action="submit", key=str(uuid4()), claim_id=claim_id, revision=1))
+        self.assertEqual(201, status, submitted)
+        status, returned = self.post_claim(reviewer, dict(
+            action="return", key=str(uuid4()), claim_id=claim_id, revision=1,
+            reason="Cần bản sửa đổi"))
+        self.assertEqual(201, status, returned)
+        status, amended = self.post_claim(
+            amender, self.amend_payload(claim_id, 1, 28_000_000, certificate))
+        self.assertEqual(201, status, amended)
+        status, resubmitted = self.post_claim(submitter, dict(
+            action="submit", key=str(uuid4()), claim_id=claim_id, revision=2))
+        self.assertEqual(201, status, resubmitted)
+        self.assertEqual(3, self.claim_decision_count(claim_id))
+
+        # Each preparer role is barred claim-wide from both decisions: the
+        # creator (who also submitted revision 1), the amender of revision 2
+        # and the submitter of revision 2 -- including the submitter
+        # returning their own submission. Every denial leaves state intact.
+        for label, caller, account_id in actors:
+            for payload in (dict(action="return", reason="Tự trả lại"),
+                            dict(action="approve", note="Tự duyệt")):
+                with self.subTest(actor=label, action=payload["action"]):
+                    key = str(uuid4())
+                    status, error = self.post_claim(caller, dict(
+                        key=key, claim_id=claim_id, revision=2, **payload))
+                    self.assertEqual(403, status, error)
+                    self.assertEqual(3, self.claim_decision_count(claim_id))
+                    self.assertEqual(0, self.claim_receipt_count(account_id, key))
+        status, detail = self.read_claim(reviewer, claim_id)
+        self.assertEqual(200, status, detail)
+        self.assertEqual("submitted", detail["state"])
+
+        # Only a manager who never created, amended or submitted any
+        # revision of this claim may approve it.
+        status, approved = self.post_claim(reviewer, dict(
+            action="approve", key=str(uuid4()), claim_id=claim_id, revision=2,
+            note="Đã duyệt"))
+        self.assertEqual(201, status, approved)
+        self.assertEqual("approved", approved["state"])
+        self.assertEqual(4, self.claim_decision_count(claim_id))
+
     def test_shared_certificate_capacity_is_released_by_return(self):
         setup = self.setup_basis()
         manager, party_id, certificate = setup["manager"], setup["party_id"], setup["certificate_id"]
+        reviewer, _ = self.independent_manager()
         status, first = self.post_claim(
             manager, self.create_payload(party_id, 18_000_000, certificate))
         self.assertEqual(201, status, first)
@@ -313,7 +452,7 @@ class ClaimsTests(LoopbackProcessFixture, BrowserFixture):
         status, error = self.post_claim(manager, dict(
             action="submit", key=str(uuid4()), claim_id=second["claim_id"], revision=1))
         self.assertEqual(409, status, error)
-        status, returned = self.post_claim(manager, dict(
+        status, returned = self.post_claim(reviewer, dict(
             action="return", key=str(uuid4()), claim_id=first["claim_id"], revision=1,
             reason="Tách khối lượng cho lần sau"))
         self.assertEqual(201, status, returned)

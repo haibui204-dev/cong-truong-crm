@@ -23,6 +23,7 @@ class ClaimsPilotTests(BrowserFixture):
     release = _ClaimsFixtures.release
     released_measurement = _ClaimsFixtures.released_measurement
     counterparty = _ClaimsFixtures.counterparty
+    qs_callers = _ClaimsFixtures.qs_callers
     setup_basis = _ClaimsFixtures.setup_basis
     create_payload = _ClaimsFixtures.create_payload
     amend_payload = _ClaimsFixtures.amend_payload
