@@ -59,20 +59,31 @@ function allowanceRow(item) {
   li.append(el("strong",`${item.boq_code} — ${item.boq_name} · tối đa ${item.limit_quantity} ${item.unit} · v${item.version}`));
   li.append(el("p",`Đã thi công (cơ sở định mức) ${item.consumption.installed_quantity} ${item.unit} · còn lại ${item.remaining_quantity} ${item.unit}`));
   li.append(el("p",`Kho đã xuất ròng (cơ sở riêng, chưa cộng vào định mức) ${item.consumption.stock_issued_quantity ?? "chưa rõ"} ${item.unit}`));
-  if (item.over_limit) li.append(el("p","⚠ Vượt định mức — đã gắn cờ, không tự cắt bớt."));
+  if (item.status==="pending_approval") li.append(el("p","Chưa có định mức hiệu lực — đang chờ phê duyệt."));
+  else if (item.over_limit) li.append(el("p","⚠ Vượt định mức — đã gắn cờ, không tự cắt bớt."));
   else li.append(el("p","Trong định mức."));
+  const hasPending=item.pending_version!==null && item.pending_version!==undefined;
+  if (hasPending) li.append(el("p",`Chờ phê duyệt (chưa hiệu lực): v${item.pending_version} · tối đa ${item.pending_limit_quantity ?? item.limit_quantity} ${item.unit}`));
   const history=el("ul","");
   for (const version of item.history) {
     history.append(el("li",`v${version.version}: ${version.limit_quantity} ${item.unit}`+
-      (version.reason ? ` · ${version.reason}` : "")+` · ${version.actor}`));
+      (version.reason ? ` · ${version.reason}` : "")+` · ${version.actor}`+
+      (version.status==="pending" ? " · chờ duyệt" : version.status ? " · đã duyệt" : "")));
   }
   li.append(history);
-  const edit=el("button","Sửa định mức"); edit.type="button";
-  edit.onclick=()=>{ if (pendingWrites.has(`revise_allowance:${item.allowance_id}`)) { notice(pendingWriteNotice()); return; }
-    revising={item}; $("revise-allowance-target").textContent=`${item.boq_code} v${item.version}`;
-    $("revise-allowance-limit").value=item.limit_quantity; $("revise-allowance-reason").value="";
-    $("revise-allowance-form").hidden=false; $("revise-allowance-reason").focus(); };
-  li.append(edit);
+  if (hasPending) {
+    const approve=el("button","Phê duyệt định mức"); approve.type="button";
+    approve.onclick=()=>run(()=>supplyCommand({action:"approve_allowance",
+      allowance_id:item.allowance_id,version:item.pending_version}));
+    li.append(approve);
+  } else {
+    const edit=el("button","Sửa định mức"); edit.type="button";
+    edit.onclick=()=>{ if (pendingWrites.has(`revise_allowance:${item.allowance_id}`)) { notice(pendingWriteNotice()); return; }
+      revising={item}; $("revise-allowance-target").textContent=`${item.boq_code} v${item.version}`;
+      $("revise-allowance-limit").value=item.limit_quantity; $("revise-allowance-reason").value="";
+      $("revise-allowance-form").hidden=false; $("revise-allowance-reason").focus(); };
+    li.append(edit);
+  }
   return li;
 }
 function orderRow(item) {
@@ -164,6 +175,9 @@ function matchesWrite(result,payload) {
         && Number.isInteger(result.boq_version) && typeof result.unit==="string"
         && quantityText(result.limit_quantity)===quantityText(payload.limit_quantity)
         && result.reason===payload.reason;
+    case "approve_allowance":
+      return sameId(result.allowance_id,payload.allowance_id)
+        && result.version===payload.version && result.status==="approved";
     case "purchase_order":
       return validId(result.purchase_order_id) && sameId(result.supplier_id,payload.supplier_id)
         && result.code===payload.code && result.state==="draft" && result.version===1
@@ -187,11 +201,11 @@ function matchesWrite(result,payload) {
 // One reusable pending-write helper for every supply form: the payload and
 // key are minted once and kept until a matching receipt is confirmed.
 const WRITES={
-  allowance:{url:allowancesBase,form:"allowance-form",success:"Đã lưu định mức.",
+  allowance:{url:allowancesBase,form:"allowance-form",success:"Đã đề xuất định mức (chờ phê duyệt).",
     build:()=>({action:"allowance",boq_version:Number($("allowance-boq-version").value),
       boq_item_id:$("allowance-boq-item").value,unit:$("allowance-unit").value,
       limit_quantity:$("allowance-limit").value})},
-  revise_allowance:{url:allowancesBase,form:"revise-allowance-form",success:"Đã lưu phiên bản định mức mới.",
+  revise_allowance:{url:allowancesBase,form:"revise-allowance-form",success:"Đã đề xuất phiên bản định mức mới (chờ phê duyệt).",
     build:()=>{ if (!revising) throw new Error("Hãy chọn định mức cần sửa.");
       return {action:"revise_allowance",allowance_id:revising.item.allowance_id,
         expected_version:revising.item.version,limit_quantity:$("revise-allowance-limit").value,
@@ -209,9 +223,10 @@ const WRITES={
 function slotFor(payload) {
   if (payload.action==="issue" || payload.action==="cancel") return `${payload.action}:${payload.purchase_order_id}`;
   if (payload.action==="revise_allowance") return `revise_allowance:${payload.allowance_id}`;
+  if (payload.action==="approve_allowance") return `approve_allowance:${payload.allowance_id}:${payload.version}`;
   return payload.action;
 }
-const ISSUE_SUCCESS="Đã phát hành đơn mua.";
+const ACTION_SUCCESS={issue:"Đã phát hành đơn mua.",approve_allowance:"Đã phê duyệt định mức."};
 function finishWrite(slot,command) {
   pendingWrites.delete(slot); syncPendingControls();
   const spec=WRITES[command.spec];
@@ -232,7 +247,7 @@ function finishWrite(slot,command) {
   if (command.spec==="cancel" && cancelling && cancelling.item.purchase_order_id===command.payload.purchase_order_id) {
     cancelling=null; $("cancel-order-form").hidden=true;
   }
-  return spec ? spec.success : ISSUE_SUCCESS;
+  return spec ? spec.success : (ACTION_SUCCESS[command.spec] || "Đã ghi.");
 }
 async function refreshAfterWrite(message) {
   try {
@@ -277,7 +292,7 @@ async function supplyCommand(payload) {
     notice(pendingWriteNotice());
     return;
   }
-  const url=payload.action==="allowance" || payload.action==="revise_allowance" ? allowancesBase : ordersBase;
+  const url=payload.action==="allowance" || payload.action==="revise_allowance" || payload.action==="approve_allowance" ? allowancesBase : ordersBase;
   const command=prior || {key:crypto.randomUUID(),fingerprint,payload,url,spec:payload.action};
   pendingWrites.set(slot,command); syncPendingControls();
   await sendWrite(slot,command,Boolean(prior));

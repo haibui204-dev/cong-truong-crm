@@ -28,7 +28,7 @@
 </section>
 <section class="card">
   <h2>Giao nhận theo đơn mua</h2>
-  <p class="hint">Chỉ nhận hàng cho đơn đã phát hành; còn lại = đã đặt − đã nhận, không âm.</p>
+  <p class="hint">Chỉ nhận hàng cho đơn đã phát hành; còn lại = đã đặt − đã nhận, không âm. Người nhận hàng phải khác người phát hành đơn.</p>
   <ul id="deliveries" aria-label="Danh sách giao nhận"></ul>
   <button id="more-deliveries" type="button" hidden>Tải thêm giao nhận</button>
   <form id="receipt-form">
@@ -69,7 +69,7 @@
   </form>
   <form id="reverse-form" hidden>
     <h3>Đảo bút toán <span id="reverse-target"></span></h3>
-    <p>Đảo bút toán tham chiếu đúng bút toán gốc; có thể đảo một phần, không sửa hoặc xóa bút toán gốc.</p>
+    <p>Đảo bút toán tham chiếu đúng bút toán gốc; có thể đảo một phần, không sửa hoặc xóa bút toán gốc. Người đảo phải khác người đã ghi bút toán gốc.</p>
     <label>Số lượng đảo<input id="reverse-quantity" required inputmode="decimal" pattern="(?:0\.[0-9]{1,3}|[1-9][0-9]{0,8}(?:\.[0-9]{1,3})?)"></label>
     <label>Lý do<textarea id="reverse-reason" required maxlength="1000"></textarea></label>
     <label>Ngày<input id="reverse-date" type="date" required></label>

@@ -45,6 +45,9 @@ function fixtureReceipt(p,mutate={}) {
   if (p.action==="revise_allowance") return {action:"revise_allowance",allowance_id:p.allowance_id,
     version:p.expected_version+1,supersedes_version:p.expected_version,boq_version:1,boq_item_id:boqItem,
     unit:"m3",limit_quantity:pad(p.limit_quantity),reason:p.reason,...mutate};
+  if (p.action==="approve_allowance") return {action:"approve_allowance",allowance_id:p.allowance_id,
+    version:p.version,supersedes_version:p.version-1,boq_version:1,boq_item_id:boqItem,
+    unit:"m3",limit_quantity:"10.000",reason:null,status:"approved",...mutate};
   if (p.action==="purchase_order") return {action:"purchase_order",purchase_order_id:newOrder,
     supplier_id:p.supplier_id,code:p.code,state:"draft",version:1,
     lines:p.lines.map(line=>({line_id:orderLine,position:1,boq_version:line.boq_version,
@@ -149,6 +152,25 @@ test("all five supply write shapes confirm and refresh with one minted key each"
     if (setup==="cancel") assert.equal(p.get("cancel-order-form").hidden,true);
   }
 });
+test("pending allowance proposal offers approve and confirms with one key",async()=>{
+  const pending={...allowanceFixture(),effective_version:2,pending_version:3,
+    pending_limit_quantity:"12.000",approval_status:"pending",
+    history:[...allowanceFixture().history,{version:3,limit_quantity:"12.000",unit:"m3",
+      reason:"Tăng định mức",actor:"Hiện trường A",status:"pending"}]};
+  const p=await startPreview(call=>{
+    if (call.method==="GET" && call.path==="allowances")
+      return [200,{account_id:account,items:[pending],after:null}];
+  });
+  await p.findButton("allowances","Phê duyệt định mức").onclick();
+  assert.match(p.get("notice").textContent,/^Đã phê duyệt định mức/);
+  assert.equal(p.get("pending-panel").hidden,true);
+  assert.equal(p.keyCount(),1);
+  const posts=p.calls.filter(c=>c.method==="POST");
+  assert.equal(posts.length,1);
+  assert.equal(posts[0].body.action,"approve_allowance");
+  assert.equal(posts[0].body.version,3);
+  assert.equal(posts[0].body.key,"key-1");
+});
 test("dropped issue response after commit: check-write confirms exactly one effect",async()=>{
   let original, checks=0;
   const p=await startPreview(call=>{
@@ -193,7 +215,7 @@ test("malformed allowance 2xx stays pending until matching replay",async()=>{
   assert.match(p.get("notice").textContent,/^Chưa xác nhận/);
   assert.equal(p.get("allowance-limit").value,"10.000");
   await p.click("retry-write");
-  assert.match(p.get("notice").textContent,/^Đã lưu định mức/);
+  assert.match(p.get("notice").textContent,/^Đã đề xuất định mức/);
   assert.equal(p.get("allowance-limit").value,"");
   assert.deepEqual(p.calls.filter(c=>c.method==="POST").map(c=>c.body.key),["key-1","key-1"]);
 });
@@ -209,7 +231,7 @@ test("definitive allowance conflict clears pending; corrected intent mints a fre
   deny=false;
   p.get("allowance-limit").value="12.000";
   await p.submit("allowance-form");
-  assert.match(p.get("notice").textContent,/^Đã lưu định mức/);
+  assert.match(p.get("notice").textContent,/^Đã đề xuất định mức/);
   assert.equal(p.keyCount(),2);
   assert.deepEqual(p.calls.filter(c=>c.method==="POST").map(c=>c.body.key),["key-1","key-2"]);
 });
