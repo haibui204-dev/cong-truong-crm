@@ -9,7 +9,8 @@ const WRITES={
   recognize:{button:"recognize",fields:["recognize-claim","recognize-revision"],clear:["recognize-claim"],label:"ghi nhận công nợ",success:"Đã ghi nhận công nợ."},
   evidence:{button:"record-evidence",fields:["evidence-party","evidence-amount","evidence-date","evidence-reference"],clear:["evidence-amount","evidence-date","evidence-reference"],label:"ghi chứng từ",success:"Đã ghi chứng từ thanh toán."},
   allocate:{button:"allocate",fields:["allocate-evidence","allocate-payable","allocate-amount"],clear:["allocate-amount"],label:"phân bổ",success:"Đã phân bổ thanh toán."},
-  adjust:{button:"adjust",fields:["adjust-payable","adjust-delta","adjust-reason"],clear:["adjust-delta","adjust-reason"],label:"điều chỉnh",success:"Đã ghi điều chỉnh công nợ."}
+  propose_adjustment:{button:"propose-adjustment",fields:["adjust-payable","adjust-delta","adjust-reason"],clear:["adjust-delta","adjust-reason"],label:"đề xuất điều chỉnh",success:"Đã đề xuất điều chỉnh, chờ phê duyệt độc lập."},
+  approve_adjustment:{button:"approve-adjustment",fields:["approve-adjustment-id"],clear:["approve-adjustment-id"],label:"phê duyệt điều chỉnh",success:"Đã phê duyệt điều chỉnh."}
 };
 const PENDING_NOTICE="Chưa xác nhận lệnh đã được ghi. Kiểm tra kết quả ghi hoặc gửi lại lệnh gốc trong thẻ này. Không tải lại trang hoặc tạo lệnh mới.";
 let accountId=null, busy=false, pending=null, currentDetail=null;
@@ -72,7 +73,7 @@ function renderPayable(result) {
   }
   const adjustments=$("payable-adjustments"); adjustments.replaceChildren();
   for (const row of result.adjustments || []) {
-    adjustments.append(el("li",`Điều chỉnh ${money(row.delta_vnd)} VND · ${row.reason}`));
+    adjustments.append(el("li",`Điều chỉnh ${money(row.delta_vnd)} VND · ${row.reason} · ${row.status==="pending" ? "chờ phê duyệt" : "đã duyệt"}`));
   }
 }
 function resetDetail(message="") {
@@ -147,9 +148,15 @@ function matchesReceipt(r,p) {
         && validId(a.allocation_id) && sameId(a.payable_id,target.payable_id)
         && a.amount_vnd===target.amount_vnd && nonNegative(a.payable_allocated_vnd) && nonNegative(a.payable_remaining_vnd);
     }
-    case "adjust":
+    case "propose_adjustment":
       return validId(r.adjustment_id) && sameId(r.payable_id,p.payable_id) && r.delta_vnd===p.delta_vnd
-        && r.reason===p.reason && Number.isInteger(r.adjustment_vnd) && nonNegative(r.remaining_vnd);
+        && r.reason===p.reason && r.status==="pending" && validId(r.proposed_by)
+        && r.approved_by==null && Number.isInteger(r.adjustment_vnd) && nonNegative(r.remaining_vnd);
+    case "approve_adjustment":
+      return validId(r.adjustment_id) && sameId(r.adjustment_id,p.adjustment_id) && validId(r.payable_id)
+        && Number.isInteger(r.delta_vnd) && r.delta_vnd!==0 && typeof r.reason==="string" && r.reason
+        && r.status==="approved" && validId(r.proposed_by) && validId(r.approved_by)
+        && Number.isInteger(r.adjustment_vnd) && nonNegative(r.remaining_vnd);
   }
   return false;
 }
@@ -235,13 +242,20 @@ async function allocate() {
   }
   await saveWrite({action:"allocate",evidence_id:evidence,allocations:[{payable_id:payable,amount_vnd:amount}]});
 }
-async function adjust() {
+async function proposeAdjustment() {
   const payable=$("adjust-payable").value.trim(), delta=Number($("adjust-delta").value);
   const reason=commandText($("adjust-reason").value);
   if (!UUID.test(payable) || !Number.isSafeInteger(delta) || delta===0 || !reason) {
     notice("Kiểm tra lại công nợ, chênh lệch và lý do điều chỉnh."); return;
   }
-  await saveWrite({action:"adjust",payable_id:payable,delta_vnd:delta,reason});
+  await saveWrite({action:"propose_adjustment",payable_id:payable,delta_vnd:delta,reason});
+}
+async function approveAdjustment() {
+  const adjustment=$("approve-adjustment-id").value.trim();
+  if (!UUID.test(adjustment)) {
+    notice("Kiểm tra lại mã điều chỉnh đã đề xuất."); return;
+  }
+  await saveWrite({action:"approve_adjustment",adjustment_id:adjustment});
 }
 document.addEventListener("DOMContentLoaded",()=>{
   if (!payablesBase) {
@@ -255,7 +269,8 @@ document.addEventListener("DOMContentLoaded",()=>{
   $("recognize").addEventListener("click",recognize);
   $("record-evidence").addEventListener("click",recordEvidence);
   $("allocate").addEventListener("click",allocate);
-  $("adjust").addEventListener("click",adjust);
+  $("propose-adjustment").addEventListener("click",proposeAdjustment);
+  $("approve-adjustment").addEventListener("click",approveAdjustment);
   accountId=new URLSearchParams(location.search).get("account");
   return loadAll();
 });

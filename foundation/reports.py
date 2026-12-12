@@ -131,7 +131,8 @@ def _claims(db, project, start, end, cutoff):
             sum(p.amount_vnd)::bigint AS recognized_vnd,
             COALESCE((SELECT sum(a.delta_vnd) FROM payable_adjustments a
                        WHERE a.workspace_id=p.workspace_id AND a.project_id=p.project_id
-                         AND a.payable_id=p.id AND a.adjusted_at < %s), 0)::bigint AS adjustment_vnd,
+                         AND a.payable_id=p.id AND a.status='approved'
+                         AND a.approved_at < %s), 0)::bigint AS adjustment_vnd,
             COALESCE((SELECT sum(x.amount_vnd) FROM payable_allocations x
                        WHERE x.workspace_id=p.workspace_id AND x.project_id=p.project_id
                          AND x.payable_id=p.id AND x.allocated_at < %s), 0)::bigint AS allocated_vnd,
