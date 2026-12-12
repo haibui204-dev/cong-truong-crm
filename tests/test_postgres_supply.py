@@ -51,7 +51,7 @@ class SupplyTests(LoopbackProcessFixture, BrowserFixture):
     def released_quantity(self, member, manager, item_id, day, quantity, unit="m3"):
         """Drive the Slice C path: approved diary, recorded and released measurement."""
         status, receipt = self.http(member, "POST", self.diary_path, dict(
-            action="save", key=str(uuid4()), diary_date=day, base_revision=0,
+            action="save", key=str(uuid4()), diary_date=day, base_revision=0, version=0,
             schedule_item_id=item_id, crew="Tổ móng A", work_done="Thi công hạng mục",
             weather="sunny", temperature_c=28, conditions_note=None, labor=[], materials=[]))
         self.assertEqual(201, status, receipt)

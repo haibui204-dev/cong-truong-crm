@@ -265,6 +265,7 @@ function collectRows(container, fields, keyField) {
 function savePayload() {
   const payload={action:"save",key:crypto.randomUUID(),diary_date:$("diary-date").value,
     base_revision: mode==="new" ? 0 : day.revision,
+    version: mode==="new" ? 0 : day.version,
     schedule_item_id: mode==="new" ? $("schedule-item").value : day.revision_detail.schedule_item_id,
     crew:$("crew").value.trim(),work_done:$("work-done").value.trim(),weather:$("weather").value,
     temperature_c:integerOrNull($("temperature").value),conditions_note:$("conditions").value.trim() || null,
