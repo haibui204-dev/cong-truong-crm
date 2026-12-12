@@ -1068,7 +1068,7 @@ class BoqUpgradeTests(BrowserFixture):
                           "016_certification.sql", "017_claims_advances.sql",
                           "018_payables.sql", "019_budget_cashflow.sql",
                           "020_successor_debit.sql", "021_claim_list_indexes.sql",
-                          "022_payable_adjustment_approval.sql"],
+                          "022_payable_adjustment_approval.sql", "023_allowance_approval.sql"],
                          [row["name"] for row in after[7:]])
         fixture.migrate()
         fixture.configure()

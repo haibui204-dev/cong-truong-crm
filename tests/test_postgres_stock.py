@@ -52,6 +52,11 @@ class StockTests(LoopbackProcessFixture, BrowserFixture):
             action="issue", key=str(uuid4()), purchase_order_id=order_id,
             expected_version=expected_version))
 
+    def other_manager(self, login):
+        """Distinct manager account for OD-6 issuer/reverser actors."""
+        client, account_id = self.independent_manager(login)
+        return client, account_id
+
     def create_site(self, manager, code, name=None):
         return self.http(manager, "POST", self.sites_path, dict(
             action="site", key=str(uuid4()), code=code, name=name or "Kho " + code))
@@ -129,10 +134,20 @@ class StockTests(LoopbackProcessFixture, BrowserFixture):
         status, order = self.create_order(manager, supplier["counterparty_id"], version=version,
                                           item=item, quantity="10.000", price="1000")
         self.assertEqual(201, status, order)
-        self.assertEqual(201, self.issue_order(manager, order["purchase_order_id"])[0])
+        # OD-6 chain: manager creates, a second manager issues, manager
+        # (creator, not issuer) receives, a distinct actor reverses.
+        issuer, _ = self.other_manager("manager-issuer")
+        self.assertEqual(403, self.issue_order(manager, order["purchase_order_id"])[0])
+        self.assertEqual(201, self.issue_order(issuer, order["purchase_order_id"])[0])
         line_id = order["lines"][0]["line_id"]
         status, site = self.create_site(manager, "KHO-A", "Kho công trường A")
         self.assertEqual(201, status, site)
+        # The issuer cannot receive their own issued order's goods.
+        self.assertEqual(403, self.record_receipt(
+            issuer, order["purchase_order_id"], site["site_id"], "2026-12-05",
+            [(line_id, "1.000")])[0])
+        self.assertEqual(0, self.db.execute(
+            "SELECT count(*) AS n FROM stock_movements").fetchone()["n"])
 
         # Two partial deliveries against one order reconcile the remaining quantity.
         status, first = self.record_receipt(manager, order["purchase_order_id"],
@@ -158,7 +173,11 @@ class StockTests(LoopbackProcessFixture, BrowserFixture):
         status, issued = self.stock_change(manager, self.issue_payload(
             site["site_id"], item, version=version, quantity="7.000", day="2026-12-07"))
         self.assertEqual(201, status, issued)
-        status, returned = self.stock_change(manager, self.reverse_payload(
+        # OD-6 executor-distinct reversal: the original actor cannot reverse.
+        self.assertEqual(403, self.stock_change(manager, self.reverse_payload(
+            issued["movement_id"], quantity="2.000", reason="Tự đảo bút toán",
+            day="2026-12-08"))[0])
+        status, returned = self.stock_change(issuer, self.reverse_payload(
             issued["movement_id"], quantity="2.000", reason="Trả lại công trường",
             day="2026-12-08"))
         self.assertEqual(201, status, returned)
@@ -197,7 +216,8 @@ class StockTests(LoopbackProcessFixture, BrowserFixture):
         status, order = self.create_order(manager, supplier["counterparty_id"], version=version,
                                           item=item, quantity="10.000")
         self.assertEqual(201, status, order)
-        self.issue_order(manager, order["purchase_order_id"])
+        issuer, _ = self.other_manager("manager-issuer")
+        self.assertEqual(201, self.issue_order(issuer, order["purchase_order_id"])[0])
         line_id = order["lines"][0]["line_id"]
         site = self.create_site(manager, "KHO-A")[1]
 
@@ -248,7 +268,8 @@ class StockTests(LoopbackProcessFixture, BrowserFixture):
         status, order = self.create_order(manager, supplier["counterparty_id"], version=version,
                                           item=item, quantity="10.000")
         self.assertEqual(201, status, order)
-        self.issue_order(manager, order["purchase_order_id"])
+        issuer, _ = self.other_manager("manager-issuer")
+        self.assertEqual(201, self.issue_order(issuer, order["purchase_order_id"])[0])
         site = self.create_site(manager, "KHO-A")[1]
         payload = self.receipt_payload(order["purchase_order_id"], site["site_id"],
                                        "2026-12-05", [(order["lines"][0]["line_id"], "6.000")])
@@ -292,7 +313,8 @@ class StockTests(LoopbackProcessFixture, BrowserFixture):
         status, order = self.create_order(manager, supplier["counterparty_id"], version=version,
                                           item=item, quantity="10.000")
         self.assertEqual(201, status, order)
-        self.issue_order(manager, order["purchase_order_id"])
+        issuer, _ = self.other_manager("manager-issuer")
+        self.assertEqual(201, self.issue_order(issuer, order["purchase_order_id"])[0])
         first = self.create_site(manager, "KHO-A")
         second = self.create_site(manager, "KHO-B")
         self.assertEqual((201, 201), (first[0], second[0]))
@@ -320,8 +342,12 @@ class StockTests(LoopbackProcessFixture, BrowserFixture):
         self.assert_invariant(member)
 
         # A partial reversal references the original legs and moves stock back.
+        # OD-6: the transfer actor (manager) cannot reverse their own legs.
         outgoing = next(row for row in legs if row["direction"] == -1)
-        status, reversal = self.stock_change(manager, self.reverse_payload(
+        self.assertEqual(403, self.stock_change(manager, self.reverse_payload(
+            outgoing["movement_id"], quantity="1.500", reason="Tự đảo luân chuyển",
+            day="2026-12-07"))[0])
+        status, reversal = self.stock_change(issuer, self.reverse_payload(
             outgoing["movement_id"], quantity="1.500", reason="Hủy một phần luân chuyển",
             day="2026-12-07"))
         self.assertEqual(201, status, reversal)
@@ -340,7 +366,7 @@ class StockTests(LoopbackProcessFixture, BrowserFixture):
         self.assert_invariant(member)
 
         # Reverse the remainder; the total stays 10 and a full reversal is final.
-        status, remainder = self.stock_change(manager, self.reverse_payload(
+        status, remainder = self.stock_change(issuer, self.reverse_payload(
             outgoing["movement_id"], quantity="2.500", reason="Đảo hết luân chuyển",
             day="2026-12-08"))
         self.assertEqual(201, status, remainder)
@@ -348,7 +374,7 @@ class StockTests(LoopbackProcessFixture, BrowserFixture):
         b = self.balance_for(member, second[1]["site_id"], item)
         self.assertEqual(("10.000", "0.000"),
                          (a["closing_quantity"], b["closing_quantity"]))
-        self.assertEqual(409, self.stock_change(manager, self.reverse_payload(
+        self.assertEqual(409, self.stock_change(issuer, self.reverse_payload(
             outgoing["movement_id"], quantity="0.500", reason="Đảo quá mức"))[0])
         self.assert_invariant(member)
 
@@ -377,7 +403,18 @@ class StockTests(LoopbackProcessFixture, BrowserFixture):
         self.assertEqual(409, self.record_receipt(
             manager, draft["purchase_order_id"], site["site_id"], "2026-12-05",
             [(line_id, "1.000")])[0])
-        self.issue_order(manager, draft["purchase_order_id"])
+        issuer, issuer_id = self.other_manager("manager-issuer")
+        self.assertEqual(201, self.issue_order(issuer, draft["purchase_order_id"])[0])
+        # OD-6 backstop: the issuer cannot receive by direct SQL either.
+        with self.assertRaises(errors.CheckViolation):
+            with self.db.transaction():
+                self.db.execute(
+                    """INSERT INTO delivery_receipts
+                       (workspace_id, project_id, id, purchase_order_id, site_id, code,
+                        received_on, created_by)
+                       VALUES (%s,%s,%s,%s,%s,'PN-DIRECT','2026-12-05',%s)""",
+                    (self.author["workspace"], self.author["project"], uuid4(),
+                     draft["purchase_order_id"], site["site_id"], issuer_id))
 
         # Validation happens before any row is written.
         for payload in (
@@ -487,6 +524,23 @@ class StockTests(LoopbackProcessFixture, BrowserFixture):
         movement_id = self.db.execute(
             "SELECT id FROM stock_movements WHERE kind='issue' UNION ALL "
             "SELECT id FROM stock_movements WHERE kind='receipt' LIMIT 1").fetchone()["id"]
+        # OD-6 backstop: the original actor cannot reverse by direct SQL.
+        original = self.db.execute(
+            "SELECT direction, site_id, boq_version, boq_item_id, unit, actor_id "
+            "FROM stock_movements WHERE id=%s", (movement_id,)).fetchone()
+        with self.assertRaises(errors.CheckViolation):
+            with self.db.transaction():
+                self.db.execute(
+                    """INSERT INTO stock_movements
+                       (workspace_id, project_id, id, kind, direction, quantity, site_id,
+                        boq_version, boq_item_id, unit, reverses_movement_id, reason,
+                        occurred_on, actor_id)
+                       VALUES (%s,%s,%s,'reversal',%s,1.000,%s,%s,%s,%s,%s,'Tự đảo trực tiếp',
+                               '2026-12-10',%s)""",
+                    (self.author["workspace"], self.author["project"], uuid4(),
+                     -original["direction"], original["site_id"], original["boq_version"],
+                     original["boq_item_id"], original["unit"], movement_id,
+                     original["actor_id"]))
         with self.assertRaises(errors.CheckViolation):
             with self.db.transaction():
                 self.db.execute("UPDATE stock_movements SET quantity=1.000 WHERE id=%s",

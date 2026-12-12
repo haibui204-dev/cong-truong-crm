@@ -17,7 +17,7 @@ from uuid import uuid4
 
 from foundation.migrate import MIGRATIONS, apply
 from test_postgres_payables_keyset_upgrade import (
-    APPROVAL, PAGINATION, ledger, payable_money, pre_022_runtime_columns)
+    ALLOWANCE, APPROVAL, PAGINATION, ledger, payable_money, pre_022_runtime_columns)
 import test_postgres_budget as budget_fixtures
 
 
@@ -84,8 +84,8 @@ class PayableAdjustmentUpgradeTests(unittest.TestCase):
 
         fixture.migrate()
         after = ledger(fixture)
-        self.assertEqual(before, after[:-1])
-        self.assertEqual(APPROVAL, after[-1]["name"])
+        self.assertEqual(before, after[:-2])
+        self.assertEqual([APPROVAL, ALLOWANCE], [row["name"] for row in after[-2:]])
         fixture.configure()
 
         row = owner.execute(

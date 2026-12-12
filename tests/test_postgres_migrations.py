@@ -1,8 +1,8 @@
 """Migration proofs on disposable owned schemas.
 
-Proof A applies 001-022 to a fresh non-superuser-owned schema.
+Proof A applies 001-023 to a fresh non-superuser-owned schema.
 Proof B provisions the exact Slice A set 001-007 with its original ledger and
-then runs the Slice B/C/D runner against the same schema, applying only 008-022
+then runs the Slice B/C/D runner against the same schema, applying only 008-023
 and leaving the 001-007 names and hashes byte-identical.
 """
 from hashlib import sha256
@@ -26,7 +26,7 @@ SLICE_D = ("012_counterparties_agreements.sql", "013_allowances_purchases.sql",
            "014_deliveries_stock.sql", "015_site_attendance.sql")
 SLICE_E = ("016_certification.sql", "017_claims_advances.sql", "018_payables.sql",
            "019_budget_cashflow.sql", "020_successor_debit.sql", "021_claim_list_indexes.sql",
-           "022_payable_adjustment_approval.sql")
+           "022_payable_adjustment_approval.sql", "023_allowance_approval.sql")
 
 
 class MigrationProofTests(unittest.TestCase):
@@ -42,7 +42,7 @@ class MigrationProofTests(unittest.TestCase):
             self.assertEqual(sha256(path.read_bytes()).hexdigest(), row["sha256"],
                              row["name"])
 
-    def test_fresh_owned_schema_applies_001_through_022_and_reruns_idempotently(self):
+    def test_fresh_owned_schema_applies_001_through_023_and_reruns_idempotently(self):
         fixture = PostgresFixture(self)
         fixture.migrate()
         rows = self.ledger(fixture.owner)
@@ -78,7 +78,7 @@ class MigrationProofTests(unittest.TestCase):
         with self.assertRaises(errors.InsufficientPrivilege):
             runtime.execute("SELECT count(*) FROM schema_migrations").fetchone()
 
-    def test_slice_a_schema_applies_only_008_021_and_preserves_001_007_hashes(self):
+    def test_slice_a_schema_applies_only_008_023_and_preserves_001_007_hashes(self):
         fixture = PostgresFixture(self)
         with TemporaryDirectory(prefix="slice-a-migrations-") as directory:
             for path in sorted(MIGRATIONS.glob("[0-9][0-9][0-9]_*.sql")):

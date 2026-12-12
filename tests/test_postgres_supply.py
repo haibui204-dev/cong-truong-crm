@@ -94,6 +94,16 @@ class SupplyTests(LoopbackProcessFixture, BrowserFixture):
             action="revise_allowance", key=str(uuid4()), allowance_id=allowance,
             expected_version=expected_version, limit_quantity=limit, reason=reason))
 
+    def approver(self, login="manager-approver"):
+        """Distinct manager account for OD-6 allowance approval / PO issue."""
+        client, _ = self.independent_manager(login)
+        return client
+
+    def approve_allowance(self, client, allowance_id, version, *, key=None):
+        return self.http(client, "POST", self.allowances_path, dict(
+            action="approve_allowance", key=key or str(uuid4()),
+            allowance_id=allowance_id, version=version))
+
     def order_payload(self, supplier, *, code=None, version=1, item=None, unit="m3",
                       quantity="10.000", price="1000"):
         return dict(action="purchase_order", key=str(uuid4()), supplier_id=supplier,
@@ -136,38 +146,85 @@ class SupplyTests(LoopbackProcessFixture, BrowserFixture):
         status, allowance = self.create_allowance(manager, version, items["MONG"]["id"],
                                                   limit="5.000")
         self.assertEqual(201, status, allowance)
-        self.assertEqual((1, "5.000", "m3"),
-                         (allowance["version"], allowance["limit_quantity"], allowance["unit"]))
+        self.assertEqual((1, "5.000", "m3", "pending"),
+                         (allowance["version"], allowance["limit_quantity"], allowance["unit"],
+                          allowance["status"]))
+        self.assertEqual(str(self.manager["account"]), allowance["proposed_by"])
+        self.assertIsNone(allowance["approved_by"])
+        # OD-6: a pending proposal is visible but non-effective -- no
+        # judgement until a different manager approves it.
+        row = self.allowance_by_item(member, items["MONG"]["id"])
+        self.assertEqual((None, 1, "pending", "pending_approval", False, None),
+                         (row["effective_version"], row["pending_version"],
+                          row["approval_status"], row["status"], row["over_limit"],
+                          row["remaining_quantity"]))
+        approver = self.approver()
+        commands_before = self.db.execute(
+            "SELECT count(*) AS n FROM supply_commands").fetchone()["n"]
+        self.assertEqual(403, self.approve_allowance(
+            manager, allowance["allowance_id"], 1)[0])
+        self.assertEqual(403, self.approve_allowance(
+            member, allowance["allowance_id"], 1)[0])
+        self.assertEqual(commands_before, self.db.execute(
+            "SELECT count(*) AS n FROM supply_commands").fetchone()["n"])
+        self.assertEqual("pending", self.db.execute(
+            "SELECT status FROM supply_allowance_versions WHERE version=1"
+        ).fetchone()["status"])
+        approve_payload = dict(action="approve_allowance", key=str(uuid4()),
+                               allowance_id=allowance["allowance_id"], version=1)
+        status, approved = self.http(approver, "POST", self.allowances_path, approve_payload)
+        self.assertEqual(201, status, approved)
+        self.assertEqual(("approved", 1), (approved["status"], approved["version"]))
+        # Exact replay of the committed approval returns its stored receipt.
+        self.assertEqual((201, approved),
+                         self.http(approver, "POST", self.allowances_path, approve_payload))
+        self.assertEqual(409, self.approve_allowance(
+            approver, allowance["allowance_id"], 1)[0])
         row = self.allowance_by_item(member, items["MONG"]["id"])
         self.assertEqual(("5.000", "6.000", "6.000", "0.000", "-1.000", True, "over_limit"),
                          (row["limit_quantity"], row["consumption"]["installed_quantity"],
                           row["consumption"]["total_quantity"],
                           row["consumption"]["stock_issued_quantity"],
                           row["remaining_quantity"], row["over_limit"], row["status"]))
+        self.assertEqual((1, None, "approved"), (row["effective_version"],
+                         row["pending_version"], row["approval_status"]))
         # Bases are explicit and separate (A2): the limit is judged on the
         # installed basis; net stock issued is reported alongside, not added.
         self.assertEqual("installed", row["consumption"]["basis"])
         self.assertEqual("net_issues_minus_issue_reversals",
                          row["consumption"]["stock_issued_basis"])
-        # The breach is a computed flag, not a clamp: raising the limit clears it.
+        # The breach is a computed flag, not a clamp: raising the limit clears
+        # it, but only once the revision is approved; the pending revision
+        # leaves the approved limit effective and cannot stack.
         revise_payload = dict(action="revise_allowance", key=str(uuid4()),
                               allowance_id=allowance["allowance_id"], expected_version=1,
                               limit_quantity="8.000",
                               reason="Bổ sung khối lượng theo phụ lục")
         status, revision = self.http(manager, "POST", self.allowances_path, revise_payload)
         self.assertEqual(201, status, revision)
-        self.assertEqual((2, 1, "8.000", "m3"),
+        self.assertEqual((2, 1, "8.000", "m3", "pending"),
                          (revision["version"], revision["supersedes_version"],
-                          revision["limit_quantity"], revision["unit"]))
+                          revision["limit_quantity"], revision["unit"], revision["status"]))
+        row = self.allowance_by_item(member, items["MONG"]["id"])
+        self.assertEqual(("5.000", 1, 2, "8.000", True, "over_limit"),
+                         (row["limit_quantity"], row["effective_version"],
+                          row["pending_version"], row["pending_limit_quantity"],
+                          row["over_limit"], row["status"]))
+        self.assertEqual(409, self.revise_allowance(
+            manager, allowance["allowance_id"], expected_version=2, limit="9.000")[0])
+        self.assertEqual(403, self.approve_allowance(
+            manager, allowance["allowance_id"], 2)[0])
+        status, approved2 = self.approve_allowance(approver, allowance["allowance_id"], 2)
+        self.assertEqual(201, status, approved2)
         row = self.allowance_by_item(member, items["MONG"]["id"])
         self.assertEqual(("8.000", "6.000", "2.000", False, "within_limit"),
                          (row["limit_quantity"], row["consumption"]["installed_quantity"],
                           row["remaining_quantity"], row["over_limit"], row["status"]))
         # Prior terms are preserved in the history, including the operator reason.
-        self.assertEqual([(1, "5.000", None, "Quản lý A"),
-                          (2, "8.000", "Bổ sung khối lượng theo phụ lục", "Quản lý A")],
+        self.assertEqual([(1, "5.000", None, "Quản lý A", "approved"),
+                          (2, "8.000", "Bổ sung khối lượng theo phụ lục", "Quản lý A", "approved")],
                          [(entry["version"], entry["limit_quantity"], entry["reason"],
-                           entry["actor"]) for entry in row["history"]])
+                           entry["actor"], entry["status"]) for entry in row["history"]])
         self.assertFalse(row["history_truncated"])
 
         # A stale revision is refused without a write; the stored command replays.
@@ -186,9 +243,14 @@ class SupplyTests(LoopbackProcessFixture, BrowserFixture):
         self.assertEqual(2, self.db.execute(
             "SELECT count(*) AS n FROM supply_allowance_versions").fetchone()["n"])
 
-        # A plain member reads but never writes; an outsider is denied entirely.
-        self.assertEqual(403, self.create_allowance(
-            member, version, items["THEP"]["id"], unit="kg", limit="1.000")[0])
+        # OD-6: a plain member may *propose* but never approve; an outsider
+        # is denied entirely.
+        status, proposed = self.create_allowance(
+            member, version, items["THEP"]["id"], unit="kg", limit="1.000")
+        self.assertEqual(201, status, proposed)
+        self.assertEqual("pending", proposed["status"])
+        self.assertEqual(403, self.approve_allowance(
+            member, proposed["allowance_id"], 1)[0])
         outsider = self.user(self.outsider)
         self.assertEqual(404, self.list_allowances(outsider)[0])
 
@@ -211,10 +273,18 @@ class SupplyTests(LoopbackProcessFixture, BrowserFixture):
                           order["lines"][0]["ordered_quantity"],
                           order["lines"][0]["received_quantity"],
                           order["lines"][0]["outstanding_quantity"]))
+        # OD-6: the creator cannot issue their own order (403, no write).
+        issuer = self.approver("manager-issuer")
+        self.assertEqual(403, self.http(manager, "POST", self.orders_path, dict(
+            action="issue", key=str(uuid4()),
+            purchase_order_id=order["purchase_order_id"], expected_version=1))[0])
+        self.assertEqual(1, self.db.execute(
+            "SELECT version FROM purchase_orders WHERE id=%s",
+            (order["purchase_order_id"],)).fetchone()["version"])
         issue_payload = dict(action="issue", key=str(uuid4()),
                              purchase_order_id=order["purchase_order_id"],
                              expected_version=1)
-        status, issued = self.http(manager, "POST", self.orders_path, issue_payload)
+        status, issued = self.http(issuer, "POST", self.orders_path, issue_payload)
         self.assertEqual(201, status, issued)
         self.assertEqual(("issued", 2), (issued["state"], issued["version"]))
         read = self.order_by_id(member, order["purchase_order_id"])
@@ -227,10 +297,10 @@ class SupplyTests(LoopbackProcessFixture, BrowserFixture):
         self.assertEqual("Công ty Vật liệu A", read["supplier_name"])
 
         # Replay and conflict semantics: same key+payload replays, changed payload 409.
-        status, replayed = self.http(manager, "POST", self.orders_path, issue_payload)
+        status, replayed = self.http(issuer, "POST", self.orders_path, issue_payload)
         self.assertEqual(201, status, replayed)
         self.assertEqual(issued, replayed)
-        self.assertEqual(409, self.http(manager, "POST", self.orders_path,
+        self.assertEqual(409, self.http(issuer, "POST", self.orders_path,
                                         dict(issue_payload, expected_version=2))[0])
         self.assertEqual(2, self.db.execute(
             "SELECT version FROM purchase_orders WHERE id=%s",
@@ -240,21 +310,23 @@ class SupplyTests(LoopbackProcessFixture, BrowserFixture):
         # actor under the original key on either supply base, and by nobody else.
         commands_before = self.db.execute(
             "SELECT count(*) AS n FROM supply_commands").fetchone()["n"]
-        status, looked_up = self.http(manager, "GET",
+        status, looked_up = self.http(issuer, "GET",
                                       self.orders_path + "/commands/" + issue_payload["key"])
         self.assertEqual((200, issued), (status, looked_up))
-        status, looked_up = self.http(manager, "GET",
+        status, looked_up = self.http(issuer, "GET",
                                       self.allowances_path + "/commands/" + issue_payload["key"])
         self.assertEqual((200, issued), (status, looked_up))
         self.assertEqual(404, self.http(member, "GET",
                                         self.orders_path + "/commands/" + issue_payload["key"])[0])
         self.assertEqual(404, self.http(manager, "GET",
+                                        self.orders_path + "/commands/" + issue_payload["key"])[0])
+        self.assertEqual(404, self.http(issuer, "GET",
                                         self.orders_path + "/commands/" + str(uuid4()))[0])
-        self.assertEqual(400, self.http(manager, "GET",
+        self.assertEqual(400, self.http(issuer, "GET",
                                         self.orders_path + "/commands/not-a-uuid")[0])
-        self.assertEqual(400, self.http(manager, "GET", self.orders_path
+        self.assertEqual(400, self.http(issuer, "GET", self.orders_path
                                         + "/commands/" + issue_payload["key"] + "?x=1")[0])
-        self.assertEqual(400, self.http(manager, "POST", self.orders_path
+        self.assertEqual(400, self.http(issuer, "POST", self.orders_path
                                         + "/commands/" + issue_payload["key"], issue_payload)[0])
         self.assertEqual(commands_before, self.db.execute(
             "SELECT count(*) AS n FROM supply_commands").fetchone()["n"])
@@ -273,7 +345,12 @@ class SupplyTests(LoopbackProcessFixture, BrowserFixture):
                 self.db.execute("UPDATE purchase_order_lines SET received_quantity=11.000"
                                 " WHERE order_id=%s", (order["purchase_order_id"],))
 
-        # Cancelling an issued order keeps its line history and blocks a later issue.
+        # OD-6: the issuer cannot cancel their own issuance; the creator
+        # (independent of the issuer) may. Cancelling keeps line history.
+        self.assertEqual(403, self.http(issuer, "POST", self.orders_path, dict(
+            action="cancel", key=str(uuid4()),
+            purchase_order_id=order["purchase_order_id"], expected_version=2,
+            reason="Người phát hành tự hủy"))[0])
         status, cancelled = self.http(manager, "POST", self.orders_path, dict(
             action="cancel", key=str(uuid4()),
             purchase_order_id=order["purchase_order_id"], expected_version=2,
@@ -286,7 +363,7 @@ class SupplyTests(LoopbackProcessFixture, BrowserFixture):
         self.assertEqual(("4.000", "6.000"),
                          (read["lines"][0]["received_quantity"],
                           read["lines"][0]["outstanding_quantity"]))
-        self.assertEqual(409, self.http(manager, "POST", self.orders_path, dict(
+        self.assertEqual(409, self.http(issuer, "POST", self.orders_path, dict(
             action="issue", key=str(uuid4()),
             purchase_order_id=order["purchase_order_id"], expected_version=3))[0])
         self.assertEqual(409, self.http(manager, "POST", self.orders_path, dict(
@@ -343,18 +420,36 @@ class SupplyTests(LoopbackProcessFixture, BrowserFixture):
                 self.db.execute(
                     """INSERT INTO supply_allowance_versions
                        (workspace_id, project_id, allowance_id, version, supersedes_version,
-                        boq_version, boq_item_id, unit, limit_quantity, actor_id)
-                       VALUES (%s,%s,%s,2,NULL,%s,%s,'m3',9.000,%s)""",
+                        boq_version, boq_item_id, unit, limit_quantity, actor_id,
+                        status, proposed_by)
+                       VALUES (%s,%s,%s,2,NULL,%s,%s,'m3',9.000,%s,'pending',%s)""",
                     (self.author["workspace"], self.author["project"],
                      allowance["allowance_id"], version, items["MONG"]["id"],
-                     self.manager["account"]))
-        # A direct order-state change that skips the issue decision is refused.
+                     self.manager["account"], self.manager["account"]))
+        # OD-6 backstop: the proposer cannot approve their own pending
+        # version by direct SQL either.
+        with self.assertRaises(errors.CheckViolation):
+            with self.db.transaction():
+                self.db.execute(
+                    """UPDATE supply_allowance_versions
+                       SET status='approved', approved_by=%s, approved_at=clock_timestamp()
+                       WHERE allowance_id=%s AND version=1""",
+                    (self.manager["account"], allowance["allowance_id"]))
+        # A direct order-state change that skips the issue decision is refused,
+        # as is an issue by the order's own creator.
         order = self.create_order(manager, supplier["counterparty_id"], version=version,
                                   item=items["MONG"]["id"])[1]
         with self.assertRaises(errors.CheckViolation):
             with self.db.transaction():
                 self.db.execute("UPDATE purchase_orders SET state='issued', version=2"
                                 " WHERE id=%s", (order["purchase_order_id"],))
+        with self.assertRaises(errors.CheckViolation):
+            with self.db.transaction():
+                self.db.execute(
+                    """UPDATE purchase_orders
+                       SET state='issued', version=2, issued_by=%s, issued_at=clock_timestamp()
+                       WHERE id=%s""",
+                    (self.manager["account"], order["purchase_order_id"]))
 
         # The same organization can supply another project; rows never leak across.
         project_b = uuid4()

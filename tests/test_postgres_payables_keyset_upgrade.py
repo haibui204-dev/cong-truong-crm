@@ -19,9 +19,15 @@ BUDGET = "019_budget_cashflow.sql"
 SUCCESSION = "020_successor_debit.sql"
 PAGINATION = "021_claim_list_indexes.sql"
 APPROVAL = "022_payable_adjustment_approval.sql"
+ALLOWANCE = "023_allowance_approval.sql"
 INDEXES = ("payment_claims_party_created", "payment_claims_project_created")
 PRE_022_PAYABLE_ADJUSTMENTS = ("workspace_id", "project_id", "id", "payable_id",
                                  "delta_vnd", "reason", "actor_id", "adjusted_at")
+# 023 (flagged out-of-lane extension): a through-020 schema also lacks the
+# allowance approval columns, so population patches those shapes too.
+PRE_023_ALLOWANCE_VERSIONS = ("workspace_id", "project_id", "allowance_id", "version",
+                              "supersedes_version", "boq_version", "boq_item_id", "unit",
+                              "limit_quantity", "reason", "actor_id", "created_at")
 
 
 @contextmanager
@@ -37,16 +43,25 @@ def pre_022_runtime_columns():
     """
     saved = (runtime_roles.EXPECTED_COLUMNS["payable_adjustments"],
              runtime_roles.INSERT_COLUMNS.get("payable_adjustments"),
-             runtime_roles.UPDATE_COLUMNS.get("payable_adjustments"))
+             runtime_roles.UPDATE_COLUMNS.get("payable_adjustments"),
+             runtime_roles.EXPECTED_COLUMNS["supply_allowance_versions"],
+             runtime_roles.INSERT_COLUMNS.get("supply_allowance_versions"),
+             runtime_roles.UPDATE_COLUMNS.get("supply_allowance_versions"))
     runtime_roles.EXPECTED_COLUMNS["payable_adjustments"] = PRE_022_PAYABLE_ADJUSTMENTS
     runtime_roles.INSERT_COLUMNS["payable_adjustments"] = PRE_022_PAYABLE_ADJUSTMENTS[:-1]
     runtime_roles.UPDATE_COLUMNS.pop("payable_adjustments", None)
+    runtime_roles.EXPECTED_COLUMNS["supply_allowance_versions"] = PRE_023_ALLOWANCE_VERSIONS
+    runtime_roles.INSERT_COLUMNS["supply_allowance_versions"] = PRE_023_ALLOWANCE_VERSIONS[:-1]
+    runtime_roles.UPDATE_COLUMNS.pop("supply_allowance_versions", None)
     try:
         yield
     finally:
         (runtime_roles.EXPECTED_COLUMNS["payable_adjustments"],
          runtime_roles.INSERT_COLUMNS["payable_adjustments"],
-         runtime_roles.UPDATE_COLUMNS["payable_adjustments"]) = saved
+         runtime_roles.UPDATE_COLUMNS["payable_adjustments"],
+         runtime_roles.EXPECTED_COLUMNS["supply_allowance_versions"],
+         runtime_roles.INSERT_COLUMNS["supply_allowance_versions"],
+         runtime_roles.UPDATE_COLUMNS["supply_allowance_versions"]) = saved
 
 
 def ledger(fixture):
@@ -220,8 +235,9 @@ class PayablesKeysetUpgradeTests(unittest.TestCase):
         fixture = case.fixture
         fixture.migrate()
         after = ledger(fixture)
-        self.assertEqual(before, after[:-2])  # Includes original filenames, hashes, timestamps.
-        self.assertEqual([PAGINATION, APPROVAL], [row["name"] for row in after[-2:]])
+        self.assertEqual(before, after[:-3])  # Includes original filenames, hashes, timestamps.
+        self.assertEqual([PAGINATION, APPROVAL, ALLOWANCE],
+                         [row["name"] for row in after[-3:]])
         fixture.configure()
         self.assertEqual([(name,True,True) for name in INDEXES], indexes(fixture))
         self.assertEqual(rows, snapshot(fixture))

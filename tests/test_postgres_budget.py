@@ -242,7 +242,11 @@ class BudgetCashflowTests(LoopbackProcessFixture, BrowserFixture):
             lines=[dict(boq_version=boq_version, boq_item_id=item_id, unit="m3",
                         ordered_quantity=quantity, unit_price_vnd=price)]))
         self.assertEqual(201, status, order)
-        status, issued = self.http(manager, "POST", self.orders_path, dict(
+        # OD-6 (flagged out-of-lane fixture edit): issuer != creator, so the
+        # shared fixture issues through a distinct manager account. Callers
+        # that receive goods here (creator = manager) stay receiver-legal.
+        issuer, _ = self.independent_manager("manager-issuer")
+        status, issued = self.http(issuer, "POST", self.orders_path, dict(
             action="issue", key=str(uuid4()),
             purchase_order_id=order["purchase_order_id"], expected_version=1))
         self.assertEqual(201, status, issued)
