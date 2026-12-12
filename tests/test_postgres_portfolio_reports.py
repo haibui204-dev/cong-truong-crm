@@ -130,13 +130,14 @@ class PortfolioReportsTests(BudgetCashflowTests):
         party_id, agreement_id, line_id = self.counterparty(
             manager, "client", "Chủ đầu tư A", code="C1", kind="owner",
             boq_version=version, item_id=item_id)
+        allocator, certifier = self.qs_callers()
         status, allocation = self.http(
-            manager, "POST", self.certifications_path, dict(
+            allocator, "POST", self.certifications_path, dict(
                 action="allocate", key=str(uuid4()), measurement_id=draft["measurement_id"],
                 party_type="owner", party_id=party_id, agreement_id=agreement_id,
                 line_id=line_id, quantity="32.000", note=None))
         self.assertEqual(201, status, allocation)
-        certificate = self.certify_at(manager, allocation["allocation_id"], "30.000",
+        certificate = self.certify_at(certifier, allocation["allocation_id"], "30.000",
                                       "2026-12-15T09:00:00+07:00")
         self.assertEqual(datetime(2026, 12, 15, 2, 0, tzinfo=timezone.utc),
                          self.certificate_audit_time(certificate))
@@ -498,12 +499,13 @@ class PortfolioReportsTests(BudgetCashflowTests):
 
     def allocate_certify(self, manager, measurement, party_type, party,
                          agreement, line, quantity, decided_at):
-        status, allocation = self.http(manager, "POST", self.certifications_path, dict(
+        allocator, certifier = self.qs_callers()
+        status, allocation = self.http(allocator, "POST", self.certifications_path, dict(
             action="allocate", key=str(uuid4()), measurement_id=measurement,
             party_type=party_type, party_id=party, agreement_id=agreement,
             line_id=line, quantity=quantity, note=None))
         self.assertEqual(201, status, allocation)
-        return self.certify_at(manager, allocation["allocation_id"], quantity, decided_at)
+        return self.certify_at(certifier, allocation["allocation_id"], quantity, decided_at)
 
     def certify_at(self, manager, allocation_id, quantity, instant, *, key=None):
         payload = dict(action="certify", key=key or str(uuid4()),
