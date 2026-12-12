@@ -18,15 +18,19 @@ exact source rows with their stable ids:
   pinned BoQ line quantity. The sources are every signed ``stock_movement`` of
   that site/pin plus the pinned ``boq_line`` (contribution ``-line_quantity``),
   so the alert's ``value_quantity`` is exactly the recomputed sum of its
-  sources. A pure balance-vs-ledger drift is checked too, but migration 014's
-  guard makes it unrepresentable; the check stays as a defensive invariant.
-* ``cost_variance`` - a budget line whose actual cost differs from the approved
-  budget (``foundation.budget``). The sources are the recognized payables and
-  committed purchase-order lines that make up the actual, so
-  ``source_total_vnd == actual_vnd`` and ``variance_vnd == budget_vnd -
-  source_total_vnd``.
+  sources.
+* ``cost_variance`` - a budget line whose recognized cost (or recognized +
+  commitments exposure) differs from the approved budget
+  (``foundation.budget`` passes recognized cost and commitments separately).
+  The sources are the recognized payables and committed purchase-order lines
+  that make up the exposure, each tagged with its component.
 
-All money is integer VND; quantities are 3 dp strings on their pinned UoM.
+All three kinds are aligned to ``as_of`` (A4): delays via progress, stock via
+movements with ``occurred_on <= as_of`` committed before the as-of cut-off,
+costs via recognitions/issuances before that cut-off. The result labels
+every kind's basis; nothing is silently live. Stock excess is totalled per
+unit only - never across units. All money is integer VND; quantities are
+3 dp strings on their pinned UoM.
 """
 from datetime import date
 from decimal import Decimal
@@ -35,7 +39,7 @@ from uuid import UUID
 
 from . import budget, progress
 from .material_requests import MaterialError, Scope, _session
-from .progress import as_of_date, business_today
+from .progress import as_of_date, business_today, cutoff_at
 
 MAX_PROJECTS = 200
 MILLI = Decimal("0.001")
@@ -102,12 +106,19 @@ def _delay_alerts(db, project_id, actor, workspace, as_of, session_hash):
             return alerts
 
 
-def _stock_alerts(db, project):
+def _stock_alerts(db, project, as_of, cutoff):
+    # As-of closing: opening plus signed movements whose business date is at
+    # or before ``as_of`` and that were committed before the cut-off, so a
+    # later-recorded movement cannot rewrite an earlier portfolio (A4).
     balances = db.execute("""SELECT b.site_id, s.code AS site_code, b.boq_version,
             b.boq_item_id, b.unit, w.code AS work_item_code,
             b.opening_quantity::text AS opening_quantity,
-            b.movement_quantity::text AS movement_quantity,
-            b.closing_quantity::text AS closing_quantity,
+            (SELECT COALESCE(sum(m.direction * m.quantity), 0)::text
+               FROM stock_movements m
+              WHERE m.workspace_id=b.workspace_id AND m.project_id=b.project_id
+                AND m.site_id=b.site_id AND m.boq_version=b.boq_version
+                AND m.boq_item_id=b.boq_item_id
+                AND m.occurred_on <= %s AND m.created_at < %s) AS asof_movement_quantity,
             l.quantity::text AS line_quantity
         FROM stock_balances b
         JOIN stock_sites s
@@ -119,20 +130,17 @@ def _stock_alerts(db, project):
           ON (w.workspace_id, w.project_id, w.id) = (b.workspace_id, b.project_id, b.boq_item_id)
         WHERE b.workspace_id=%s AND b.project_id=%s
         ORDER BY s.code, b.boq_version, b.boq_item_id""",
-                          (*project,)).fetchall()
+                          (as_of, cutoff, *project)).fetchall()
     alerts = []
     for row in balances:
         opening = Decimal(row["opening_quantity"])
-        movement = Decimal(row["movement_quantity"])
-        closing = Decimal(row["closing_quantity"])
+        closing = opening + Decimal(row["asof_movement_quantity"])
         line = Decimal(row["line_quantity"])
         key = f"{row['site_id']}{row['boq_version']}{row['boq_item_id']}"
         if closing < 0:
             value, reason = -closing, "negative_stock"
         elif closing > line:
             value, reason = closing - line, "above_boq_quantity"
-        elif opening + movement != closing:
-            value, reason = abs(closing - opening - movement), "balance_drift"
         else:
             continue
         movements = db.execute("""SELECT id AS movement_id, kind, direction,
@@ -140,9 +148,10 @@ def _stock_alerts(db, project):
             FROM stock_movements
             WHERE workspace_id=%s AND project_id=%s AND site_id=%s
               AND boq_version=%s AND boq_item_id=%s
+              AND occurred_on <= %s AND created_at < %s
             ORDER BY occurred_on, id""",
                               (*project, row["site_id"], row["boq_version"],
-                               row["boq_item_id"])).fetchall()
+                               row["boq_item_id"], as_of, cutoff)).fetchall()
         sources = []
         total = ZERO
         for item in movements:
@@ -172,6 +181,8 @@ def _stock_alerts(db, project):
             "boq_item_id": str(row["boq_item_id"]),
             "work_item_code": row["work_item_code"], "unit": row["unit"],
             "closing_quantity": _quantity(closing),
+            "closing_quantity_as_of": _quantity(closing),
+            "basis": "as_of", "as_of": as_of.isoformat(),
             "line_quantity": _quantity(line),
             "value_quantity": _quantity(value),
             "source_total_quantity": _quantity(abs(total)),
@@ -180,23 +191,26 @@ def _stock_alerts(db, project):
     return alerts
 
 
-def _variance_alerts(db, project, actor, session_hash):
-    data = budget.read(db, Scope(project[0], project[1], actor), session_hash=session_hash)
+def _variance_alerts(db, project, actor, session_hash, cutoff, as_of):
+    data = budget.read(db, Scope(project[0], project[1], actor),
+                       session_hash=session_hash, as_of_cutoff=cutoff)
     alerts = []
     for line in data["lines"]:
-        if line["variance_vnd"] == 0:
+        if line["variance_vnd"] == 0 and line["exposure_variance_vnd"] == 0:
             continue
         sources = []
         total = 0
         for item in line["sources"]["recognized_payables"]:
             total += item["amount_vnd"]
             sources.append({"kind": "payable", "id": item["payable_id"],
+                            "component": "recognized",
                             "claim_id": item["claim_id"],
                             "certificate_id": item["certificate_id"],
                             "amount_vnd": item["amount_vnd"]})
         for item in line["sources"]["committed_purchase_orders"]:
             total += item["amount_vnd"]
             sources.append({"kind": "purchase_order_line",
+                            "component": "commitment",
                             "id": item["line_id"],
                             "purchase_order_id": item["purchase_order_id"],
                             "code": item["code"],
@@ -209,9 +223,15 @@ def _variance_alerts(db, project, actor, session_hash):
             "work_item_code": line["work_item_code"], "unit": line["unit"],
             "boq_version": line["boq_version"],
             "budget_vnd": line["budget_vnd"],
+            "recognized_cost_vnd": line["recognized_cost_vnd"],
+            "commitments_vnd": line["commitments_vnd"],
+            "exposure_vnd": line["exposure_vnd"],
+            # Deprecated alias of recognized cost (see budget.read).
             "actual_vnd": line["actual_vnd"],
             "source_total_vnd": total,
             "variance_vnd": line["variance_vnd"],
+            "exposure_variance_vnd": line["exposure_variance_vnd"],
+            "basis": "as_of", "as_of": as_of.isoformat(),
             "sources": sources,
         })
     return alerts
@@ -230,21 +250,29 @@ def read(db, workspace, actor, *, as_of=None, session_hash=None):
         as_of = business_today()
     elif type(as_of) is not date:
         as_of = as_of_date(as_of)
+    cutoff = cutoff_at(as_of)
     with db.transaction():
         _authorize(db, workspace, actor, session_hash)
         projects = _projects(db, workspace, actor)
         result = {"account_id": str(actor), "as_of": as_of.isoformat(),
+                  "as_of_cutoff": cutoff.isoformat(),
+                  "basis": {"delay": "as_of", "stock_exception": "as_of",
+                            "cost_variance": "as_of"},
                   "projects": [], "alerts": [],
                   "counts": {"alerts": 0, "delay": 0, "stock_exception": 0,
                              "cost_variance": 0},
-                  "totals": {"overdue_days": 0, "excess_quantity": "0.000",
-                             "budget_vnd": 0, "actual_vnd": 0, "variance_vnd": 0}}
-        excess = ZERO
+                  "totals": {"overdue_days": 0, "excess_by_unit": [],
+                             "budget_vnd": 0, "recognized_cost_vnd": 0,
+                             "commitments_vnd": 0, "exposure_vnd": 0,
+                             "actual_vnd": 0, "variance_vnd": 0,
+                             "exposure_variance_vnd": 0}}
+        excess_by_unit = {}
         for project in projects:
             project_id = project["project_id"]
             alerts = _delay_alerts(db, project_id, actor, workspace, as_of, session_hash)
-            alerts += _stock_alerts(db, (workspace, project_id))
-            alerts += _variance_alerts(db, (workspace, project_id), actor, session_hash)
+            alerts += _stock_alerts(db, (workspace, project_id), as_of, cutoff)
+            alerts += _variance_alerts(db, (workspace, project_id), actor,
+                                       session_hash, cutoff, as_of)
             alerts.sort(key=lambda item: (item["kind"], item["alert_id"]))
             counts = {"alerts": len(alerts), "delay": 0, "stock_exception": 0,
                       "cost_variance": 0}
@@ -254,16 +282,25 @@ def read(db, workspace, actor, *, as_of=None, session_hash=None):
                 if item["kind"] == "delay":
                     result["totals"]["overdue_days"] += item["value_days"]
                 elif item["kind"] == "stock_exception":
-                    excess += Decimal(item["value_quantity"])
+                    group = excess_by_unit.setdefault(item["unit"], {
+                        "unit": item["unit"], "excess_quantity": ZERO, "alerts": 0})
+                    group["excess_quantity"] += Decimal(item["value_quantity"])
+                    group["alerts"] += 1
                 else:
-                    for field in ("budget_vnd", "actual_vnd", "variance_vnd"):
+                    for field in ("budget_vnd", "recognized_cost_vnd",
+                                  "commitments_vnd", "exposure_vnd", "actual_vnd",
+                                  "variance_vnd", "exposure_variance_vnd"):
                         result["totals"][field] += item[field]
             result["projects"].append({"project_id": str(project_id),
                                        "project_name": project["name"],
                                        "counts": counts, "alerts": alerts})
             result["alerts"].extend(alerts)
             result["counts"]["alerts"] += len(alerts)
-        result["totals"]["excess_quantity"] = _quantity(excess)
+        # Stock excess grouped by unit only: m3 and kg are never summed.
+        result["totals"]["excess_by_unit"] = [
+            {"unit": group["unit"], "excess_quantity": _quantity(group["excess_quantity"]),
+             "alerts": group["alerts"]}
+            for group in (excess_by_unit[key] for key in sorted(excess_by_unit))]
         return result
 
 

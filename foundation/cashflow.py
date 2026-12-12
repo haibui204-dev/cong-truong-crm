@@ -21,6 +21,15 @@ the per-counterparty aggregates and the period totals, and the sums are exact
 integer VND. Rows that are not expected amounts (unapproved claims, draft or
 cancelled purchase orders) are reported as explicit exclusion counts instead of
 being silently dropped.
+
+Direction is explicit (A3): owner claims are expected inflow, subcontract
+claims and issued purchase orders expected outflow; receipts and
+disbursements are kept apart. The headline measures are the signed net
+movement (receipts - disbursements) and the gross recorded volume
+(receipts + disbursements) as separate fields - 10m in plus 10m out is a
+signed movement of 0 with gross volume 20m, never a +20m "position".
+Commitment relief on receipt/invoice, VAT, retention and correction
+cut-offs remain open Finance decisions and are not invented here.
 """
 from datetime import date, timedelta
 import re
@@ -196,11 +205,27 @@ def read(db, scope, *, date_from, date_to, session_hash=None):
             "direction": "disbursement",
         } for row in disbursements]
 
+        # Finance measures (A3), kept separate and signed:
+        # * expected_inflow_vnd  - owner claims (receivable direction);
+        # * expected_outflow_vnd - subcontract claims + issued POs;
+        # * signed_expected_net_vnd = inflow - outflow;
+        # * signed_net_movement_vnd = receipts - disbursements (the signed
+        #   cash change: 10m in + 10m out yields 0, not +20m);
+        # * gross_recorded_volume_vnd = receipts + disbursements (20m above);
+        # * recorded_vs_expected_variance_vnd = signed movement - signed
+        #   expected net.
+        # Compatibility aliases: expected_vnd = gross expected (in+out),
+        # recorded_vnd = gross recorded volume, and net_position_vnd is
+        # DEPRECATED as an alias of signed_net_movement_vnd (it previously
+        # meant gross recorded - gross expected, which mislabels any period
+        # with both receipts and disbursements). New consumers must use the
+        # signed/gross pair.
         buckets = {}
 
         def bucket(counterparty_id):
             return buckets.setdefault(counterparty_id, {
                 "expected_claims_vnd": 0, "expected_purchase_orders_vnd": 0,
+                "expected_inflow_vnd": 0, "expected_outflow_vnd": 0,
                 "receipts_vnd": 0, "disbursements_vnd": 0})
 
         for row in expected_rows:
@@ -209,6 +234,8 @@ def read(db, scope, *, date_from, date_to, session_hash=None):
                 item["expected_claims_vnd"] += row["amount_vnd"]
             else:
                 item["expected_purchase_orders_vnd"] += row["amount_vnd"]
+            item["expected_inflow_vnd" if row["direction"] == "inflow"
+                 else "expected_outflow_vnd"] += row["amount_vnd"]
         for row in recorded_rows:
             item = bucket(row["counterparty_id"])
             if row["kind"] == "advance":
@@ -216,34 +243,49 @@ def read(db, scope, *, date_from, date_to, session_hash=None):
             else:
                 item["disbursements_vnd"] += row["amount_vnd"]
 
+        def measures(item):
+            signed_movement = item["receipts_vnd"] - item["disbursements_vnd"]
+            signed_expected = item["expected_inflow_vnd"] - item["expected_outflow_vnd"]
+            return {
+                "expected_inflow_vnd": item["expected_inflow_vnd"],
+                "expected_outflow_vnd": item["expected_outflow_vnd"],
+                "signed_expected_net_vnd": signed_expected,
+                "signed_net_movement_vnd": signed_movement,
+                "gross_recorded_volume_vnd": (item["receipts_vnd"]
+                                              + item["disbursements_vnd"]),
+                "recorded_vs_expected_variance_vnd": signed_movement - signed_expected,
+                # Deprecated aliases (see note above).
+                "expected_vnd": (item["expected_inflow_vnd"]
+                                 + item["expected_outflow_vnd"]),
+                "recorded_vnd": item["receipts_vnd"] + item["disbursements_vnd"],
+                "net_position_vnd": signed_movement,
+            }
+
         counterparties = []
         totals = {"expected_claims_vnd": 0, "expected_purchase_orders_vnd": 0,
-                  "expected_vnd": 0, "receipts_vnd": 0, "disbursements_vnd": 0,
-                  "recorded_vnd": 0, "net_position_vnd": 0}
+                  "expected_inflow_vnd": 0, "expected_outflow_vnd": 0,
+                  "signed_expected_net_vnd": 0, "receipts_vnd": 0,
+                  "disbursements_vnd": 0, "signed_net_movement_vnd": 0,
+                  "gross_recorded_volume_vnd": 0,
+                  "recorded_vs_expected_variance_vnd": 0,
+                  "expected_vnd": 0, "recorded_vnd": 0, "net_position_vnd": 0}
         for counterparty_id, item in buckets.items():
-            expected = item["expected_claims_vnd"] + item["expected_purchase_orders_vnd"]
-            recorded = item["receipts_vnd"] + item["disbursements_vnd"]
             party = parties.get(counterparty_id) or {}
+            row_measures = measures(item)
             counterparties.append({
                 "counterparty_id": str(counterparty_id),
                 "name": party.get("name"), "role": party.get("role"),
                 "expected_claims_vnd": item["expected_claims_vnd"],
                 "expected_purchase_orders_vnd": item["expected_purchase_orders_vnd"],
-                "expected_vnd": expected,
                 "receipts_vnd": item["receipts_vnd"],
                 "disbursements_vnd": item["disbursements_vnd"],
-                "recorded_vnd": recorded,
-                # Recorded minus expected: an outstanding commitment stays negative.
-                "net_position_vnd": recorded - expected,
+                **row_measures,
             })
-            totals["expected_claims_vnd"] += item["expected_claims_vnd"]
-            totals["expected_purchase_orders_vnd"] += item["expected_purchase_orders_vnd"]
-            totals["receipts_vnd"] += item["receipts_vnd"]
-            totals["disbursements_vnd"] += item["disbursements_vnd"]
-        totals["expected_vnd"] = (totals["expected_claims_vnd"]
-                                  + totals["expected_purchase_orders_vnd"])
-        totals["recorded_vnd"] = totals["receipts_vnd"] + totals["disbursements_vnd"]
-        totals["net_position_vnd"] = totals["recorded_vnd"] - totals["expected_vnd"]
+            for field in ("expected_claims_vnd", "expected_purchase_orders_vnd",
+                          "receipts_vnd", "disbursements_vnd"):
+                totals[field] += item[field]
+            for field, value in row_measures.items():
+                totals[field] += value
         counterparties.sort(key=lambda row: ((row["name"] or ""),
                                              row["counterparty_id"]))
         return {"role": role,

@@ -7,21 +7,29 @@ original approval; replacing it appends version N+1 with a mandatory reason and
 its own approver/time, so every superseded amount and approval snapshot stays
 readable and the head is unambiguous.
 
-Actual cost is a read-model roll-up with exactly two source components, both
-joined by ids and pinned versions (never by name or UoM):
+Cost is a read-model roll-up with exactly two source components, both
+joined by ids and pinned versions (never by name or UoM), reported
+separately and never conflated into a single "actual cost" (A3):
 
-* recognized payables - each payable's exact claim revision is linked to
-  certificates (``claim_certificate_links``), and each certificate pins the
-  exact agreement line version whose ``boq_item_id`` is the work item;
-* committed purchase orders - every line of an ``issued`` purchase order pins
-  its ``boq_item_id`` (draft orders are not commitments, cancelled orders are
+* recognized cost - recognized payables: each payable's exact claim
+  revision is linked to certificates (``claim_certificate_links``), and each
+  certificate pins the exact agreement line version whose ``boq_item_id``
+  is the work item;
+* commitments - every line of an ``issued`` purchase order pins its
+  ``boq_item_id`` (draft orders are not commitments, cancelled orders are
   released).
 
-Variance is ``budget_vnd - actual_vnd``. The per-line source rows enumerate
-every contributing payable/certificate link and purchase-order line, so the
-components always sum to the reported actual with no unexplained residual. All
-money is integer VND end to end; payable adjustments are a payables-ledger
-correction and are deliberately not part of the recognized cost basis.
+``recognized_cost_vnd`` is the actual-cost basis; ``variance_vnd`` is
+``budget_vnd - recognized_cost_vnd``. ``exposure_vnd`` (recognized +
+commitments) and ``exposure_variance_vnd`` (budget - exposure) are shown
+alongside so commitments never inflate actuals silently; ``actual_vnd``
+remains only as a deprecated alias of recognized cost. The per-line source
+rows enumerate every contributing payable/certificate link and
+purchase-order line, so each component sums exactly with no unexplained
+residual. All money is integer VND end to end; payable adjustments are a
+payables-ledger correction and are deliberately not part of the recognized
+cost basis. An optional ``as_of_cutoff`` bounds recognitions/issuances for
+aligned as-of reads (Portfolio); the default read is current/live.
 """
 from hashlib import sha256
 import json
@@ -214,7 +222,7 @@ def _versions(db, project):
     return history
 
 
-def _payable_sources(db, project):
+def _payable_sources(db, project, cutoff=None):
     """Every payable amount, attributed through its exact claim revision links.
 
     A claim revision's certificate links sum to the claim amount (migration 017
@@ -235,10 +243,11 @@ def _payable_sources(db, project):
           ON (av.workspace_id, av.project_id, av.agreement_id, av.line_id, av.version)
            = (c.workspace_id, c.project_id, c.agreement_id, c.line_id, c.contract_version)
         WHERE p.workspace_id=%s AND p.project_id=%s
-        ORDER BY p.id, cm.certificate_id""", project).fetchall()
+          AND (%s::timestamptz IS NULL OR p.recognized_at < %s)
+        ORDER BY p.id, cm.certificate_id""", (*project, cutoff, cutoff)).fetchall()
 
 
-def _purchase_sources(db, project):
+def _purchase_sources(db, project, cutoff=None):
     return db.execute("""SELECT o.id AS purchase_order_id, o.code, o.supplier_id,
             l.id AS line_id, l.position, l.amount_vnd::bigint AS amount_vnd,
             l.boq_item_id AS work_item_id, l.boq_version
@@ -247,7 +256,8 @@ def _purchase_sources(db, project):
           ON (l.workspace_id, l.project_id, l.order_id)
            = (o.workspace_id, o.project_id, o.id)
         WHERE o.workspace_id=%s AND o.project_id=%s AND o.state='issued'
-        ORDER BY o.id, l.position""", project).fetchall()
+          AND (%s::timestamptz IS NULL OR o.issued_at < %s)
+        ORDER BY o.id, l.position""", (*project, cutoff, cutoff)).fetchall()
 
 
 def _work_item_labels(db, project):
@@ -261,14 +271,14 @@ def _work_item_labels(db, project):
         WHERE w.workspace_id=%s AND w.project_id=%s""", project).fetchall()}
 
 
-def read(db, scope, session_hash=None):
+def read(db, scope, session_hash=None, *, as_of_cutoff=None):
     project = (scope.workspace, scope.project)
     with db.transaction():
         role = _authorize(db, scope, session_hash=session_hash)
         lines = _budget_lines(db, project)
         history = _versions(db, project)
-        payables = _payable_sources(db, project)
-        orders = _purchase_sources(db, project)
+        payables = _payable_sources(db, project, as_of_cutoff)
+        orders = _purchase_sources(db, project, as_of_cutoff)
         labels = _work_item_labels(db, project)
 
         by_item = {}
@@ -306,15 +316,17 @@ def read(db, scope, session_hash=None):
                                             or "", str(item_id)))
         result_lines = []
         totals = {"budget_vnd": 0, "recognized_payables_vnd": 0,
-                  "committed_purchase_orders_vnd": 0, "actual_vnd": 0,
-                  "variance_vnd": 0}
+                  "committed_purchase_orders_vnd": 0, "recognized_cost_vnd": 0,
+                  "commitments_vnd": 0, "exposure_vnd": 0, "actual_vnd": 0,
+                  "variance_vnd": 0, "exposure_variance_vnd": 0}
         for work_item_id in items:
             budget_row = budget_by_item.get(work_item_id)
             sources = by_item.get(work_item_id) or bucket(work_item_id)
             label = labels.get(work_item_id) or {}
             budget_vnd = int(budget_row["amount_vnd"]) if budget_row else 0
-            actual = (sources["recognized_payables_vnd"]
-                      + sources["committed_purchase_orders_vnd"])
+            recognized_cost = sources["recognized_payables_vnd"]
+            commitments = sources["committed_purchase_orders_vnd"]
+            exposure = recognized_cost + commitments
             row = {
                 "budget_line_id": None if budget_row is None
                 else str(budget_row["budget_line_id"]),
@@ -340,16 +352,27 @@ def read(db, scope, session_hash=None):
                 else history.get(budget_row["budget_line_id"], []),
                 "recognized_payables_vnd": sources["recognized_payables_vnd"],
                 "committed_purchase_orders_vnd": sources["committed_purchase_orders_vnd"],
-                "actual_vnd": actual,
-                "variance_vnd": budget_vnd - actual,
+                "recognized_cost_vnd": recognized_cost,
+                "commitments_vnd": commitments,
+                "exposure_vnd": exposure,
+                # Deprecated alias of recognized cost (was recognized +
+                # commitments, mislabeling commitments as actual cost).
+                "actual_vnd": recognized_cost,
+                "variance_vnd": budget_vnd - recognized_cost,
+                "exposure_variance_vnd": budget_vnd - exposure,
                 "sources": {"recognized_payables": sources["recognized_payables"],
                             "committed_purchase_orders": sources["committed_purchase_orders"]},
             }
             result_lines.append(row)
             for field in ("budget_vnd", "recognized_payables_vnd",
-                          "committed_purchase_orders_vnd", "actual_vnd", "variance_vnd"):
+                          "committed_purchase_orders_vnd", "recognized_cost_vnd",
+                          "commitments_vnd", "exposure_vnd", "actual_vnd",
+                          "variance_vnd", "exposure_variance_vnd"):
                 totals[field] += row[field]
-        return {"role": role, "lines": result_lines, "totals": totals}
+        return {"role": role, "lines": result_lines, "totals": totals,
+                "basis": "as_of" if as_of_cutoff is not None else "live",
+                "as_of_cutoff": None if as_of_cutoff is None else as_of_cutoff.isoformat()
+                if hasattr(as_of_cutoff, "isoformat") else str(as_of_cutoff)}
 
 
 def command_status(db, scope, key, session_hash=None):

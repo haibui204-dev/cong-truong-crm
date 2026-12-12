@@ -32,6 +32,9 @@ DEFAULT_LIST_LIMIT = 50
 MAX_LIST_LIMIT = 100
 PARTY_TYPES = ("owner", "subcontract")
 DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+TIMESTAMP = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+    r"(?:\.[0-9]{1,6})?(?:Z|[+-][0-9]{2}:[0-9]{2})")
 
 
 def _expect(record, fields, message):
@@ -61,6 +64,27 @@ def _day(value):
         return date.fromisoformat(value)
     except ValueError as error:
         raise MaterialError(400, "Invalid business date") from error
+
+
+def _timestamp(value, message="Invalid timestamp"):
+    """One optional explicit instant for a clock-defaulted column.
+
+    ``None`` (omitted or explicit null) keeps the database default. A given
+    value must be a strict ISO timestamp with an explicit UTC offset (``Z``
+    or ``+HH:MM``) so its Vietnam business date is unambiguous regardless of
+    session timezone; naive timestamps are refused, never guessed.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str) or not TIMESTAMP.fullmatch(value):
+        raise MaterialError(400, message)
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as error:
+        raise MaterialError(400, message) from error
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise MaterialError(400, message)
+    return parsed
 
 
 def _party_type(value):
@@ -284,9 +308,10 @@ def _submit(db, scope, project, data, key, fingerprint):
     _lock_certificates(db, project, links)
     _hold_capacity(db, project, links)
     db.execute("""INSERT INTO claim_decisions (workspace_id, project_id, claim_id, revision,
-        seq, action, actor_id, command_key, fingerprint)
-        VALUES (%s,%s,%s,%s,1,'submit',%s,%s,%s)""",
-               (*project, data["claim_id"], data["revision"], scope.actor, key, fingerprint))
+        seq, action, actor_id, decided_at, command_key, fingerprint)
+        VALUES (%s,%s,%s,%s,1,'submit',%s,COALESCE(%s::timestamptz, clock_timestamp()),%s,%s)""",
+               (*project, data["claim_id"], data["revision"], scope.actor,
+                data.get("decided_at"), key, fingerprint))
     result = _result(db, project, data["claim_id"], data["revision"], "submit")
     _save_receipt(db, scope, project, "submit", key, fingerprint, result)
     return result
@@ -304,10 +329,10 @@ def _return(db, scope, project, data, key, fingerprint):
     links = _links_of(db, project, data["claim_id"], data["revision"])
     _lock_certificates(db, project, links)
     db.execute("""INSERT INTO claim_decisions (workspace_id, project_id, claim_id, revision,
-        seq, action, actor_id, reason, command_key, fingerprint)
-        VALUES (%s,%s,%s,%s,%s,'return',%s,%s,%s,%s)""",
+        seq, action, actor_id, reason, decided_at, command_key, fingerprint)
+        VALUES (%s,%s,%s,%s,%s,'return',%s,%s,COALESCE(%s::timestamptz, clock_timestamp()),%s,%s)""",
                (*project, data["claim_id"], data["revision"], decisions[-1]["seq"] + 1,
-                scope.actor, data["reason"], key, fingerprint))
+                scope.actor, data["reason"], data.get("decided_at"), key, fingerprint))
     result = _result(db, project, data["claim_id"], data["revision"], "return")
     _save_receipt(db, scope, project, "return", key, fingerprint, result)
     return result
@@ -349,11 +374,12 @@ def _approve(db, scope, project, data, key, fingerprint):
     _lock_certificates(db, project, links)
     _hold_capacity(db, project, links, projected=False)
     decision = db.execute("""INSERT INTO claim_decisions (workspace_id, project_id, claim_id,
-        revision, seq, action, actor_id, reason, command_key, fingerprint)
-        VALUES (%s,%s,%s,%s,%s,'approve',%s,%s,%s,%s) RETURNING decided_at""",
+        revision, seq, action, actor_id, reason, decided_at, command_key, fingerprint)
+        VALUES (%s,%s,%s,%s,%s,'approve',%s,%s,COALESCE(%s::timestamptz, clock_timestamp()),%s,%s)
+        RETURNING decided_at""",
                           (*project, data["claim_id"], data["revision"],
-                           decisions[-1]["seq"] + 1, scope.actor, data["note"], key,
-                           fingerprint)).fetchone()
+                           decisions[-1]["seq"] + 1, scope.actor, data["note"],
+                           data.get("decided_at"), key, fingerprint)).fetchone()
     result = {**_result(db, project, data["claim_id"], data["revision"], "approve"),
               "approved_by": str(scope.actor), "approved_at": decision["decided_at"].isoformat()}
     _save_receipt(db, scope, project, "approve", key, fingerprint, result)
@@ -460,9 +486,14 @@ def _parse_create(record):
 def _parse_decision(record, *, reason: bool, note: bool):
     fields = {"action", "key", "claim_id", "revision"} | ({"reason"} if reason else set()) \
         | ({"note"} if note else set())
-    _expect(record, fields, "Invalid claim decision fields")
+    # Optional explicit decided_at (A4-adjacent): cash-flow dates expected
+    # claims by the approval decision, so tests/imports may pin it instead of
+    # the database clock; omitted keeps clock_timestamp() behavior.
+    if not isinstance(record, dict) or set(record) not in (fields, fields | {"decided_at"}):
+        raise MaterialError(400, "Invalid claim decision fields")
     result = {"claim_id": _uuid(record["claim_id"], "Invalid claim"),
-              "revision": record["revision"]}
+              "revision": record["revision"],
+              "decided_at": _timestamp(record.get("decided_at"), "Invalid decision timestamp")}
     if type(result["revision"]) is not int or result["revision"] < 1:
         raise MaterialError(400, "Invalid claim revision")
     if reason:
