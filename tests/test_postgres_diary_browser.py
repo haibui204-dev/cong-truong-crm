@@ -155,6 +155,7 @@ class DiaryBrowserTests(BrowserFixture):
         manager = self.user(self.manager)
         member = self.user(self.author)
         draft = dict(action="save", key=str(uuid4()), diary_date="2026-12-02", base_revision=0,
+                     version=0,
                      schedule_item_id=self.work_item, crew="Tổ móng A", work_done="Bản một",
                      weather="sunny", temperature_c=28, conditions_note=None,
                      labor=[], materials=[])
@@ -169,6 +170,7 @@ class DiaryBrowserTests(BrowserFixture):
             version=3, reason="Bổ sung bản hai"))[0])
         self.assertEqual(201, self.http(member, "POST", self.path,
                                         draft | {"key": str(uuid4()), "base_revision": 1,
+                                                 "version": 4,
                                                  "work_done": "Bản hai"})[0])
         self.assertEqual(200, self.http(member, "POST", self.path, dict(
             action="submit", key=str(uuid4()), diary_date="2026-12-02", revision=2,

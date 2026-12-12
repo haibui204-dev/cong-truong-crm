@@ -51,7 +51,7 @@ class SupplyTests(LoopbackProcessFixture, BrowserFixture):
     def released_quantity(self, member, manager, item_id, day, quantity, unit="m3"):
         """Drive the Slice C path: approved diary, recorded and released measurement."""
         status, receipt = self.http(member, "POST", self.diary_path, dict(
-            action="save", key=str(uuid4()), diary_date=day, base_revision=0,
+            action="save", key=str(uuid4()), diary_date=day, base_revision=0, version=0,
             schedule_item_id=item_id, crew="Tổ móng A", work_done="Thi công hạng mục",
             weather="sunny", temperature_c=28, conditions_note=None, labor=[], materials=[]))
         self.assertEqual(201, status, receipt)
@@ -230,6 +230,29 @@ class SupplyTests(LoopbackProcessFixture, BrowserFixture):
         self.assertEqual(2, self.db.execute(
             "SELECT version FROM purchase_orders WHERE id=%s",
             (order["purchase_order_id"],)).fetchone()["version"])
+
+        # Browser reconciliation: the committed receipt is readable by its
+        # actor under the original key on either supply base, and by nobody else.
+        commands_before = self.db.execute(
+            "SELECT count(*) AS n FROM supply_commands").fetchone()["n"]
+        status, looked_up = self.http(manager, "GET",
+                                      self.orders_path + "/commands/" + issue_payload["key"])
+        self.assertEqual((200, issued), (status, looked_up))
+        status, looked_up = self.http(manager, "GET",
+                                      self.allowances_path + "/commands/" + issue_payload["key"])
+        self.assertEqual((200, issued), (status, looked_up))
+        self.assertEqual(404, self.http(member, "GET",
+                                        self.orders_path + "/commands/" + issue_payload["key"])[0])
+        self.assertEqual(404, self.http(manager, "GET",
+                                        self.orders_path + "/commands/" + str(uuid4()))[0])
+        self.assertEqual(400, self.http(manager, "GET",
+                                        self.orders_path + "/commands/not-a-uuid")[0])
+        self.assertEqual(400, self.http(manager, "GET", self.orders_path
+                                        + "/commands/" + issue_payload["key"] + "?x=1")[0])
+        self.assertEqual(400, self.http(manager, "POST", self.orders_path
+                                        + "/commands/" + issue_payload["key"], issue_payload)[0])
+        self.assertEqual(commands_before, self.db.execute(
+            "SELECT count(*) AS n FROM supply_commands").fetchone()["n"])
 
         # Slice S4-003 will record deliveries by raising received_quantity; the
         # outstanding delivery already reconciles without a receipt table.

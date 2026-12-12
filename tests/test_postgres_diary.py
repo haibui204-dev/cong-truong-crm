@@ -45,12 +45,14 @@ def schedule_baseline(boq_version, *items):
     return dict(key=str(uuid4()), base_revision=0, boq_version=boq_version, items=list(items))
 
 
-def diary_save(schedule_item_id, *, day="2026-12-02", base_revision=0, key=None, crew="Tổ móng A",
+def diary_save(schedule_item_id, *, day="2026-12-02", base_revision=0, version=0, key=None,
+               crew="Tổ móng A",
                work_done="Đổ bê tông móng trục A", weather="sunny", temperature_c=28,
                conditions_note="Máy trộn hoạt động bình thường",
                labor=None, materials=None):
     return dict(action="save", key=key or str(uuid4()), diary_date=day,
-                base_revision=base_revision, schedule_item_id=schedule_item_id, crew=crew,
+                base_revision=base_revision, version=version,
+                schedule_item_id=schedule_item_id, crew=crew,
                 work_done=work_done, weather=weather, temperature_c=temperature_c,
                 conditions_note=conditions_note,
                 labor=labor if labor is not None else [
@@ -175,7 +177,7 @@ class DiaryTests(LoopbackProcessFixture, BrowserFixture):
         self.assertEqual((["approve"], "submitted", 1), (submitted["actions"], submitted["state"],
                                                          submitted["revision"]))
         self.assertEqual(409, self.send(member, diary_save(item_id, day="2026-12-02",
-                                                           base_revision=1))[0])
+                                                           base_revision=1, version=2))[0])
         self.assertEqual(403, self.send(member, decision("approve", "2026-12-02", 1, 2))[0])
         self.assertEqual(409, self.send(manager, decision("approve", "2026-12-02", 2, 2))[0])
         approved = self.save(manager, decision("approve", "2026-12-02", 1, 2, note="Đã đối chiếu"))
@@ -193,7 +195,7 @@ class DiaryTests(LoopbackProcessFixture, BrowserFixture):
         self.assertEqual(({"save", "submit"}, 1), (set(reopened_view["actions"]),
                                                    reopened_view["revision"]))
         corrected = self.save(member, diary_save(
-            item_id, day="2026-12-02", base_revision=1, crew="Tổ móng A · ca chiều",
+            item_id, day="2026-12-02", base_revision=1, version=4, crew="Tổ móng A · ca chiều",
             work_done="Đổ bê tông móng trục A và vệ sinh",
             labor=[dict(trade="Thợ chính", workers=6, hours="8"),
                    dict(trade="Phụ hồ", workers=4, hours="4.5")],
@@ -236,13 +238,13 @@ class DiaryTests(LoopbackProcessFixture, BrowserFixture):
         self.assertEqual(first, self.save(member, draft))
         self.assertEqual(409, self.send(member, draft | {"work_done": "Nội dung khác"})[0])
         self.assertEqual(409, self.send(member, diary_save(item_id, day="2026-12-02"))[0])
-        second_payload = diary_save(item_id, day="2026-12-02", base_revision=1,
+        second_payload = diary_save(item_id, day="2026-12-02", base_revision=1, version=1,
                                     work_done="Bản sửa nháp")
         second = self.save(member, second_payload)
         self.assertEqual((2, 2), (second["version"], second["revision"]))
         self.assertEqual(second, self.save(member, second_payload))
         self.assertEqual(409, self.send(member, diary_save(item_id, day="2026-12-02",
-                                                           base_revision=1,
+                                                           base_revision=1, version=2,
                                                            work_done="Bản sửa khác"))[0])
         receipt_path = "/commands/" + draft["key"]
         self.assertEqual({key: first[key] for key in ("diary_date", "version", "revision", "state",
@@ -302,7 +304,10 @@ class DiaryTests(LoopbackProcessFixture, BrowserFixture):
             base | {"materials": [dict(name="Cát", unit="m3", quantity="0")]},
             base | {"materials": [dict(name="Cát", unit="m3", quantity="1.2345")]},
             base | {"extra": True},
+            base | {"version": -1},
+            base | {"version": "0"},
             {key: value for key, value in base.items() if key != "temperature_c"},
+            {key: value for key, value in base.items() if key != "version"},
             base | {"schedule_item_id": str(uuid4())},
             base | {"schedule_item_id": unlinked["id"]},
             base | {"schedule_item_id": milestone["id"]},
@@ -335,14 +340,14 @@ class DiaryTests(LoopbackProcessFixture, BrowserFixture):
             with self.subTest(saved=hours):
                 revision += 1
                 saved = self.save(member, diary_save(
-                    item_id, day="2026-12-02", base_revision=revision - 1,
+                    item_id, day="2026-12-02", base_revision=revision - 1, version=revision - 1,
                     labor=[dict(trade="Thợ chính", workers=1, hours=hours)]))
                 self.assertEqual(revision, saved["revision"])
                 stored = self.read(member, "/2026-12-02")["labor"]
                 self.assertEqual((1, Decimal(hours)), (len(stored), Decimal(stored[0]["hours"])))
                 revision += 1
                 corrected = self.save(member, diary_save(
-                    item_id, day="2026-12-02", base_revision=revision - 1,
+                    item_id, day="2026-12-02", base_revision=revision - 1, version=revision - 1,
                     work_done="Sửa giờ công " + hours,
                     labor=[dict(trade="Thợ chính", workers=1, hours=stored[0]["hours"])]))
                 self.assertEqual(revision, corrected["revision"])
@@ -351,7 +356,7 @@ class DiaryTests(LoopbackProcessFixture, BrowserFixture):
         for hours in ("0.4", "0.49", "24.01"):
             with self.subTest(rejected=hours):
                 status, error = self.send(member, diary_save(
-                    item_id, day="2026-12-02", base_revision=revision,
+                    item_id, day="2026-12-02", base_revision=revision, version=revision,
                     labor=[dict(trade="Phụ hồ", workers=1, hours=hours)]))
                 self.assertEqual(400, status, error)
         self.assertEqual(revision, self.read(member, "/2026-12-02")["revision"])
@@ -434,7 +439,7 @@ class DiaryTests(LoopbackProcessFixture, BrowserFixture):
                                                headers={"X-CRM-Account": str(self.author["account"])})[0])
         self.assertEqual(404, self.send(self.user(self.outsider), draft)[0])
         self.assertEqual(403, self.send(manager, diary_save(item_id, day="2026-12-02",
-                                                            base_revision=1))[0])
+                                                            base_revision=1, version=1))[0])
         self.assertEqual(403, self.send(manager, decision("submit", "2026-12-02", 1, 1))[0])
         self.assertEqual(403, self.send(member, decision("approve", "2026-12-02", 1, 1))[0])
         self.assertEqual(403, self.send(member, decision("reopen", "2026-12-02", 1, 1,
@@ -471,7 +476,7 @@ class DiaryTests(LoopbackProcessFixture, BrowserFixture):
         self.save(member, decision("submit", "2026-12-02", 1, 1))
         self.save(manager, decision("approve", "2026-12-02", 1, 2))
         self.save(manager, decision("reopen", "2026-12-02", 1, 3, reason="Bổ sung bản hai"))
-        self.save(member, diary_save(item_id, day="2026-12-02", base_revision=1,
+        self.save(member, diary_save(item_id, day="2026-12-02", base_revision=1, version=4,
                                      work_done="Bản hai đã bổ sung"))
         self.save(member, decision("submit", "2026-12-02", 2, 5))
 
@@ -521,6 +526,73 @@ class DiaryTests(LoopbackProcessFixture, BrowserFixture):
         self.assertEqual(("submitted", 5, 1), tuple(after[1][field] for field in
                                                     ("state", "version", "revision")))
         self.save(manager, decision("approve", "2026-12-02", 1, 5, note="Duyệt bản hiện tại"))
+
+    def test_stale_save_after_submit_approve_reopen_conflicts_without_event_or_receipt(self):
+        manager, item_id = self.setup_work()
+        member = self.user(self.author)
+        created = diary_save(item_id, day="2026-12-02")
+        first = self.save(member, created)
+        # The author opens the draft at workflow version 1 / revision 1, then
+        # the day is submitted, approved and reopened: revision stays 1 and
+        # becomes editable again, but the workflow version has moved to 4.
+        opened = self.read(member, "/2026-12-02")
+        self.assertEqual((1, 1, "draft", {"save", "submit"}),
+                         (opened["version"], opened["revision"], opened["state"],
+                          set(opened["actions"])))
+        self.save(member, decision("submit", "2026-12-02", 1, 1))
+        self.save(manager, decision("approve", "2026-12-02", 1, 2))
+        self.save(manager, decision("reopen", "2026-12-02", 1, 3,
+                                    reason="Bổ sung sau khi duyệt"))
+        reopened = self.read(member, "/2026-12-02")
+        self.assertEqual((4, 1, "reopened"), (reopened["version"], reopened["revision"],
+                                              reopened["state"]))
+        before = (self.db.execute("SELECT count(*) AS n FROM diary_events").fetchone()["n"],
+                  self.db.execute("SELECT count(*) AS n FROM diary_revisions").fetchone()["n"],
+                  self.db.execute("""SELECT state, version, revision FROM diary_days
+                      WHERE diary_date='2026-12-02'""").fetchone())
+        # A fresh save still carrying the opened version 1 must be refused:
+        # base_revision alone (1) still matches the reopened day.
+        stale = diary_save(item_id, day="2026-12-02", base_revision=1, version=1,
+                           work_done="Bản sửa đã chuẩn bị trước khi trình duyệt")
+        status, error = self.send(member, stale)
+        self.assertEqual(409, status, error)
+        self.assertEqual(404, self.http(member, "GET", self.path + "/commands/" + stale["key"])[0])
+        after = (self.db.execute("SELECT count(*) AS n FROM diary_events").fetchone()["n"],
+                 self.db.execute("SELECT count(*) AS n FROM diary_revisions").fetchone()["n"],
+                 self.db.execute("""SELECT state, version, revision FROM diary_days
+                     WHERE diary_date='2026-12-02'""").fetchone())
+        self.assertEqual(before, after)
+        # A create that claims to have seen a version of a day that does not
+        # exist is likewise stale, with no event or receipt.
+        bogus_create = diary_save(item_id, day="2026-12-03", version=1)
+        self.assertEqual(409, self.send(member, bogus_create)[0])
+        self.assertEqual(404, self.http(member, "GET",
+                                        self.path + "/commands/" + bogus_create["key"])[0])
+        self.assertEqual(before[0], self.db.execute(
+            "SELECT count(*) AS n FROM diary_events").fetchone()["n"])
+        self.assertEqual(0, self.db.execute("""SELECT count(*) AS n FROM diary_days
+            WHERE diary_date='2026-12-03'""").fetchone()["n"])
+        # Exact committed retries after re-authorization return the original
+        # result, even though the workflow version has since moved on.
+        events = self.db.execute("SELECT count(*) AS n FROM diary_events").fetchone()["n"]
+        self.assertEqual(first, self.save(member, created))
+        self.assertEqual(events, self.db.execute(
+            "SELECT count(*) AS n FROM diary_events").fetchone()["n"])
+        # A correct save at the reopened version commits revision 2; replaying
+        # that exact payload after resubmission still returns its receipt.
+        corrected = diary_save(item_id, day="2026-12-02", base_revision=1, version=4,
+                               work_done="Bản sửa sau khi mở lại")
+        receipt = self.save(member, corrected)
+        self.assertEqual((5, 2, "reopened"), (receipt["version"], receipt["revision"],
+                                              receipt["state"]))
+        self.save(member, decision("submit", "2026-12-02", 2, 5))
+        events = self.db.execute("SELECT count(*) AS n FROM diary_events").fetchone()["n"]
+        self.assertEqual(receipt, self.save(member, corrected))
+        self.assertEqual(events, self.db.execute(
+            "SELECT count(*) AS n FROM diary_events").fetchone()["n"])
+        current = self.read(member, "/2026-12-02")
+        self.assertEqual(("submitted", 6, 2), (current["state"], current["version"],
+                                               current["revision"]))
 
     def test_committed_decision_replay_requires_current_authorization(self):
         manager, item_id = self.setup_work()
@@ -619,7 +691,7 @@ class DiaryTests(LoopbackProcessFixture, BrowserFixture):
         self.save(member, decision("submit", "2026-12-02", 1, 1))
         self.save(manager, decision("approve", "2026-12-02", 1, 2))
         self.save(manager, decision("reopen", "2026-12-02", 1, 3, reason="Bổ sung"))
-        second = diary_save(item_id, day="2026-12-02", base_revision=1,
+        second = diary_save(item_id, day="2026-12-02", base_revision=1, version=4,
                             work_done="Nội dung riêng tư bản hai")
         self.save(member, second)
         # A second day lets an authorized read issue a real signed continuation
@@ -929,6 +1001,7 @@ class DiaryTests(LoopbackProcessFixture, BrowserFixture):
                           pinned["revision_detail"]["planned_finish_on"]))
         self.assertEqual(409, self.send(member, diary_save(first["id"], day="2026-12-02"))[0])
         corrected = self.save(member, diary_save(first["id"], day="2026-12-02", base_revision=1,
+                                                 version=1,
                                                  work_done="Bản sửa trong cửa sổ đã ghim"))
         self.assertEqual(2, corrected["revision"])
         self.assertEqual(409, self.send(member, diary_save(first["id"], day="2026-12-02",
@@ -991,7 +1064,8 @@ class DiaryTests(LoopbackProcessFixture, BrowserFixture):
                 self.assertEqual(404, self.http(member, "GET", self.path + path)[0])
         save = diary_save(item_id, day="2026-12-04", base_revision=0)
         self.save(member, save)
-        revision = diary_save(item_id, day="2026-12-04", base_revision=1, work_done="Bản sửa")
+        revision = diary_save(item_id, day="2026-12-04", base_revision=1, version=1,
+                              work_done="Bản sửa")
         submission = decision("submit", "2026-12-04", 1, 1)
         outcomes = race(revision, submission, member, replica_client)
         statuses = sorted(status for status, _ in outcomes)

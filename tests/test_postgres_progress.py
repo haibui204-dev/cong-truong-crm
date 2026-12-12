@@ -55,7 +55,7 @@ class ProgressTests(BrowserFixture):
 
     def diary_day(self, member, item_id, day):
         status, receipt = self.http(member, "POST", self.project_path + "/diary", dict(
-            action="save", key=str(uuid4()), diary_date=day, base_revision=0,
+            action="save", key=str(uuid4()), diary_date=day, base_revision=0, version=0,
             schedule_item_id=item_id, crew="Tổ móng A", work_done="Thi công hạng mục",
             weather="sunny", temperature_c=28, conditions_note=None, labor=[], materials=[]))
         self.assertEqual(201, status, receipt)

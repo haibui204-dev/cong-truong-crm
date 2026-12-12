@@ -19,6 +19,9 @@
 <p class="hint">Khối lượng gắn với đúng bản nhật ký và dòng BoQ đã ghim; quản lý duyệt sau khi nhật ký được duyệt. Đơn vị không tự đổi.</p>
 <ul id="quantity-list" aria-label="Khối lượng đã thi công"></ul>
 <p id="quantity-total" class="hint"></p>
+<p id="quantity-pending-panel" class="hint" hidden>Một lệnh khối lượng đã gửi nhưng chưa được xác nhận. Kiểm tra kết quả ghi hoặc gửi lại đúng lệnh gốc đó; không tạo lệnh khối lượng mới cho cùng nội dung.
+<button id="quantity-check-write" type="button">Kiểm tra kết quả ghi</button>
+<button id="quantity-retry-write" type="button">Gửi lại lệnh gốc</button></p>
 <form id="quantity-form" hidden>
 <div class="diary-fields">
 <label>Khối lượng<input id="quantity-value" type="text" inputmode="decimal" required></label>

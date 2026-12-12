@@ -103,8 +103,8 @@ def _materials(source):
 
 
 def _save_fields():
-    return {"action", "key", "diary_date", "base_revision", "schedule_item_id", "crew", "work_done",
-            "weather", "temperature_c", "conditions_note", "labor", "materials"}
+    return {"action", "key", "diary_date", "base_revision", "version", "schedule_item_id", "crew",
+            "work_done", "weather", "temperature_c", "conditions_note", "labor", "materials"}
 
 
 def _parse_save(record):
@@ -112,12 +112,17 @@ def _parse_save(record):
         raise MaterialError(400, "Invalid diary save fields")
     if type(record["base_revision"]) is not int or not 0 <= record["base_revision"] <= MAX_REVISION:
         raise MaterialError(400, "Invalid diary base revision")
+    # Expected workflow version observed when the editor was opened: 0 for a
+    # day that does not exist yet (create), otherwise the day's version.
+    if type(record["version"]) is not int or not 0 <= record["version"] <= MAX_REVISION:
+        raise MaterialError(400, "Invalid diary workflow version")
     note = record["conditions_note"]
     if record["weather"] not in WEATHER:
         raise MaterialError(400, "Invalid weather")
     return {
         "diary_date": _date(record["diary_date"]),
         "base_revision": record["base_revision"],
+        "version": record["version"],
         "schedule_item_id": identifier(record["schedule_item_id"]),
         "crew": _short(record["crew"], 100),
         "work_done": _short(record["work_done"], 2000),
@@ -234,6 +239,7 @@ def change(db, scope, record, session_hash=None):
     if action == "save":
         data = _parse_save(record)
         day, revision = data["diary_date"], data["base_revision"]
+        expected_version = data["version"]
     elif action == "submit":
         if set(record) != {"action", "key", "diary_date", "revision", "version"}:
             raise MaterialError(400, "Invalid diary submit fields")
@@ -291,6 +297,20 @@ def change(db, scope, record, session_hash=None):
             # stale unused key is rejected with no event, receipt or change.
             # Exact committed replay (same key and body) is handled above,
             # after current authorization.
+            raise MaterialError(409, "Diary changed; reload before retry")
+        if action == "save" and existing is not None and existing["version"] != expected_version:
+            # A save prepared against an older workflow version must not sneak
+            # a new proposal onto a day that has since been submitted,
+            # approved and reopened (base revision alone cannot see that
+            # cycle: revision is unchanged). Raised before any event or
+            # revision is written, so no event or receipt survives; exact
+            # committed retries were already returned by the receipt lookup
+            # above, after current authorization.
+            raise MaterialError(409, "Diary changed; reload before retry")
+        if (action == "save" and existing is None and data["base_revision"] == 0
+                and expected_version != 0):
+            # A create prepared as if a version of this day had been seen,
+            # while the day does not exist: the premise is stale.
             raise MaterialError(409, "Diary changed; reload before retry")
 
         if action == "save":

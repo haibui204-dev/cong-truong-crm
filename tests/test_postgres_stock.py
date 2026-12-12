@@ -239,6 +239,49 @@ class StockTests(LoopbackProcessFixture, BrowserFixture):
             self.db.execute("SELECT count(*) AS n FROM stock_movements").fetchone()["n"]))
         self.assert_invariant(member)
 
+    # --- command receipt lookup (browser reconciliation after a lost reply)
+    def test_stock_command_status_returns_committed_receipt_only_to_its_actor(self):
+        manager, member = self.user(self.manager), self.user(self.author)
+        version, items = self.publish_boq(manager, boq_line("MONG"))
+        item = items["MONG"]["id"]
+        supplier = self.create_supplier(manager, "Công ty Vật liệu A")
+        status, order = self.create_order(manager, supplier["counterparty_id"], version=version,
+                                          item=item, quantity="10.000")
+        self.assertEqual(201, status, order)
+        self.issue_order(manager, order["purchase_order_id"])
+        site = self.create_site(manager, "KHO-A")[1]
+        payload = self.receipt_payload(order["purchase_order_id"], site["site_id"],
+                                       "2026-12-05", [(order["lines"][0]["line_id"], "6.000")])
+        status, receipt = self.http(manager, "POST", self.deliveries_path, payload)
+        self.assertEqual(201, status, receipt)
+        commands_before = self.db.execute(
+            "SELECT count(*) AS n FROM stock_commands").fetchone()["n"]
+        # The browser can reconcile a lost POST reply by its original key.
+        status, looked_up = self.http(manager, "GET",
+                                      self.deliveries_path + "/commands/" + payload["key"])
+        self.assertEqual((200, receipt), (status, looked_up))
+        status, looked_up = self.http(manager, "GET", self.stock_path + "/commands/" + payload["key"])
+        self.assertEqual((200, receipt), (status, looked_up))
+        status, sites_lookup = self.http(manager, "GET",
+                                         self.sites_path + "/commands/" + payload["key"])
+        self.assertEqual((200, receipt), (status, sites_lookup))
+        # Receipts are scoped to their actor: another project member, an
+        # unknown key and a malformed key never resolve to this receipt.
+        self.assertEqual(404, self.http(member, "GET",
+                                        self.deliveries_path + "/commands/" + payload["key"])[0])
+        self.assertEqual(404, self.http(manager, "GET",
+                                        self.deliveries_path + "/commands/" + str(uuid4()))[0])
+        self.assertEqual(400, self.http(manager, "GET",
+                                        self.deliveries_path + "/commands/not-a-uuid")[0])
+        self.assertEqual(400, self.http(manager, "GET",
+                                        self.deliveries_path + "/commands/" + payload["key"] + "?x=1")[0])
+        self.assertEqual(400, self.http(manager, "POST",
+                                        self.deliveries_path + "/commands/" + payload["key"],
+                                        payload)[0])
+        # The lookup itself wrote nothing.
+        self.assertEqual(commands_before, self.db.execute(
+            "SELECT count(*) AS n FROM stock_commands").fetchone()["n"])
+
     # --- transfer keeps the project total; reversal references original -
     def test_transfer_keeps_project_total_and_reversal_references_original(self):
         manager = self.user(self.manager)

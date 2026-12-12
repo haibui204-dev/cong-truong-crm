@@ -105,6 +105,26 @@ class AttendanceTests(LoopbackProcessFixture, BrowserFixture):
         self.assertEqual((201, first), (status, replayed))
         self.assertEqual(1, self.db.execute(
             "SELECT count(*) AS n FROM site_attendance").fetchone()["n"])
+
+        # Browser reconciliation: the committed receipt is readable by its
+        # actor under the original key, and by nobody else.
+        commands_before = self.db.execute(
+            "SELECT count(*) AS n FROM attendance_commands").fetchone()["n"]
+        status, looked_up = self.http(manager, "GET",
+                                      self.attendance_path + "/commands/" + payload["key"])
+        self.assertEqual((200, first), (status, looked_up))
+        self.assertEqual(404, self.http(self.user(self.author), "GET",
+                                        self.attendance_path + "/commands/" + payload["key"])[0])
+        self.assertEqual(404, self.http(manager, "GET",
+                                        self.attendance_path + "/commands/" + str(uuid4()))[0])
+        self.assertEqual(400, self.http(manager, "GET",
+                                        self.attendance_path + "/commands/not-a-uuid")[0])
+        self.assertEqual(400, self.http(manager, "GET", self.attendance_path
+                                        + "/commands/" + payload["key"] + "?x=1")[0])
+        self.assertEqual(400, self.http(manager, "POST", self.attendance_path
+                                        + "/commands/" + payload["key"], payload)[0])
+        self.assertEqual(commands_before, self.db.execute(
+            "SELECT count(*) AS n FROM attendance_commands").fetchone()["n"])
         changed = dict(payload, hours="5.00")
         self.assertEqual(409, self.http(manager, "POST", self.attendance_path, changed)[0])
         self.assertEqual(1, self.db.execute(
@@ -518,8 +538,19 @@ def test_browser_attendance_defaults_to_vietnam_business_day():
             elif url.path == "/style.css":
                 route.fulfill(body="", content_type="text/css")
             elif url.path == project + "/attendance" and request.method == "POST":
-                writes.append(request.post_data_json)
-                route.fulfill(status=201, json={})
+                payload = request.post_data_json
+                writes.append(payload)
+                # B2: the browser now refuses to confirm a write from an
+                # unreadable/empty success body, so the mock must return
+                # the realistic matching receipt the real API returns.
+                route.fulfill(status=201, json={
+                    "action": payload["action"],
+                    "entry_id": "66666666-6666-4666-8666-666666666666",
+                    "business_date": payload["business_date"],
+                    "crew": payload["crew"], "member": payload["member"],
+                    "role": payload["role"], "hours": payload["hours"],
+                    "version": 1, "state": "active",
+                })
             elif url.path == project + "/attendance":
                 query = parse_qs(url.query)
                 reads.append((query["from"][0], query["to"][0]))

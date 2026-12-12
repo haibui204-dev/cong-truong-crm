@@ -465,6 +465,15 @@ def change(db, scope, record, session_hash=None):
         raise MaterialError(409, "Stock record changed; reload before retry") from error
 
 
+def command_status(db, scope, key, session_hash=None):
+    with db.transaction():
+        _authorize(db, scope, session_hash=session_hash)
+        receipt = _receipt(db, scope, _uuid(key))
+        if receipt is None:
+            raise MaterialError(404, "Unknown stock command")
+        return receipt["result"]
+
+
 def _site_page(db, project, limit, after):
     rows = db.execute("""SELECT id AS site_id, code, name, created_at
         FROM stock_sites
