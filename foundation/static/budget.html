@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ngân sách &amp; chi phí thực tế · Công Trường CRM</title><link rel="stylesheet" href="/style.css">
+<script defer src="/budget.js"></script></head>
+<body class="budget"><header><strong>Công Trường CRM</strong><span class="tag">Môi trường giả lập</span></header><main>
+<div class="intro"><h1>Ngân sách &amp; chi phí thực tế</h1><a href="/">Chọn dự án</a></div>
+<p id="notice" role="status" aria-live="polite" hidden></p>
+<section id="workspace" hidden>
+<div class="card toolbar"><strong id="context"></strong><span id="account"></span><button id="reload" type="button">Tải bản mới nhất</button></div>
+<p class="hint">Ngân sách theo hạng mục công việc, đơn vị VND. Duyệt lại ngân sách là một bản mới có lý do; bản cũ vẫn đọc được cùng người duyệt và thời điểm. Chi phí thực tế chỉ gồm công nợ đã ghi nhận và đơn mua đã phát hành; chênh lệch = ngân sách − thực tế và mỗi thành phần đều có dòng nguồn.</p>
+<section class="card">
+  <h2>Tổng hợp</h2>
+  <p id="budget-totals" aria-live="polite"></p>
+</section>
+<div class="columns">
+<section class="card">
+  <h2>Ngân sách theo hạng mục</h2>
+  <ul id="budget-list" aria-label="Dòng ngân sách"></ul>
+</section>
+<section class="card">
+  <h2>Lập ngân sách</h2>
+  <div class="row">
+    <label>Mã hạng mục (UUID)<input id="create-item" required maxlength="36"></label>
+    <label>Bản BoQ<input id="create-version" inputmode="numeric" value="1" required></label>
+    <label>Số tiền (VND)<input id="create-amount" inputmode="numeric" required></label>
+    <button id="create" type="button">Duyệt ngân sách</button>
+  </div>
+  <h2>Duyệt lại ngân sách</h2>
+  <div class="row">
+    <label>Mã dòng ngân sách<input id="revise-line" required maxlength="36"></label>
+    <label>Bản hiện tại<input id="revise-version" inputmode="numeric" value="1" required></label>
+    <label>Số tiền mới (VND)<input id="revise-amount" inputmode="numeric" required></label>
+  </div>
+  <div class="row">
+    <label>Lý do thay đổi<input id="revise-reason" required maxlength="1000"></label>
+    <button id="revise" type="button">Duyệt bản mới</button>
+  </div>
+</section>
+</div>
+</section>
+</main></body></html>

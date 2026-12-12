@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Thanh toán · Công Trường CRM</title><link rel="stylesheet" href="/style.css">
+<script defer src="/claims.js"></script></head>
+<body class="claims"><header><strong>Công Trường CRM</strong><span class="tag">Môi trường giả lập</span></header><main>
+<div class="intro"><h1>Đề nghị thanh toán &amp; tạm ứng</h1><a href="/">Chọn dự án</a></div>
+<p id="notice" role="status" aria-live="polite" hidden></p>
+<section id="workspace" hidden>
+<div class="card toolbar"><strong id="context"></strong><span id="account"></span><button id="reload" type="button">Tải bản mới nhất</button></div>
+<p class="hint">Đề nghị thanh toán chỉ tham chiếu chứng nhận nghiệm thu, không đọc khối lượng thi công. Bản sửa đổi là bản ghi riêng; quyết định duyệt bất biến. Tạm ứng theo hợp đồng; mỗi tạm ứng chỉ được cấn trừ một lần và số dư thu hồi luôn hiển thị.</p>
+<div class="columns">
+<section class="card">
+  <h2>Tra cứu đề nghị thanh toán</h2>
+  <div class="row">
+    <label>Mã đề nghị (UUID)<input id="claim-id" required maxlength="36"></label>
+    <button id="load-claim" type="button">Xem đề nghị</button>
+  </div>
+  <p id="claim-summary"></p>
+  <ul id="claim-revisions" aria-label="Các bản đề nghị"></ul>
+</section>
+<section class="card">
+  <h2>Danh sách đề nghị</h2>
+  <ul id="claim-list" aria-label="Đề nghị thanh toán"></ul>
+</section>
+</div>
+<div class="columns">
+<section class="card">
+  <h2>Tạm ứng</h2>
+  <div class="row">
+    <label>Mã đối tác<input id="advance-party" maxlength="36" required></label>
+    <label>Mã hợp đồng<input id="advance-agreement" maxlength="36" required></label>
+  </div>
+  <div class="row">
+    <label>Số tiền (VND)<input id="advance-amount" inputmode="numeric" required></label>
+    <label>Ngày nhận<input id="advance-date" type="date" required></label>
+    <button id="record-advance" type="button">Ghi tạm ứng</button>
+  </div>
+  <ul id="advance-list" aria-label="Tạm ứng"></ul>
+</section>
+<section class="card">
+  <h2>Quyết toán</h2>
+  <div class="row">
+    <label>Mã đối tác<input id="settle-party" maxlength="36" required></label>
+    <label>Mã hợp đồng<input id="settle-agreement" maxlength="36" required></label>
+  </div>
+  <div class="row">
+    <label>Giá trị quyết toán (VND)<input id="settle-amount" inputmode="numeric" required></label>
+    <label>Ngày quyết toán<input id="settle-date" type="date" required></label>
+  </div>
+  <div class="row">
+    <label>Mã tạm ứng cấn trừ<input id="settle-advance" maxlength="36" required></label>
+    <label>Số tiền cấn trừ (VND)<input id="settle-apply" inputmode="numeric" required></label>
+    <button id="record-settlement" type="button">Ghi quyết toán</button>
+  </div>
+  <ul id="settlement-list" aria-label="Quyết toán"></ul>
+</section>
+</div>
+</section></main></body></html>

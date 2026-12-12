@@ -24,6 +24,8 @@ SLICE_B = ("008_work_breakdown_boq.sql", "009_construction_schedule.sql",
 SLICE_C = ("011_installed_quantities.sql",)
 SLICE_D = ("012_counterparties_agreements.sql", "013_allowances_purchases.sql",
            "014_deliveries_stock.sql", "015_site_attendance.sql")
+SLICE_E = ("016_certification.sql", "017_claims_advances.sql", "018_payables.sql",
+           "019_budget_cashflow.sql", "020_successor_debit.sql")
 
 
 class MigrationProofTests(unittest.TestCase):
@@ -39,11 +41,11 @@ class MigrationProofTests(unittest.TestCase):
             self.assertEqual(sha256(path.read_bytes()).hexdigest(), row["sha256"],
                              row["name"])
 
-    def test_fresh_owned_schema_applies_001_through_015_and_reruns_idempotently(self):
+    def test_fresh_owned_schema_applies_001_through_020_and_reruns_idempotently(self):
         fixture = PostgresFixture(self)
         fixture.migrate()
         rows = self.ledger(fixture.owner)
-        self.assertEqual(list(SLICE_A + SLICE_B + SLICE_C + SLICE_D),
+        self.assertEqual(list(SLICE_A + SLICE_B + SLICE_C + SLICE_D + SLICE_E),
                          [row["name"] for row in rows])
         self.assert_hashes_match_files(rows)
         # Re-running the exact runner must not edit or duplicate the ledger.
@@ -62,6 +64,16 @@ class MigrationProofTests(unittest.TestCase):
             "SELECT count(*) AS n FROM stock_movements").fetchone()["n"])
         self.assertEqual(0, runtime.execute(
             "SELECT count(*) AS n FROM site_attendance").fetchone()["n"])
+        self.assertEqual(0, runtime.execute(
+            "SELECT count(*) AS n FROM certification_bases").fetchone()["n"])
+        self.assertEqual(0, runtime.execute(
+            "SELECT count(*) AS n FROM payment_claims").fetchone()["n"])
+        self.assertEqual(0, runtime.execute(
+            "SELECT count(*) AS n FROM advances").fetchone()["n"])
+        self.assertEqual(0, runtime.execute(
+            "SELECT count(*) AS n FROM payables").fetchone()["n"])
+        self.assertEqual(0, runtime.execute(
+            "SELECT count(*) AS n FROM payment_evidence").fetchone()["n"])
         with self.assertRaises(errors.InsufficientPrivilege):
             runtime.execute("SELECT count(*) FROM schema_migrations").fetchone()
 
@@ -77,7 +89,7 @@ class MigrationProofTests(unittest.TestCase):
         # The real Slice B/C runner now runs against the same schema and ledger.
         fixture.migrate()
         after = self.ledger(fixture.owner)
-        self.assertEqual(list(SLICE_A + SLICE_B + SLICE_C + SLICE_D),
+        self.assertEqual(list(SLICE_A + SLICE_B + SLICE_C + SLICE_D + SLICE_E),
                          [row["name"] for row in after])
         self.assertEqual(before, after[:len(before)])
         self.assert_hashes_match_files(after)

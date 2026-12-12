@@ -19,7 +19,7 @@ except ImportError:  # pragma: no cover - pool package always present in slice
     PoolTimeout = TooManyRequests = psycopg.OperationalError
 
 from .material_requests import MaterialError, Scope, _membership, _session, command, list_requests
-from . import attendance, boq, counterparties, diary, dossiers, progress, project_files, quantities, schedule, stock, supply, tasks
+from . import attendance, boq, budget, cashflow, certification, claims, counterparties, diary, dossiers, payables, portfolio, progress, project_files, quantities, reports, schedule, stock, supply, tasks
 from .runtime_roles import RuntimeRoleError, connect_runtime
 
 STATIC = Path(__file__).with_name("static")
@@ -42,6 +42,16 @@ STOCK_SITES = r"/api/workspaces/([^/]+)/projects/([^/]+)/stock-sites"
 DELIVERIES = r"/api/workspaces/([^/]+)/projects/([^/]+)/deliveries"
 STOCK = r"/api/workspaces/([^/]+)/projects/([^/]+)/stock"
 ATTENDANCE = r"/api/workspaces/([^/]+)/projects/([^/]+)/attendance"
+CERTIFICATIONS = r"/api/workspaces/([^/]+)/projects/([^/]+)/certifications(?:/(commands/[^/]+))?"
+CLAIMS = r"/api/workspaces/([^/]+)/projects/([^/]+)/claims(?:/(commands/[^/]+|[0-9a-fA-F-]{36}))?"
+ADVANCES = r"/api/workspaces/([^/]+)/projects/([^/]+)/advances"
+SETTLEMENTS = r"/api/workspaces/([^/]+)/projects/([^/]+)/settlements"
+PAYABLES = r"/api/workspaces/([^/]+)/projects/([^/]+)/payables(?:/(commands/[^/]+|[0-9a-fA-F-]{36}))?"
+BUDGET = r"/api/workspaces/([^/]+)/projects/([^/]+)/budget(?:/(commands/[^/]+))?"
+CASHFLOW = r"/api/workspaces/([^/]+)/projects/([^/]+)/cashflow"
+REPORTS = r"/api/workspaces/([^/]+)/projects/([^/]+)/reports"
+PORTFOLIO = r"/api/workspaces/([^/]+)/portfolio"
+PORTFOLIO_ALERTS = r"/api/workspaces/([^/]+)/portfolio/alerts/([0-9a-f]{32})"
 DOSSIERS = r"/api/workspaces/([^/]+)/projects/([^/]+)/dossiers(?:/([^/]+))?"
 DOSSIER_FILES = r"/api/workspaces/([^/]+)/projects/([^/]+)/dossiers/([^/]+)/revisions/([^/]+)/files(?:/([^/]+))?"
 MESSAGES = {
@@ -149,6 +159,20 @@ class App:
                      "/stock.js":("stock.js","text/javascript"),
                      "/attendance":("attendance.html","text/html"),
                      "/attendance.js":("attendance.js","text/javascript"),
+                     "/certifications":("certifications.html","text/html"),
+                     "/certifications.js":("certifications.js","text/javascript"),
+                     "/claims":("claims.html","text/html"),
+                     "/claims.js":("claims.js","text/javascript"),
+                     "/payables":("payables.html","text/html"),
+                     "/payables.js":("payables.js","text/javascript"),
+                     "/budget":("budget.html","text/html"),
+                     "/budget.js":("budget.js","text/javascript"),
+                     "/cashflow":("cashflow.html","text/html"),
+                     "/cashflow.js":("cashflow.js","text/javascript"),
+                     "/portfolio":("portfolio.html","text/html"),
+                     "/portfolio.js":("portfolio.js","text/javascript"),
+                     "/reports":("reports.html","text/html"),
+                     "/reports.js":("reports.js","text/javascript"),
                      "/tasks":("tasks.html","text/html"), "/tasks.js":("tasks.js","text/javascript"),
                      "/dossiers":("dossiers.html","text/html"), "/dossiers.js":("dossiers.js","text/javascript"),
                      "/":("index.html","text/html"), "/app.js":("app.js","text/javascript"),
@@ -259,8 +283,18 @@ class App:
         delivery_match = re.fullmatch(DELIVERIES, path)
         stock_match = re.fullmatch(STOCK, path)
         attendance_match = re.fullmatch(ATTENDANCE, path)
+        certification_match = re.fullmatch(CERTIFICATIONS, path)
+        claims_match = re.fullmatch(CLAIMS, path)
+        advances_match = re.fullmatch(ADVANCES, path)
+        settlements_match = re.fullmatch(SETTLEMENTS, path)
+        payables_match = re.fullmatch(PAYABLES, path)
+        budget_match = re.fullmatch(BUDGET, path)
+        cashflow_match = re.fullmatch(CASHFLOW, path)
+        reports_match = re.fullmatch(REPORTS, path)
+        portfolio_match = re.fullmatch(PORTFOLIO, path)
+        portfolio_alert_match = re.fullmatch(PORTFOLIO_ALERTS, path)
         file_match = re.fullmatch(DOSSIER_FILES,path)
-        if query and path != "/api/projects" and not re.fullmatch(ROOT + r"(?:/[^/]+)?", path) and not re.fullmatch(TASKS,path) and not dossier_match and not boq_match and not diary_match and not quantity_match and not progress_match and not counterparty_match and not agreement_match and not allowance_match and not purchase_order_match and not stock_site_match and not delivery_match and not stock_match and not attendance_match:
+        if query and path != "/api/projects" and not re.fullmatch(ROOT + r"(?:/[^/]+)?", path) and not re.fullmatch(TASKS,path) and not dossier_match and not boq_match and not diary_match and not quantity_match and not progress_match and not counterparty_match and not agreement_match and not allowance_match and not purchase_order_match and not stock_site_match and not delivery_match and not stock_match and not attendance_match and not certification_match and not claims_match and not advances_match and not settlements_match and not payables_match and not budget_match and not cashflow_match and not reports_match and not portfolio_match and not portfolio_alert_match:
             raise MaterialError(400,"Unexpected query")
         dossier_record = None
         if dossier_match and method == "POST" and dossier_match[3] is None:
@@ -328,6 +362,36 @@ class App:
             if query:
                 raise MaterialError(400, "Unexpected query")
             attendance_record = body(env, maximum=attendance.MAX_BODY)
+        certification_record = None
+        if certification_match and method == "POST":
+            if query:
+                raise MaterialError(400, "Unexpected query")
+            certification_record = body(env, maximum=certification.MAX_BODY)
+        claims_record = None
+        if claims_match and method == "POST":
+            if query:
+                raise MaterialError(400, "Unexpected query")
+            claims_record = body(env, maximum=claims.MAX_BODY)
+        advances_record = None
+        if advances_match and method == "POST":
+            if query:
+                raise MaterialError(400, "Unexpected query")
+            advances_record = body(env, maximum=claims.MAX_BODY)
+        settlements_record = None
+        if settlements_match and method == "POST":
+            if query:
+                raise MaterialError(400, "Unexpected query")
+            settlements_record = body(env, maximum=claims.MAX_BODY)
+        payables_record = None
+        if payables_match and method == "POST":
+            if query:
+                raise MaterialError(400, "Unexpected query")
+            payables_record = body(env, maximum=payables.MAX_BODY)
+        budget_record = None
+        if budget_match and method == "POST":
+            if query:
+                raise MaterialError(400, "Unexpected query")
+            budget_record = body(env, maximum=budget.MAX_BODY)
         # Read task/material bodies before resolving identity: a logout,
         # rotation or expiry during the network read must deny with 401
         # before any authority check or write (same as dossier POST above).
@@ -443,6 +507,45 @@ class App:
                 return self.attendance_api(db, identity, method, attendance_match, query,
                                            attendance_record,
                                            session_hash=self.token_hash(env))
+            elif certification_match:
+                self.require_account(env, identity)
+                return self.certification_api(db, identity, method, certification_match, query,
+                                              certification_record,
+                                              session_hash=self.token_hash(env))
+            elif claims_match:
+                self.require_account(env, identity)
+                return self.claims_api(db, identity, method, claims_match, query, claims_record,
+                                       session_hash=self.token_hash(env))
+            elif advances_match:
+                self.require_account(env, identity)
+                return self.commercial_api(db, identity, method, "advance", advances_match, query,
+                                           advances_record, session_hash=self.token_hash(env))
+            elif settlements_match:
+                self.require_account(env, identity)
+                return self.commercial_api(db, identity, method, "settlement", settlements_match,
+                                           query, settlements_record,
+                                           session_hash=self.token_hash(env))
+            elif payables_match:
+                self.require_account(env, identity)
+                return self.payables_api(db, identity, method, payables_match, query,
+                                         payables_record, session_hash=self.token_hash(env))
+            elif budget_match:
+                self.require_account(env, identity)
+                return self.budget_api(db, identity, method, budget_match, query,
+                                       budget_record, session_hash=self.token_hash(env))
+            elif cashflow_match:
+                self.require_account(env, identity)
+                return self.cashflow_api(db, identity, method, cashflow_match, query,
+                                         session_hash=self.token_hash(env))
+            elif reports_match:
+                self.require_account(env, identity)
+                return self.reports_api(db, identity, method, reports_match, query,
+                                        session_hash=self.token_hash(env))
+            elif portfolio_match or portfolio_alert_match:
+                self.require_account(env, identity)
+                return self.portfolio_api(db, identity, method,
+                                          portfolio_match or portfolio_alert_match,
+                                          query, session_hash=self.token_hash(env))
             elif dossier_match or file_match:
                 self.require_account(env, identity)
                 if file_match:
@@ -656,11 +759,15 @@ class App:
             fields = parse_qs(query, keep_blank_values=True, strict_parsing=True, max_num_fields=5)
             size = fields.get("limit", ["50"])[0]
             selectors = [key for key in ("diary_date", "version", "measurement_id") if key in fields]
-            if (set(fields) - {"limit", "after", "diary_date", "version", "measurement_id", "revision"}
+            if (set(fields) - {"limit", "after", "diary_date", "version", "measurement_id",
+                               "revision", "as_of"}
                     or any(len(value) != 1 for value in fields.values())
                     or not re.fullmatch(r"[0-9]{1,3}", size) or not 1 <= int(size) <= 100
                     or len(selectors) != 1
                     or ("revision" in fields and "diary_date" not in fields)
+                    or ("as_of" in fields and "version" not in fields)
+                    or ("as_of" in fields and not re.fullmatch(
+                        r"[0-9T:.+Z-]{20,40}", fields["as_of"][0]))
                     or ("diary_date" in fields and not re.fullmatch(
                         r"[0-9]{4}-[0-9]{2}-[0-9]{2}", fields["diary_date"][0]))
                     or ("revision" in fields and not re.fullmatch(
@@ -691,7 +798,8 @@ class App:
             if "after" in fields:
                 anchor = int.from_bytes(self.cursor(binding, token=fields["after"][0], size=4), "big")
             result = quantities.read(db, scope, version=int(fields["version"][0]), limit=limit,
-                                     after=anchor, session_hash=session_hash)
+                                     after=anchor, as_of=fields.get("as_of", [None])[0],
+                                     session_hash=session_hash)
             result["after"] = (self.cursor(binding, anchor=result["after"].to_bytes(4, "big"))
                                if result["after"] else None)
         else:
@@ -838,6 +946,207 @@ class App:
                             session_hash=session_hash)
         after = result["after"]
         result["after"] = self.cursor(binding, anchor=after.bytes if after else None)
+        result.update(account_id=identity["id"], account_name=identity["display_name"])
+        return 200, result, []
+
+    def certification_api(self, db, identity, method, match, query, record, session_hash=None):
+        scope = Scope(uuid(match[1]), uuid(match[2]), identity["id"])
+        if record is not None:
+            if match[3] is not None:
+                raise MaterialError(400, "Unexpected certification path")
+            return 201, certification.change(db, scope, record, session_hash=session_hash), []
+        if method != "GET":
+            raise MaterialError(405, "Unsupported")
+        route = match[3]
+        if route and route.startswith("commands/"):
+            if query:
+                raise MaterialError(400, "Unexpected query")
+            return 200, certification.command_status(db, scope, route.split("/")[1],
+                                                       session_hash=session_hash), []
+        try:
+            fields = parse_qs(query, keep_blank_values=True, strict_parsing=True, max_num_fields=1)
+            if (set(fields) != {"measurement_id"} or len(fields["measurement_id"]) != 1
+                    or not re.fullmatch(r"[0-9a-fA-F-]{36}", fields["measurement_id"][0])):
+                raise ValueError
+        except ValueError as error:
+            raise MaterialError(400, "Invalid certification page") from error
+        result = certification.read(db, scope, measurement_id=fields["measurement_id"][0],
+                                    session_hash=session_hash)
+        result.update(account_id=identity["id"], account_name=identity["display_name"])
+        return 200, result, []
+
+    def claims_api(self, db, identity, method, match, query, record, session_hash=None):
+        scope = Scope(uuid(match[1]), uuid(match[2]), identity["id"])
+        if record is not None:
+            if match[3] is not None:
+                raise MaterialError(400, "Unexpected claim path")
+            return 201, claims.change(db, scope, record, session_hash=session_hash), []
+        if method != "GET":
+            raise MaterialError(405, "Unsupported")
+        route = match[3]
+        if route and route.startswith("commands/"):
+            if query:
+                raise MaterialError(400, "Unexpected query")
+            return 200, claims.command_status(db, scope, route.split("/")[1],
+                                              session_hash=session_hash), []
+        if route:
+            if query:
+                raise MaterialError(400, "Unexpected query")
+            result = claims.read(db, scope, route, session_hash=session_hash)
+            result.update(account_id=identity["id"], account_name=identity["display_name"])
+            return 200, result, []
+        try:
+            fields = parse_qs(query, keep_blank_values=True, strict_parsing=True,
+                              max_num_fields=2)
+            if fields and (set(fields) != {"party_type", "party_id"}
+                           or any(len(value) != 1 for value in fields.values())):
+                raise ValueError
+        except ValueError as error:
+            raise MaterialError(400, "Invalid claim page") from error
+        result = claims.list_claims(
+            db, scope, party_type=fields.get("party_type", [None])[0],
+            party_id=fields.get("party_id", [None])[0], session_hash=session_hash)
+        result.update(account_id=identity["id"], account_name=identity["display_name"])
+        return 200, result, []
+
+    def commercial_api(self, db, identity, method, kind, match, query, record, session_hash=None):
+        scope = Scope(uuid(match[1]), uuid(match[2]), identity["id"])
+        if record is not None:
+            if record.get("action") != kind:
+                raise MaterialError(400, "Unexpected commercial action")
+            return 201, claims.change(db, scope, record, session_hash=session_hash), []
+        if method != "GET":
+            raise MaterialError(405, "Unsupported")
+        try:
+            fields = parse_qs(query, keep_blank_values=True, strict_parsing=True,
+                              max_num_fields=1)
+            if fields and (set(fields) != {"counterparty_id"}
+                           or len(fields["counterparty_id"]) != 1
+                           or not re.fullmatch(r"[0-9a-fA-F-]{36}",
+                                               fields["counterparty_id"][0])):
+                raise ValueError
+        except ValueError as error:
+            raise MaterialError(400, "Invalid commercial page") from error
+        counterparty_id = fields.get("counterparty_id", [None])[0]
+        reader = claims.read_advances if kind == "advance" else claims.read_settlements
+        result = reader(db, scope, counterparty_id=counterparty_id,
+                        session_hash=session_hash)
+        result.update(account_id=identity["id"], account_name=identity["display_name"])
+        return 200, result, []
+
+    def payables_api(self, db, identity, method, match, query, record, session_hash=None):
+        scope = Scope(uuid(match[1]), uuid(match[2]), identity["id"])
+        if record is not None:
+            if match[3] is not None:
+                raise MaterialError(400, "Unexpected payable path")
+            return 201, payables.change(db, scope, record, session_hash=session_hash), []
+        if method != "GET":
+            raise MaterialError(405, "Unsupported")
+        route = match[3]
+        if route and route.startswith("commands/"):
+            if query:
+                raise MaterialError(400, "Unexpected query")
+            return 200, payables.command_status(db, scope, route.split("/")[1],
+                                                session_hash=session_hash), []
+        if route:
+            if query:
+                raise MaterialError(400, "Unexpected query")
+            result = payables.read(db, scope, route, session_hash=session_hash)
+            result.update(account_id=identity["id"], account_name=identity["display_name"])
+            return 200, result, []
+        try:
+            fields = parse_qs(query, keep_blank_values=True, strict_parsing=True,
+                              max_num_fields=2)
+            if fields and (set(fields) != {"party_type", "party_id"}
+                           or any(len(value) != 1 for value in fields.values())):
+                raise ValueError
+        except ValueError as error:
+            raise MaterialError(400, "Invalid payable page") from error
+        result = payables.list_payables(
+            db, scope, party_type=fields.get("party_type", [None])[0],
+            party_id=fields.get("party_id", [None])[0], session_hash=session_hash)
+        result.update(account_id=identity["id"], account_name=identity["display_name"])
+        return 200, result, []
+
+    def budget_api(self, db, identity, method, match, query, record, session_hash=None):
+        scope = Scope(uuid(match[1]), uuid(match[2]), identity["id"])
+        if record is not None:
+            if match[3] is not None:
+                raise MaterialError(400, "Unexpected budget path")
+            return 201, budget.change(db, scope, record, session_hash=session_hash), []
+        if method != "GET":
+            raise MaterialError(405, "Unsupported")
+        route = match[3]
+        if route and route.startswith("commands/"):
+            if query:
+                raise MaterialError(400, "Unexpected query")
+            return 200, budget.command_status(db, scope, route.split("/")[1],
+                                              session_hash=session_hash), []
+        if query:
+            raise MaterialError(400, "Unexpected query")
+        result = budget.read(db, scope, session_hash=session_hash)
+        result.update(account_id=identity["id"], account_name=identity["display_name"])
+        return 200, result, []
+
+    def cashflow_api(self, db, identity, method, match, query, session_hash=None):
+        if method != "GET":
+            raise MaterialError(405, "Unsupported")
+        scope = Scope(uuid(match[1]), uuid(match[2]), identity["id"])
+        try:
+            fields = parse_qs(query, keep_blank_values=True, strict_parsing=True,
+                              max_num_fields=2)
+            if (set(fields) != {"from", "to"}
+                    or any(len(value) != 1 for value in fields.values())):
+                raise ValueError
+        except ValueError as error:
+            raise MaterialError(400, "Invalid cash-flow period") from error
+        result = cashflow.read(db, scope, date_from=fields["from"][0],
+                               date_to=fields["to"][0], session_hash=session_hash)
+        result.update(account_id=identity["id"], account_name=identity["display_name"])
+        return 200, result, []
+
+    def reports_api(self, db, identity, method, match, query, session_hash=None):
+        if method != "GET":
+            raise MaterialError(405, "Unsupported")
+        scope = Scope(uuid(match[1]), uuid(match[2]), identity["id"])
+        try:
+            fields = parse_qs(query, keep_blank_values=True, strict_parsing=True,
+                              max_num_fields=3)
+            if (set(fields) - {"from", "to", "format"} or "from" not in fields
+                    or "to" not in fields
+                    or any(len(value) != 1 for value in fields.values())
+                    or fields.get("format", ["json"])[0] not in ("json", "csv")):
+                raise ValueError
+        except ValueError as error:
+            raise MaterialError(400, "Invalid report period") from error
+        result = reports.read(db, scope, date_from=fields["from"][0],
+                              date_to=fields["to"][0], session_hash=session_hash)
+        if fields.get("format", ["json"])[0] == "csv":
+            return 200, reports.csv_export(result), [
+                ("Content-Type", "text/csv; charset=utf-8"),
+                ("Content-Disposition", "attachment; filename=report.csv")]
+        result.update(account_id=identity["id"], account_name=identity["display_name"])
+        return 200, result, []
+
+    def portfolio_api(self, db, identity, method, match, query, session_hash=None):
+        if method != "GET":
+            raise MaterialError(405, "Unsupported")
+        try:
+            fields = parse_qs(query, keep_blank_values=True, strict_parsing=True,
+                              max_num_fields=1)
+            if set(fields) - {"as_of"} or any(len(value) != 1 for value in fields.values()):
+                raise ValueError
+        except ValueError as error:
+            raise MaterialError(400, "Invalid portfolio query") from error
+        as_of = fields.get("as_of", [None])[0]
+        workspace = uuid(match[1])
+        if match.lastindex == 2:
+            result = portfolio.alert(db, workspace, identity["id"], match[2], as_of=as_of,
+                                     session_hash=session_hash)
+            result.update(account_id=identity["id"], account_name=identity["display_name"])
+            return 200, result, []
+        result = portfolio.read(db, workspace, identity["id"], as_of=as_of,
+                                session_hash=session_hash)
         result.update(account_id=identity["id"], account_name=identity["display_name"])
         return 200, result, []
 
