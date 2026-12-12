@@ -1,11 +1,12 @@
 "use strict";
 const $=id=>document.getElementById(id);
-const project=new URLSearchParams(location.search).get("project") || "";
+const params=new URLSearchParams(location.search);
+const project=params.get("project") || "";
 const base=/^\/api\/workspaces\/[0-9a-f-]{36}\/projects\/[0-9a-f-]{36}\/materials$/.test(project)
   ? project : null;
 const workspace=base ? base.replace(/\/projects\/[0-9a-f-]{36}\/materials$/, "") : null;
-const portfolioBase=workspace ? workspace.replace(/^\/api\/workspaces\//, "/api/workspaces/") + "/portfolio" : null;
-let accountId=null, busy=false, asOf="";
+const portfolioBase=workspace ? workspace + "/portfolio" : null;
+let accountId=params.get("account") || null, busy=false, asOf="";
 const money=value=>Number(value||0).toLocaleString("vi-VN");
 const quantity=value=>Number(value||0).toLocaleString("vi-VN",{minimumFractionDigits:3,maximumFractionDigits:3});
 function notice(message="") { $("notice").textContent=message; $("notice").hidden=!message; }
@@ -65,7 +66,7 @@ function render(result) {
 async function loadPortfolio() {
   await run(async()=>{
     const result=await api(`${portfolioBase}${asOf ? "?as_of=" + encodeURIComponent(asOf) : ""}`);
-    $("workspace").hidden=false; accountId=result.account_id; render(result);
+    $("workspace").hidden=false; accountId ||= result.account_id; render(result);
   });
 }
 $("reload").addEventListener("click", loadPortfolio);

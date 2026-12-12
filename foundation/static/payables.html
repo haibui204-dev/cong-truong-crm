@@ -5,9 +5,15 @@
 <body class="payables"><header><strong>Công Trường CRM</strong><span class="tag">Môi trường giả lập</span></header><main>
 <div class="intro"><h1>Công nợ phải trả &amp; đối chiếu thanh toán</h1><a href="/">Chọn dự án</a></div>
 <p id="notice" role="status" aria-live="polite" hidden></p>
+<div class="row">
+  <button id="reload" type="button">Tải bản mới nhất</button>
+  <button id="check-write" type="button" hidden>Kiểm tra kết quả ghi</button>
+  <button id="retry-write" type="button" hidden>Gửi lại lệnh gốc</button>
+</div>
 <section id="workspace" hidden>
-<div class="card toolbar"><strong id="context"></strong><span id="account"></span><button id="reload" type="button">Tải bản mới nhất</button></div>
+<div class="card toolbar"><strong id="context"></strong><span id="account"></span></div>
 <p class="hint">Duyệt đề nghị thanh toán chưa phải là ghi nhận công nợ. Ghi nhận công nợ là bước riêng, bất biến. Chứng từ thanh toán đã xác minh được ghi vào giá trị chưa phân bổ; chỉ phân bổ rõ ràng mới làm giảm số dư công nợ. Sửa sau thanh toán phải là điều chỉnh có lý do và người duyệt, không sửa lịch sử.</p>
+<p id="list-stale" class="hint" hidden>Danh sách đang hiển thị dữ liệu cũ. Bấm Tải bản mới nhất để cập nhật.</p>
 <div class="columns">
 <section class="card">
   <h2>Công nợ phải trả</h2>

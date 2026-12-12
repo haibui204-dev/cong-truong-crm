@@ -50,14 +50,17 @@ def docker(container, tool, *args, **streams):
     )
 
 
-def request(app, method, path, data=None, cookie=""):
+def request(app, method, path, data=None, cookie="", account=None):
+    path, _, query = path.partition("?")
     body = json.dumps(data).encode() if data is not None else b""
     response = []
     environ = {}
     setup_testing_defaults(environ)
     environ.update(REQUEST_METHOD=method, PATH_INFO=path, HTTP_ORIGIN=ORIGIN, HTTP_HOST=app.host,
-                   CONTENT_LENGTH=str(len(body)), CONTENT_TYPE="application/json")
+                   CONTENT_LENGTH=str(len(body)), CONTENT_TYPE="application/json", QUERY_STRING=query)
     environ["HTTP_COOKIE"] = cookie
+    if account is not None:
+        environ["HTTP_X_CRM_ACCOUNT"] = account
     environ["wsgi.input"] = BytesIO(body)
     payload = b"".join(app(environ, lambda status, headers: response.extend([status, dict(headers)])))
     status, headers = response
@@ -119,6 +122,67 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual("nosniff", headers["X-Content-Type-Options"])
         self.assertEqual(str(len(expected)), headers["Content-Length"])
         self.assertTrue(headers["Content-Disposition"].startswith("attachment;"))
+
+    def test_restore_populated_finance_after_owner_020_upgrade(self):
+        # This test also checks the post-restore business projections, not just
+        # whether the archive tool can reopen an empty migration schema.
+        from test_postgres_payables_keyset_upgrade import indexes, ledger, populated_020, snapshot
+
+        source_dsn = os.environ["CRM_RECOVERY_SOURCE_DSN"]
+        target_dsn = os.environ["CRM_RECOVERY_TARGET_DSN"]
+        source_container = os.environ["CRM_RECOVERY_SOURCE_CONTAINER"]
+        target_container = os.environ["CRM_RECOVERY_TARGET_CONTAINER"]
+        self.assertNotEqual(disposable_endpoint(source_dsn), disposable_endpoint(target_dsn))
+        self.assertNotEqual(source_container, target_container)
+        cluster_ids = []
+        for dsn, container in ((source_dsn,source_container),(target_dsn,target_container)):
+            with psycopg.connect(dsn, connect_timeout=5) as db:
+                self.assertEqual(17, db.info.server_version // 10000)
+                cluster_id = db.execute(IDENTITY).fetchone()[0]
+            observed = docker(container, "psql", "-X", "-A", "-t", "-v", "ON_ERROR_STOP=1",
+                              "-c", IDENTITY, capture_output=True, text=True).stdout.strip()
+            self.assertEqual(cluster_id, observed)
+            cluster_ids.append(cluster_id)
+        self.assertNotEqual(*cluster_ids)
+
+        with patch.dict(os.environ, CRM_TEST_ADMIN_DSN=source_dsn):
+            case, _, before, rows, paths, projections, _, _ = populated_020(self)
+        source = case.fixture
+        source.migrate()
+        source_ledger = ledger(source)
+        source_indexes = indexes(source)
+        self.assertEqual(before, source_ledger[:-1])
+        self.assertEqual(rows, snapshot(source))
+        target = self.fixture_for(target_dsn)
+        target.schema = source.schema
+        target.owner = target.migration()
+        self.assertIsNone(target.owner.execute(
+            "SELECT to_regnamespace(%s) AS oid", (target.schema,)).fetchone()["oid"])
+
+        with TemporaryFile() as archive:
+            docker(source_container, "pg_dump", "--format=custom", "--strict-names",
+                   "--schema=" + source.schema, stdout=archive)
+            self.assertGreater(archive.tell(), 0)
+            archive.seek(0)
+            docker(target_container, "pg_restore", "--single-transaction", "--exit-on-error",
+                   "--no-owner", "--no-acl", "--role=" + target.owner_role, stdin=archive)
+
+        self.assertEqual(source_ledger, ledger(target))
+        self.assertEqual(source_indexes, indexes(target))
+        self.assertEqual(rows, snapshot(target))
+        target.migrate()  # Exact 001–021 restore remains a no-op.
+        self.assertEqual(source_ledger, ledger(target))
+        self.assertEqual(rows, snapshot(target))
+        # Reconfigure the new runtime role and invalidate archived sessions before serving.
+        target.owner.execute("DELETE FROM sandbox_sessions")
+        target.configure()
+        app = App(target.runtime_dsn, target.schema, ORIGIN, token_bytes(32))
+        cookie = self.login(app, case.manager)
+        account = str(case.manager["account"])
+        for url, (status, body) in zip(paths, projections, strict=True):
+            with self.subTest(url=url):
+                actual_status, actual, _ = request(app, "GET", url, cookie=cookie, account=account)
+                self.assertEqual((status,body), (actual_status, actual))
 
     def test_restore_exact_business_history_without_reactivating_old_access(self):
         source_dsn = os.environ["CRM_RECOVERY_SOURCE_DSN"]
@@ -242,7 +306,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual((1, 2, 4), tuple(len(rows) for rows in dossiers_before.values()))
         before = historical_snapshot(source.owner, include_dossiers=True)
         migration_records = source.owner.execute("SELECT * FROM schema_migrations ORDER BY name").fetchall()
-        self.assertEqual(20, len(migration_records))
+        self.assertEqual(21, len(migration_records))
         self.assertEqual(["001_material_requests.sql", "002_browser_sessions.sql",
                           "003_runtime_membership_lock.sql", "004_project_tasks.sql",
                           "005_task_noop_receipts.sql", "006_technical_dossiers.sql",
@@ -252,7 +316,7 @@ class RecoveryTests(unittest.TestCase):
                           "013_allowances_purchases.sql", "014_deliveries_stock.sql",
                           "015_site_attendance.sql", "016_certification.sql",
                           "017_claims_advances.sql", "018_payables.sql",
-                          "019_budget_cashflow.sql", "020_successor_debit.sql"],
+                          "019_budget_cashflow.sql", "020_successor_debit.sql", "021_claim_list_indexes.sql"],
                          [row["name"] for row in migration_records])
         self.assertEqual([415_670_181, 415_670_183],
                          [row["estimate_vnd"] for row in before["material_revisions"]])

@@ -5,11 +5,17 @@
 <body class="budget"><header><strong>Công Trường CRM</strong><span class="tag">Môi trường giả lập</span></header><main>
 <div class="intro"><h1>Ngân sách &amp; chi phí thực tế</h1><a href="/">Chọn dự án</a></div>
 <p id="notice" role="status" aria-live="polite" hidden></p>
+<div class="row">
+  <button id="reload" type="button">Tải bản mới nhất</button>
+  <button id="check-write" type="button" hidden>Kiểm tra kết quả ghi</button>
+  <button id="retry-write" type="button" hidden>Gửi lại lệnh gốc</button>
+</div>
 <section id="workspace" hidden>
-<div class="card toolbar"><strong id="context"></strong><span id="account"></span><button id="reload" type="button">Tải bản mới nhất</button></div>
+<div class="card toolbar"><strong id="context"></strong><span id="account"></span></div>
 <p class="hint">Ngân sách theo hạng mục công việc, đơn vị VND. Duyệt lại ngân sách là một bản mới có lý do; bản cũ vẫn đọc được cùng người duyệt và thời điểm. Chi phí thực tế chỉ gồm công nợ đã ghi nhận và đơn mua đã phát hành; chênh lệch = ngân sách − thực tế và mỗi thành phần đều có dòng nguồn.</p>
 <section class="card">
   <h2>Tổng hợp</h2>
+  <p id="budget-stale" class="hint" hidden>Đang hiển thị dữ liệu cũ. Bấm Tải bản mới nhất để cập nhật.</p>
   <p id="budget-totals" aria-live="polite"></p>
 </section>
 <div class="columns">
