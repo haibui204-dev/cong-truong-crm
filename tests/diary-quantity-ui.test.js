@@ -87,8 +87,8 @@ function preview({role="member",handle=()=>undefined,prompts=[]}={}) {
       else if (call.method==="GET" && call.path.startsWith("quantities/commands/"))
         routed=lastPost?[200,fixtureReceipt(lastPost)]:[404,{message:"Chưa có biên nhận."}];
       else if (call.method==="POST" && call.path.startsWith("quantities")) routed=[201,fixtureReceipt(call.body)];
-      else if (call.path.startsWith("quantities")) routed=[200,{account_id:account,boq_unit:"m3",items:quantityItemsFixture(role)}];
-      else if (call.path.startsWith("diary?")||call.path==="diary") routed=[200,{account_id:account,account_name:"Kiểm tra",project_name:"Dự án thử",today:"2026-12-12",items:[{diary_date:"2026-12-02",state:role==="manager"?"approved":"draft",version:role==="manager"?3:1,revision:1,crew:"Tổ A",work_done:"Đổ móng"}],after:null}];
+      else if (call.path.startsWith("quantities")) routed=[200,{account_id:account,role,boq_unit:"m3",items:quantityItemsFixture(role)}];
+      else if (call.path.startsWith("diary?")||call.path==="diary") routed=[200,{account_id:account,role,account_name:"Kiểm tra",project_name:"Dự án thử",today:"2026-12-12",items:[{diary_date:"2026-12-02",state:role==="manager"?"approved":"draft",version:role==="manager"?3:1,revision:1,crew:"Tổ A",work_done:"Đổ móng"}],after:null}];
       else if (call.path.startsWith("diary/")) routed=[200,detailFixture(role)];
       else routed=[200,{account_id:account,items:[],current_revision:1}];
       const [status,data,mime="application/json; charset=utf-8"]=routed;
@@ -462,4 +462,134 @@ test("ordinary diary does not discard an unknown attempt on non-app 413 or a lat
     assert.equal(dayPosts(p).length,scenario==="after-unknown"?2:1,scenario);
     assert.equal(p.keyCount(),1,scenario);
   }
+});
+
+const diaryRows=Array.from({length:51},(_,i)=>({
+  diary_date:new Date(Date.UTC(2026,11,2-i)).toISOString().slice(0,10),
+  state:"draft",revision:1,crew:"Tổ A"
+}));
+const diaryPage=(items,after=null)=>({account_id:account,role:"member",account_name:"Kiểm tra",project_name:"Dự án thử",
+  today:"2026-12-12",items,after});
+const firstPage=diaryPage(diaryRows.slice(0,50),"next+/=");
+const nextPath="diary?limit=50&after=next%2B%2F%3D";
+const shownDates=p=>p.get("days").children.map(li=>li.children[0].dataset.date);
+
+test("diary dates: append 50+1 once, preserve drafts, and reload the selected older day",async()=>{
+  assert.match(markup,/id="older-days" type="button" aria-controls="days" hidden/);
+  let finish;
+  const older=diaryRows[50].diary_date;
+  const p=await startPreview({handle:call=>{
+    if (call.path==="diary?limit=50") return [200,firstPage];
+    if (call.path===nextPath) return new Promise(resolve=>{ finish=resolve; });
+    if (call.path==="diary/"+older) return [200,{...detailFixture("member"),diary_date:older}];
+  }});
+  assert.equal(shownDates(p).length,50);
+  p.get("work-done").value="Đang sửa";
+  p.get("quantity-location").value="Vị trí đang sửa";
+  const before=p.calls.length, loading=p.click("older-days");
+  assert.equal(p.get("older-days").disabled,true);
+  await p.get("older-days").onclick();
+  await p.get("reload").onclick();
+  assert.deepEqual(p.calls.slice(before).map(c=>[c.method,c.path,c.headers["X-CRM-Account"]]),[["GET",nextPath,account]]);
+  finish([200,diaryPage(diaryRows.slice(50))]);
+  await loading;
+  assert.deepEqual(shownDates(p),diaryRows.map(r=>r.diary_date));
+  assert.equal(p.get("older-days").hidden,true);
+  assert.equal(p.get("work-done").value,"Đang sửa");
+  assert.equal(p.get("quantity-location").value,"Vị trí đang sửa");
+  await p.get("days").children[50].children[0].onclick();
+  await p.click("reload");
+  assert.equal(shownDates(p).length,50);
+  assert.equal(p.get("older-days").hidden,false);
+  assert.deepEqual(p.calls.slice(-3).map(c=>c.path),["diary?limit=50","diary/"+older,
+    "quantities?diary_date="+older+"&revision=1"]);
+  assert.equal(p.get("diary-date").value,older);
+  assert.equal(p.keyCount(),0);
+});
+
+test("diary dates: overlapping, malformed, repeated and failed pages leave the same cursor retryable",async()=>{
+  const last=diaryRows.slice(50);
+  const pages=[[200,diaryPage(diaryRows.slice(49))],[200,diaryPage([...last,...last])],
+    [200,diaryPage([{diary_date:"2026-02-30"}])],[200,diaryPage(last,firstPage.after)],
+    [503,{message:"Thử lại"}],[200,diaryPage(last)]];
+  const p=await startPreview({handle:call=>{
+    if (call.path==="diary?limit=50") return [200,firstPage];
+    if (call.path===nextPath) return pages.shift();
+  }});
+  for (let i=0;i<5;i++) {
+    await p.click("older-days");
+    assert.deepEqual(shownDates(p),firstPage.items.map(r=>r.diary_date));
+    assert.equal(p.get("notice").hidden,false);
+  }
+  await p.click("older-days");
+  assert.equal(shownDates(p).length,51);
+  assert.equal(pages.length,0);
+});
+
+test("diary dates: access loss clears the list, cursor and detail without losing quantity recovery",async()=>{
+  for (const denied of [[401,{}],[403,{}],[404,{}],[200,{...firstPage,account_id:"different"}]]) {
+    const p=await startPreview({handle:call=>{
+      if (call.path==="diary?limit=50") return [200,firstPage];
+      if (call.path===nextPath) return denied;
+      if (call.method==="POST") return [201,undefined];
+    }});
+    await p.submit("quantity-form");
+    await p.click("older-days");
+    assert.equal(p.get("workspace").hidden,true);
+    assert.equal(p.get("older-days").hidden,true);
+    assert.deepEqual(shownDates(p),[]);
+    assert.equal(p.get("day-content").children.length,0);
+    assert.equal(p.get("day-pins").textContent,"");
+    assert.equal(p.get("quantity-receipt-only").hidden,false);
+    await p.click("quantity-check-write");
+    assert.equal(p.get("quantity-pending-panel").hidden,true);
+    assert.equal(p.calls.filter(c=>c.method==="POST").length,1);
+  }
+});
+
+test("diary dates: a 200 downgrade clears manager actions and re-reads the selected day as member",async()=>{
+  let role="manager";
+  const p=await startPreview({role,handle:call=>{
+    if (call.path==="diary?limit=50") return [200,{...firstPage,role}];
+    if (call.path===nextPath) { role="member"; return [200,diaryPage(diaryRows.slice(50))]; }
+    if (call.path==="diary/2026-12-02") return [200,{...detailFixture(role),state:"submitted",
+      actions:role==="manager"?["approve"]:[]}];
+    if (call.path.startsWith("quantities?")) return [200,{account_id:account,role,items:[]}];
+  }});
+  assert.equal(p.get("approve").hidden,false);
+  p.get("decision-note").value="Ghi chú của quản lý";
+  await p.click("older-days");
+  assert.equal(p.get("workspace").hidden,true);
+  assert.equal(p.get("approve").hidden,true);
+  assert.equal(p.get("decision-note").value,"");
+  assert.deepEqual(shownDates(p),[]);
+  assert.equal(p.get("older-days").hidden,true);
+  const before=p.calls.length;
+  await p.click("retry-project");
+  assert.deepEqual(p.calls.slice(before).map(c=>c.path),["diary?limit=50","diary/2026-12-02",
+    "quantities?diary_date=2026-12-02&revision=1"]);
+  assert.equal(p.get("workspace").hidden,false);
+  assert.equal(p.get("approve").hidden,true);
+  assert.equal(p.get("decision").hidden,true);
+  assert.equal(p.get("decision-note").value,"");
+  assert.ok(p.calls.every(c=>c.method==="GET"));
+});
+
+test("diary dates: role change keeps unknown manager writes receipt-only",async()=>{
+  const p=await startPreview({role:"manager",handle:call=>{
+    if (call.path==="diary?limit=50") return [200,{...firstPage,role:"manager"}];
+    if (call.path===nextPath) return [200,diaryPage(diaryRows.slice(50))];
+    if (call.method==="POST") return [201,undefined];
+  }});
+  await p.findButton("Duyệt khối lượng").onclick();
+  await p.click("older-days");
+  assert.equal(p.get("workspace").hidden,true);
+  assert.equal(p.get("quantity-list").children.length,0);
+  assert.equal(p.get("quantity-receipt-only").hidden,false);
+  assert.equal(p.get("quantity-retry-write").disabled,true);
+  const before=p.calls.length;
+  await p.click("quantity-check-write");
+  assert.deepEqual(p.calls.slice(before).map(c=>[c.method,c.path]),[["GET","quantities/commands/key-1"]]);
+  assert.equal(p.get("quantity-pending-panel").hidden,true);
+  assert.equal(p.calls.filter(c=>c.method==="POST").length,1);
 });
