@@ -41,9 +41,9 @@ COUNTERPARTIES = r"/api/workspaces/([^/]+)/projects/([^/]+)/counterparties"
 AGREEMENTS = r"/api/workspaces/([^/]+)/projects/([^/]+)/agreements"
 ALLOWANCES = r"/api/workspaces/([^/]+)/projects/([^/]+)/allowances"
 PURCHASE_ORDERS = r"/api/workspaces/([^/]+)/projects/([^/]+)/purchase-orders"
-STOCK_SITES = r"/api/workspaces/([^/]+)/projects/([^/]+)/stock-sites"
-DELIVERIES = r"/api/workspaces/([^/]+)/projects/([^/]+)/deliveries"
-STOCK = r"/api/workspaces/([^/]+)/projects/([^/]+)/stock"
+STOCK_SITES = r"/api/workspaces/([^/]+)/projects/([^/]+)/stock-sites(?:/(commands/[^/]+))?"
+DELIVERIES = r"/api/workspaces/([^/]+)/projects/([^/]+)/deliveries(?:/(commands/[^/]+))?"
+STOCK = r"/api/workspaces/([^/]+)/projects/([^/]+)/stock(?:/(commands/[^/]+))?"
 ATTENDANCE = r"/api/workspaces/([^/]+)/projects/([^/]+)/attendance"
 CERTIFICATIONS = r"/api/workspaces/([^/]+)/projects/([^/]+)/certifications(?:/(commands/[^/]+))?"
 CLAIMS = r"/api/workspaces/([^/]+)/projects/([^/]+)/claims(?:/(commands/[^/]+|[0-9a-fA-F-]{36}))?"
@@ -918,6 +918,14 @@ class App:
 
     def stock_api(self, db, identity, method, match, query, record, page, session_hash=None):
         scope = Scope(uuid(match[1]), uuid(match[2]), identity["id"])
+        route = match[3]
+        if route and route.startswith("commands/"):
+            if record is not None or method != "GET":
+                raise MaterialError(400, "Unexpected stock path")
+            if query:
+                raise MaterialError(400, "Unexpected query")
+            return 200, stock.command_status(db, scope, route.split("/")[1],
+                                             session_hash=session_hash), []
         if record is not None:
             action = record.get("action")
             if page == "sites" and action != "site":
