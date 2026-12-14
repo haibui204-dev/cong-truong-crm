@@ -31,11 +31,11 @@ function alertLine(alert) {
   const li=el("li","");
   li.append(el("strong",`${LABELS[alert.kind] || alert.kind} · dự án ${alert.project_id.slice(0,8)}…`));
   if (alert.kind==="delay") {
-    li.append(el("p",`Hạng mục ${alert.schedule_item_id.slice(0,8)}… trễ ${alert.value_days} ngày (${alert.reasons.join(", ")}), kết thúc kế hoạch ${alert.sources[0].planned_finish_on}.`));
+    li.append(el("p",`Hạng mục ${alert.schedule_item_id.slice(0,8)}… trễ ${alert.value_days} ngày (${alert.reasons.join(", ")}), ngày kết thúc theo kế hoạch hiện hành: ${alert.sources[0].planned_finish_on}.`));
   } else if (alert.kind==="stock_exception") {
     li.append(el("p",`Kho ${alert.site_code} · BoQ v${alert.boq_version} · ${alert.work_item_code} · ${alert.reason}: tồn ${quantity(alert.closing_quantity)} ${alert.unit} trên khối lượng ${quantity(alert.line_quantity)} → vượt ${quantity(alert.value_quantity)} ${alert.unit}.`));
   } else {
-    li.append(el("p",`Hạng mục ${alert.work_item_code} · ngân sách ${money(alert.budget_vnd)} VND · đã ghi nhận ${money(alert.recognized_cost_vnd ?? alert.actual_vnd)} VND · cam kết ${money(alert.commitments_vnd ?? 0)} VND · chênh lệch ${money(alert.variance_vnd)} VND.`));
+    li.append(el("p",`Hạng mục ${alert.work_item_code} · ngân sách hiện hành ${money(alert.budget_vnd)} VND · đã ghi nhận ${money(alert.recognized_cost_vnd ?? alert.actual_vnd)} VND · cam kết ${money(alert.commitments_vnd ?? 0)} VND · chênh lệch ${money(alert.variance_vnd)} VND.`));
   }
   const rows=el("ul",""); rows.setAttribute("aria-label","Dòng nguồn");
   for (const source of alert.sources) {
@@ -58,8 +58,9 @@ function render(result) {
     : `${quantity(result.totals.excess_quantity)} (gộp không theo đơn vị)`;
   $("portfolio-totals").textContent =
     `${result.counts.alerts} cảnh báo (trễ ${result.counts.delay}, kho ${result.counts.stock_exception}, chi phí ${result.counts.cost_variance}) · ` +
-    `tính đến ${result.as_of} · trễ ${result.totals.overdue_days} ngày · vượt kho theo đơn vị: ${excess} · ` +
-    `ngân sách ${money(result.totals.budget_vnd)} VND · đã ghi nhận ${money(result.totals.recognized_cost_vnd ?? result.totals.actual_vnd)} VND · cam kết ${money(result.totals.commitments_vnd ?? 0)} VND · chênh lệch ${money(result.totals.variance_vnd)} VND.`;
+    `tính đến ${result.as_of} · trễ ${result.totals.overdue_days} ngày so với kế hoạch hiện hành · vượt kho theo đơn vị: ${excess} · ` +
+    `ngân sách hiện hành ${money(result.totals.budget_vnd)} VND · đã ghi nhận ${money(result.totals.recognized_cost_vnd ?? result.totals.actual_vnd)} VND · cam kết ${money(result.totals.commitments_vnd ?? 0)} VND · chênh lệch ${money(result.totals.variance_vnd)} VND. ` +
+    `Mốc đối chiếu là kế hoạch mới nhất và ngân sách được duyệt mới nhất (nếu có), không phải bản chốt cuối kỳ.`;
   const alerts=$("portfolio-alerts"); alerts.replaceChildren();
   if (!result.alerts.length) alerts.append(el("li","Không có cảnh báo trong phạm vi được phép."));
   for (const alert of result.alerts) alerts.append(alertLine(alert));

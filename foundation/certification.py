@@ -23,8 +23,8 @@ OD-5 separation (production-decisions 2026-12-12 §1), enforced here in
 transaction after authorization/locks and the receipt lookup, before writes:
 the actor creating any allocation pinning a released measurement version
 (allocate/remap/cross/split/merge) must differ by ``account_id`` from that
-version's ``released_by``, and a certifier must differ from every
-``actor_id`` that allocated the certified allocation identity. Denial is
+version's ``released_by``. A certifier must differ from that same releaser
+and every actor who allocated the certified allocation identity. Denial is
 403 with no state change and no receipt; distinct accounts stand in for
 distinct people until Workstream C SSO person identity exists.
 """
@@ -624,7 +624,12 @@ def _certify(db, scope, project, data, key, fingerprint):
         raise MaterialError(409, "Allocation does not pin the latest released measurement")
     if _superseded_predecessor(db, project, head["measurement_id"]):
         raise MaterialError(409, "Measurement is superseded; no new certification is available")
-    # OD-5: the certifier must differ from the allocator of this allocation.
+    # OD-5 requires distinct actors at all three steps. Check the locked
+    # release pinned by the active allocation, including after a remap.
+    _assert_distinct_actor(
+        scope.actor, (released["released_by"],),
+        "The releaser of this measurement version cannot certify it")
+    # The certifier must also differ from the allocator of this allocation.
     # The allocator set is the ``actor_id`` of every version of this
     # allocation identity (the initial allocate plus any remap versions),
     # not only the pinned version, so remapping cannot launder the allocator.

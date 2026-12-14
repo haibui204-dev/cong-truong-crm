@@ -104,6 +104,8 @@ class PayableAdjustmentUpgradeTests(unittest.TestCase):
                          [(item["status"], item["approved_by"])
                           for item in detail["adjustments"]])
 
+        self.assertIs(True, detail["adjustments"][0]["legacy_single_step"])
+
         # New flow on the upgraded schema: propose moves nothing; recognizer
         # and proposer are both forbidden approvers; a third manager lands it.
         approver_account, approver = case.extra_manager("approver", "Người phê duyệt")
@@ -112,6 +114,20 @@ class PayableAdjustmentUpgradeTests(unittest.TestCase):
             delta_vnd=-5_000_000, reason="Sau nâng cấp 022"))
         self.assertEqual(201, status, proposed)
         self.assertEqual("pending", proposed["status"])
+        self.assertNotIn("legacy_single_step", proposed)
+
+        def assert_mixed_detail(expected_status, remaining):
+            status, detail = case.http(manager, "GET", case.payables_path + "/" + str(payable_id))
+            self.assertEqual(200, status, detail)
+            self.assertEqual(remaining, detail["remaining_vnd"])
+            items = {item["adjustment_id"]: item for item in detail["adjustments"]}
+            self.assertEqual({str(legacy["id"]), proposed["adjustment_id"]}, set(items))
+            self.assertIs(True, items[str(legacy["id"])]["legacy_single_step"])
+            current = items[proposed["adjustment_id"]]
+            self.assertEqual(expected_status, current["status"])
+            self.assertNotIn("legacy_single_step", current)
+
+        assert_mixed_detail("pending", 15_000_000)
         for caller in (manager, allocator):
             self.assertEqual(403, case.http(caller, "POST", case.payables_path, dict(
                 action="approve_adjustment", key=str(uuid4()),
@@ -122,6 +138,8 @@ class PayableAdjustmentUpgradeTests(unittest.TestCase):
         self.assertEqual(201, status, approved)
         self.assertEqual(10_000_000, approved["remaining_vnd"])
         self.assertEqual(str(approver_account["account"]), approved["approved_by"])
+        self.assertNotIn("legacy_single_step", approved)
+        assert_mixed_detail("approved", 10_000_000)
 
         fixture.migrate()
         self.assertEqual(after, ledger(fixture))

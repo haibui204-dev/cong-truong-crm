@@ -15,6 +15,7 @@ from .material_requests import MaterialError, _membership, _session, _short
 from .tasks import identifier
 
 
+HISTORY_SIZE = 20
 MAX_LABOR = 10
 MAX_MATERIALS = 20
 MAX_REVISION = 2**31 - 1
@@ -436,12 +437,38 @@ def _rows(db, table, project, day, revision):
     return rows
 
 
-def _history(db, project, day):
-    return db.execute("""SELECT e.version, e.revision, e.action, e.previous_state, e.state, e.reason,
+def _history(db, project, day, upper, before=None):
+    # Detail and each continuation share the original day head. The primary
+    # key orders immutable workflow versions, not content revisions or times.
+    ceiling = upper if before is None else min(upper, before - 1)
+    rows = db.execute("""SELECT e.version, e.revision, e.action, e.previous_state, e.state, e.reason,
         e.policy_version, e.occurred_at, COALESCE(c.display_name, 'Tài khoản cũ') AS actor
         FROM diary_events e LEFT JOIN sandbox_credentials c ON c.account_id=e.actor_id
         WHERE e.workspace_id=%s AND e.project_id=%s AND e.diary_date=%s
-        ORDER BY e.version DESC LIMIT 21""", (*project, day)).fetchall()
+          AND e.version<=%s
+        ORDER BY e.version DESC LIMIT %s""", (*project, day, ceiling, HISTORY_SIZE + 1)).fetchall()
+    return {"history": rows[:HISTORY_SIZE], "history_upper_version": upper,
+            "history_truncated": len(rows) > HISTORY_SIZE}
+
+
+def read_history(db, scope, day, revision, upper, before, expected_role, *, session_hash):
+    """Continue the selected day's history, never a new set of decision controls."""
+    if session_hash is None:
+        raise MaterialError(401, "Session required")
+    day = _date(day)
+    if (any(type(value) is not int for value in (revision, upper, before))
+            or not 1 <= revision <= MAX_REVISION or not 1 < before <= upper <= MAX_REVISION):
+        raise MaterialError(400, "Invalid diary history page")
+    project = (scope.workspace, scope.project)
+    with db.transaction():
+        role = _authorize(db, scope, session_hash=session_hash)
+        if role != expected_role:
+            raise MaterialError(403, "Project role changed")
+        current = _day(db, project, day)
+        if not current or revision > current["revision"] or upper > current["version"]:
+            raise MaterialError(404, "Unknown diary snapshot")
+        return {"role": role, "diary_date": day, "selected_revision": revision,
+                **_history(db, project, day, upper, before)}
 
 
 def _actions(role, state, author_id, actor):
@@ -485,10 +512,10 @@ def read(db, scope, day=None, revision=None, limit=50, after=None, session_hash=
         if selected > current["revision"]:
             raise MaterialError(404, "Unknown diary revision")
         detail = _revision(db, project, day, selected)
-        history = _history(db, project, day)
+        history = _history(db, project, day, current["version"])
         approved = db.execute("""SELECT max(revision) AS revision FROM diary_events
-            WHERE workspace_id=%s AND project_id=%s AND diary_date=%s AND action='approve'""",
-                              (*project, day)).fetchone()["revision"]
+            WHERE workspace_id=%s AND project_id=%s AND diary_date=%s AND action='approve'
+              AND version<=%s""", (*project, day, current["version"])).fetchone()["revision"]
         current_selected = selected == current["revision"]
         return {**result, **current,
                 "selected_revision": selected,
@@ -501,8 +528,7 @@ def read(db, scope, day=None, revision=None, limit=50, after=None, session_hash=
                 "revision_detail": detail,
                 "labor": _rows(db, "diary_labor", project, day, selected),
                 "materials": _rows(db, "diary_materials", project, day, selected),
-                "history": history[:20],
-                "history_truncated": len(history) > 20}
+                **history}
 
 
 def command_status(db, scope, key, session_hash=None):

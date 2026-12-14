@@ -27,7 +27,8 @@ from foundation.material_requests import Scope, command
 from foundation.migrate import MIGRATIONS
 from foundation.project_files import ObjectStore
 from foundation.runtime_roles import validate_runtime
-from postgres_fixture import (PostgresFixture, SplitBodyPost, app_body_read_post, held_membership,
+from postgres_fixture import (PostgresFixture, SplitBodyPost, app_body_read_post,
+                              arm_expiry_for_lock_wait, held_membership,
                               historical_material, historical_snapshot, session_token,
                               wait_until_blocked, wait_until_expired)
 from test_postgres_browser_app import BrowserFixture, VIEWPORTS
@@ -424,10 +425,6 @@ class BoqTests(BrowserFixture):
                 self.restore_manager_membership()
                 manager = self.user(self.manager)
                 workspace, project = self.manager["workspace"], self.manager["project"]
-                if scenario == "expiry":
-                    self.db.execute("""UPDATE sandbox_sessions
-                        SET expires_at=clock_timestamp()+make_interval(secs=>2)
-                        WHERE account_id=%s""", (self.manager["account"],))
                 with held_membership(self.fixture, workspace, project, self.manager["account"]) as blocker:
                     def change(blocker=blocker, scenario=scenario):
                         if scenario == "expiry":
@@ -445,6 +442,8 @@ class BoqTests(BrowserFixture):
                                             (workspace, project, self.manager["account"]))
                         blocker.execute("COMMIT")
 
+                    if scenario == "expiry":
+                        arm_expiry_for_lock_wait(self.db, self.manager["account"])
                     outcome = self.wait_for_preview(manager, preview, blocker, change,
                                                     "preview never blocked on the held membership lock")
                 self.assertEqual(status, outcome["status"], outcome.get("body"))
@@ -553,10 +552,6 @@ class BoqTests(BrowserFixture):
                 self.restore_manager_membership()
                 manager = self.user(self.manager)
                 payload = batch(line("LOCKED"))
-                if scenario == "expiry":
-                    self.db.execute("""UPDATE sandbox_sessions
-                        SET expires_at=clock_timestamp()+make_interval(secs=>2)
-                        WHERE account_id=%s""", (account,))
                 outcome = {}
 
                 def run():
@@ -572,6 +567,8 @@ class BoqTests(BrowserFixture):
                         "SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || '/' || %s, 4707))",
                         (f"{workspace}/{project}",))
                     worker = Thread(target=run, daemon=True)
+                    if scenario == "expiry":
+                        arm_expiry_for_lock_wait(self.db, account)
                     worker.start()
                     wait_until_blocked(self.db, blocker.info.backend_pid,
                                        "BoQ import never blocked on the held project lock")

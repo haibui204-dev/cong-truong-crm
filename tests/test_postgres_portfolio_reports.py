@@ -96,8 +96,10 @@ class PortfolioReportsTests(BudgetCashflowTests):
         self.assertEqual(200, status, result)
         return result
 
-    def report(self, caller, date_from, date_to, fmt="json"):
+    def report(self, caller, date_from, date_to, fmt="json", *, verified_through=None):
         suffix = "&format=csv" if fmt == "csv" else ""
+        if verified_through is not None:
+            suffix += f"&verified_through={verified_through}"
         path = f"{self.reports_path}?from={date_from}&to={date_to}{suffix}"
         if fmt == "csv":
             response = caller.open(self.primary + path, timeout=10)
@@ -233,6 +235,199 @@ class PortfolioReportsTests(BudgetCashflowTests):
             self.assertEqual(totals["unallocated_vnd"],
                              totals["verified_vnd"] - totals["allocated_vnd"])
 
+    def test_payment_verification_close_and_restatement_json_csv(self):
+        setup = self.certified_basis()
+        manager = setup["manager"]
+        claim = self.approved_claim(setup, decided_at="2026-12-15T09:00:00+07:00")
+        payable = self.recognize(manager, claim, recognized_at="2026-12-15T10:00:00+07:00")
+        party = setup["party_id"]
+        before = self.evidence(manager, party, 1_000_000, "CLOSE-BEFORE", "2026-12-31",
+                               verified_at="2026-12-31T23:59:59.999999+07:00")
+        midnight = self.evidence(manager, party, 2_000_000, "CLOSE-MIDNIGHT", "2026-12-31",
+                                 verified_at="2027-01-01T00:00:00+07:00")
+        late = self.evidence(manager, party, 3_000_000, "CLOSE-JAN-2", "2026-12-31",
+                             verified_at="2027-01-02T09:00:00+07:00")
+        self.evidence(manager, party, 4_000_000, "PAID-OUTSIDE", "2027-01-02",
+                      verified_at="2027-01-02T10:00:00+07:00")
+        self.evidence(manager, party, 5_000_000, "VERIFIED-OUTSIDE", "2026-12-31",
+                      verified_at="2027-01-03T00:00:00+07:00")
+        _, allocator = self.extra_manager("cutoff-allocator", "Independent allocator")
+        with self.fixture.fixed_audit_default("payable_allocations", "allocated_at",
+                                              "2027-01-02T11:00:00+07:00"):
+            status, allocation = self.http(allocator, "POST", self.payables_path, dict(
+                action="allocate", key=str(uuid4()), evidence_id=late["evidence_id"],
+                allocations=[dict(payable_id=payable["payable_id"], amount_vnd=3_000_000)]))
+        self.assertEqual(201, status, allocation)
+        status, original = self.report(manager, "2026-12-01", "2026-12-31")
+        self.assertEqual(200, status, original)
+        status, restated = self.report(manager, "2026-12-01", "2026-12-31",
+                                       verified_through="2027-01-02")
+        self.assertEqual(200, status, restated)
+        for result, view, through, cutoff, evidence, amount in (
+            (original, "original", "2026-12-31", "2027-01-01T00:00:00+07:00",
+             [before], 1_000_000),
+            (restated, "restatement", "2027-01-02", "2027-01-03T00:00:00+07:00",
+             [before, midnight, late], 6_000_000),
+        ):
+            self.assertEqual((view, through, cutoff),
+                             (result["payment_view"], result["verified_through"],
+                              result["verification_cutoff"]))
+            self.assertEqual("2027-01-01T00:00:00+07:00", result["effective_at"])
+            payments = result["sections"]["payments"]
+            by_id = {row["source_ids"][0]: row for row in payments["items"]}
+            self.assertEqual({row["evidence_id"] for row in evidence}, set(by_id))
+            self.assertEqual(amount, payments["totals"]["verified_vnd"])
+            self.assertEqual(0, payments["totals"]["allocated_vnd"])
+            self.assertEqual(amount, payments["totals"]["unallocated_vnd"])
+            for source in evidence:
+                item = by_id[source["evidence_id"]]
+                self.assertEqual("2026-12-31", item["paid_on"])
+                self.assertEqual(datetime.fromisoformat(source["verified_at"]),
+                                 datetime.fromisoformat(item["verified_at"]))
+            status, payload = self.report(manager, "2026-12-01", "2026-12-31", "csv",
+                verified_through=None if view == "original" else through)
+            self.assertEqual(200, status, payload)
+            rows = self.parse_csv(payload)
+            for row in rows:
+                # Scope metadata belongs on TOTAL rows as well as evidence rows.
+                self.assertEqual((view, through, cutoff, "reports-v3"),
+                                 (row["payment_view"], row["verified_through"],
+                                  row["verification_cutoff"], row["export_version"]))
+                self.assertEqual(str(self.author["project"]), row["project_id"])
+                self.assertEqual("2026-12-01", row["date_from"])
+                self.assertEqual("2026-12-31", row["date_to"])
+                self.assertEqual(result["effective_at"], row["effective_at"])
+            csv_payments = [row for row in rows if row["section"] == "payments"
+                            and row["key"] != "TOTAL"]
+            self.assertEqual(len(evidence), len(csv_payments))
+            self.assertEqual(amount, sum(int(row["verified_vnd"]) for row in csv_payments))
+            for row in csv_payments:
+                self.assertEqual("2026-12-31", row["paid_on"])
+                self.assertIsNotNone(datetime.fromisoformat(row["verified_at"]).utcoffset())
+                item = next(item for item in payments["items"] if item["key"] == row["key"])
+                self.assertEqual(datetime.fromisoformat(item["verified_at"]),
+                                 datetime.fromisoformat(row["verified_at"]))
+        # Restatement changes payment verification knowledge only, never the
+        # allocation/physical/acceptance/recognition period cutoff.
+        for section in ("quantities", "acceptance", "claims"):
+            self.assertEqual(original["sections"][section], restated["sections"][section])
+        self.assertEqual(0, restated["sections"]["claims"]["totals"]["allocated_vnd"])
+        self.assertEqual(original, self.report(manager, "2026-12-01", "2026-12-31")[1])
+
+    def test_payment_verification_original_and_restatement_in_browser(self):
+        """#31: a late verification changes only an explicit restatement."""
+        from urllib.parse import parse_qs, urlencode, urlsplit
+        from playwright.sync_api import expect
+
+        manager = self.user(self.manager)
+        supplier = self.supplier(manager, "Synthetic browser verification supplier")
+        reference = "SYNTHETIC-BROWSER-VERIFICATION"
+        evidence = self.evidence(manager, supplier, 10_000_000, reference,
+                                 "2026-12-31", verified_at="2027-01-02T09:00:00+07:00")
+        query = urlencode({"project": self.path, "account": str(self.manager["account"])})
+
+        with self.chromium() as browser, browser.new_context() as context:
+            page = context.new_page()
+            # Log in after fixture writes: this rotates the manager's HTTP session.
+            self.browser_login(page, self.manager)
+            for route, api_path, rows_id, totals_id, source_token in (
+                ("reports", self.reports_path, "reports-payments", "reports-totals",
+                 evidence["evidence_id"][:8]),
+                ("cashflow", self.cashflow_path, "cashflow-recorded", "cashflow-totals",
+                 reference),
+            ):
+                with self.subTest(page=route):
+                    page.goto(f"{self.primary}/{route}?{query}")
+                    if route == "reports":
+                        # Reports loads its default period on navigation; finish
+                        # that request before submitting the deterministic period.
+                        expect(page.locator("#payment-view")).to_be_visible()
+                    else:
+                        expect(page.locator("#context")).not_to_be_empty()
+                    page.locator("#from").fill("2026-12-01")
+                    page.locator("#to").fill("2026-12-31")
+
+                    def load(through):
+                        page.locator("#verified-through").fill(through)
+                        wanted = {"from": ["2026-12-01"], "to": ["2026-12-31"]}
+                        if through:
+                            wanted["verified_through"] = [through]
+
+                        def matches(response):
+                            url = urlsplit(response.url)
+                            return (response.request.method == "GET"
+                                    and url.path == api_path
+                                    and parse_qs(url.query) == wanted)
+
+                        with page.expect_response(matches) as pending:
+                            page.locator("#load").click()
+                        response = pending.value
+                        self.assertEqual(200, response.status)
+                        result = response.json()
+                        # A response event precedes rendering; wait for the
+                        # asynchronous load handler to finish before inspecting UI.
+                        expect(page.locator("#period-results")).to_be_visible()
+                        return result
+
+                    rows = page.locator(f"#{rows_id} > li")
+                    totals = page.locator(f"#{totals_id}")
+                    view = page.locator("#payment-view")
+                    original = load("")
+                    self.assertEqual("original", original["payment_view"])
+                    if route == "reports":
+                        self.assertEqual([], original["sections"]["payments"]["items"])
+                        self.assertEqual(0, original["sections"]["payments"]["totals"]["verified_vnd"])
+                    else:
+                        self.assertEqual([], original["recorded_rows"])
+                        self.assertEqual(0, original["totals"]["disbursements_vnd"])
+                    expect(rows.filter(has_text=source_token)).to_have_count(0)
+                    expect(totals).not_to_contain_text("10.000.000")
+                    original_totals, original_view = totals.inner_text(), view.inner_text()
+
+                    restated = load("2027-01-02")
+                    self.assertEqual("restatement", restated["payment_view"])
+                    self.assertEqual("2027-01-02", restated["verified_through"])
+                    if route == "reports":
+                        items = restated["sections"]["payments"]["items"]
+                        self.assertEqual([[evidence["evidence_id"]]],
+                                         [item["source_ids"] for item in items])
+                        self.assertEqual(10_000_000,
+                            restated["sections"]["payments"]["totals"]["verified_vnd"])
+                    else:
+                        items = restated["recorded_rows"]
+                        self.assertEqual([evidence["evidence_id"]],
+                                         [item["source_id"] for item in items])
+                        self.assertEqual(10_000_000, restated["totals"]["disbursements_vnd"])
+                        self.assertEqual(-10_000_000, restated["totals"]["signed_net_movement_vnd"])
+                    self.assertEqual(datetime.fromisoformat(evidence["verified_at"]),
+                                     datetime.fromisoformat(items[0]["verified_at"]))
+                    expect(rows).to_have_count(1)
+                    expect(rows.filter(has_text=source_token)).to_have_count(1)
+                    expect(rows).to_contain_text("31/12/2026")
+                    expect(rows).to_contain_text("02/01/2027")
+                    expect(rows).to_contain_text("10.000.000")
+                    expect(totals).to_contain_text("10.000.000")
+                    expect(view).to_contain_text("02/01/2027")
+
+                    self.assertEqual(original, load(""))
+                    expect(rows.filter(has_text=source_token)).to_have_count(0)
+                    expect(totals).to_have_text(original_totals)
+                    expect(view).to_have_text(original_view)
+
+    def test_report_restatement_rejects_invalid_horizons_for_json_and_csv(self):
+        manager = self.user(self.manager)
+        for fmt in ("json", "csv"):
+            for horizon in ("", "2026-12-31", "2026-12-30", "2027-02-30", "20270102",
+                            "2027-1-2", "2101-01-01", "2027-01-02T00:00:00Z",
+                            "2027-01-02&verified_through=2027-01-03",
+                            "2027-01-02&verified_through=2027-01-02",
+                            "&verified_through=2027-01-02"):
+                with self.subTest(format=fmt, verified_through=horizon):
+                    status, error = self.http(manager, "GET", self.reports_path
+                        + "?from=2026-12-01&to=2026-12-31&format=" + fmt
+                        + "&verified_through=" + horizon)
+                    self.assertEqual(400, status, error)
+
     def test_portfolio_alerts_and_period_reports(self):
         fixture = self.fixture_a()
         manager = fixture["manager"]
@@ -367,7 +562,7 @@ class PortfolioReportsTests(BudgetCashflowTests):
         self.assertNotIn("quantity", report["totals"])
         self.assertNotIn("amount_vnd", report["totals"])
         self.assertEqual(str(project_a), report["project_id"])
-        self.assertEqual("reports-v2", report["export_version"])
+        self.assertEqual("reports-v3", report["export_version"])
         self.assertEqual({"from": "2026-12-01", "to": "2026-12-31"}, report["period"])
         self.assertEqual("2027-01-01T00:00:00+07:00", report["effective_at"])
         self.assertEqual("m3", sections["quantities"]["items"][0]["unit"])
@@ -394,7 +589,8 @@ class PortfolioReportsTests(BudgetCashflowTests):
              "project_id", "date_from", "date_to", "effective_at", "export_version",
              "source_ids", "revision", "direction", "agreement_id", "contract_version",
              "recognized_vnd", "adjustment_vnd", "allocated_vnd", "outstanding_vnd",
-             "verified_vnd", "unallocated_vnd"],
+             "verified_vnd", "unallocated_vnd", "paid_on", "verified_at",
+             "payment_view", "verified_through", "verification_cutoff"],
             list(rows[0].keys()))
         # Every CSV row carries the same scope as the JSON result (A4).
         for row in rows:
@@ -402,7 +598,7 @@ class PortfolioReportsTests(BudgetCashflowTests):
             self.assertEqual("2026-12-01", row["date_from"])
             self.assertEqual("2026-12-31", row["date_to"])
             self.assertEqual(report["effective_at"], row["effective_at"])
-            self.assertEqual("reports-v2", row["export_version"])
+            self.assertEqual("reports-v3", row["export_version"])
         for name in ("quantities", "acceptance", "claims", "payments"):
             section = sections[name]
             section_rows = [row for row in rows if row["section"] == name]
@@ -467,7 +663,7 @@ class PortfolioReportsTests(BudgetCashflowTests):
             self.assertEqual("TOTAL", total_row["key"])
             self.assertEqual("", total_row["work_item_id"])
             self.assertEqual(str(project_a), total_row["project_id"])
-            self.assertEqual("reports-v2", total_row["export_version"])
+            self.assertEqual("reports-v3", total_row["export_version"])
         self.assertEqual("0.000", next(row for row in rows
                                        if row["section"] == "quantities")["quantity"])
         self.assertEqual("0", next(row for row in rows
@@ -608,7 +804,7 @@ class PortfolioReportsTests(BudgetCashflowTests):
                          {row["party_type"] for row in claim_rows})
         for row in rows:
             self.assertEqual(str(self.author["project"]), row["project_id"])
-            self.assertEqual("reports-v2", row["export_version"])
+            self.assertEqual("reports-v3", row["export_version"])
             self.assertTrue(row["source_ids"], row)
 
     def test_reports_vietnam_month_year_boundaries_are_deterministic(self):
@@ -619,12 +815,13 @@ class PortfolioReportsTests(BudgetCashflowTests):
             "SELECT allocation_id FROM certification_certificates WHERE id=%s",
             (setup["certificate_id"],)).fetchone()["allocation_id"]
         key = str(uuid4())
-        cert_dec = self.certify_at(manager, allocation_id, "2.000",
+        _, certifier = self.qs_callers()
+        cert_dec = self.certify_at(certifier, allocation_id, "2.000",
                                    "2026-12-31T23:30:00+07:00", key=key)
         original = datetime(2026, 12, 31, 16, 30, tzinfo=timezone.utc)
         self.assertEqual(original, self.certificate_audit_time(cert_dec))
         self.assertEqual(original, datetime.fromisoformat(cert_dec["decided_at"]))
-        replay = self.certify_at(manager, allocation_id, "2.000",
+        replay = self.certify_at(certifier, allocation_id, "2.000",
                                  "2027-01-01T00:15:00+07:00", key=key)
         self.assertEqual(cert_dec, replay)
         self.assertEqual(original, self.certificate_audit_time(replay))

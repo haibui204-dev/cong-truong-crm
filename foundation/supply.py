@@ -388,12 +388,15 @@ def _create_order(db, scope, project, data, key, fingerprint):
     return result
 
 
-def _decision(db, scope, project, data, key, fingerprint, action):
+def _decision(db, scope, project, data, key, fingerprint, action, *, pilot=None, session_hash=None):
     row = db.execute("""SELECT id, state, version, created_by, issued_by FROM purchase_orders
         WHERE workspace_id=%s AND project_id=%s AND id=%s FOR UPDATE""",
                      (*project, data["purchase_order_id"])).fetchone()
     if row is None:
         raise MaterialError(404, "Unknown purchase order")
+    if pilot is not None:
+        _session(db, scope, session_hash)
+        pilot.require_independent(scope, row["id"], row["created_by"])
     if row["version"] != data["expected_version"]:
         raise MaterialError(409, "Purchase order changed; reload before retry")
     # OD-6 independence runs after the receipt lookup in change() (exact
@@ -431,10 +434,7 @@ def _decision(db, scope, project, data, key, fingerprint, action):
     return result
 
 
-def change(db, scope, record, session_hash=None):
-    if not isinstance(record, dict):
-        raise MaterialError(400, "Invalid supply command")
-    action = record.get("action")
+def _parse_command(record, action):
     if action == "allowance":
         data = _parse_allowance(record)
     elif action == "revise_allowance":
@@ -452,23 +452,43 @@ def change(db, scope, record, session_hash=None):
     key = identifier(record["key"])
     canonical = json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     fingerprint = sha256(canonical.encode("utf-8")).digest()
+    return data, key, fingerprint
+
+
+def change(db, scope, record, session_hash=None, *, pilot=None):
+    if not isinstance(record, dict):
+        raise MaterialError(400, "Invalid supply command")
+    action = record.get("action")
+    if pilot is None:
+        data, key, fingerprint = _parse_command(record, action)
     project = (scope.workspace, scope.project)
     try:
         with db.transaction():
             db.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-            # OD-6: proposing an allowance/revision is open to any member;
-            # approving it and every purchase-order step stay manager-only.
+            if pilot is not None and session_hash is None:
+                raise MaterialError(401, "Session required")
+            # OD-6: proposing an allowance/revision is open to any member on
+            # the ordinary path; approving it and every purchase-order step
+            # stay manager-only. The isolated pilot harness retains the
+            # legacy manager wall for every action it routes (as in #70).
             # The role gate still precedes the receipt lookup (receipts are
             # re-authorized, as elsewhere); distinct-actor checks run after
             # it inside the handlers, preserving exact replay semantics.
-            _authorize(db, scope, manager=action not in ("allowance", "revise_allowance"),
+            _authorize(db, scope,
+                       manager=pilot is not None
+                       or action not in ("allowance", "revise_allowance"),
                        session_hash=session_hash)
+            if pilot is not None:
+                pilot.require_command(scope, "orders", action)
+                data, key, fingerprint = _parse_command(record, action)
             db.execute("""SELECT pg_advisory_xact_lock(hashtextextended(
                 current_schema() || '/supply/' || %s, 4711))""",
                        (f"{scope.workspace}/{scope.project}/{scope.actor}/{key}",))
             if session_hash is not None:
                 _session(db, scope, session_hash)
             if receipt := _receipt(db, scope, key):
+                if pilot is not None and not pilot.owns("orders", receipt["result"]):
+                    raise MaterialError(404, "Unknown supply command")
                 if receipt["fingerprint"] != fingerprint:
                     raise MaterialError(409, "Supply command key reused")
                 return receipt["result"]
@@ -480,7 +500,8 @@ def change(db, scope, record, session_hash=None):
                 return _approve_allowance(db, scope, project, data, key, fingerprint)
             if action == "purchase_order":
                 return _create_order(db, scope, project, data, key, fingerprint)
-            return _decision(db, scope, project, data, key, fingerprint, action)
+            return _decision(db, scope, project, data, key, fingerprint, action,
+                             pilot=pilot, session_hash=session_hash)
     except UniqueViolation as error:
         # A competing writer won a unique key: the whole command rolled back,
         # so report a reloadable conflict instead of a partial write.

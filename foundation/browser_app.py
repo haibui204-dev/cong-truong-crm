@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import re
 from secrets import token_urlsafe
+from struct import Struct
 from urllib.parse import parse_qs
 from uuid import UUID
 
@@ -34,7 +35,9 @@ ROOT = r"/api/workspaces/([^/]+)/projects/([^/]+)/materials"
 TASKS = r"/api/workspaces/([^/]+)/projects/([^/]+)/tasks(?:/([^/]+))?"
 BOQ = r"/api/workspaces/([^/]+)/projects/([^/]+)/boq(?:/(preview|imports/[^/]+|[1-9][0-9]{0,9}))?"
 SCHEDULE = r"/api/workspaces/([^/]+)/projects/([^/]+)/schedule(?:/(commands/[^/]+|[1-9][0-9]{0,9}))?"
-DIARY = r"/api/workspaces/([^/]+)/projects/([^/]+)/diary(?:/(commands/[^/]+|[0-9]{4}-[0-9]{2}-[0-9]{2}))?"
+DIARY = r"/api/workspaces/([^/]+)/projects/([^/]+)/diary(?:/(commands/[^/]+|[0-9]{4}-[0-9]{2}-[0-9]{2}(?:/history)?))?"
+DIARY_HISTORY = Struct(">IIH")  # snapshot version, exclusive boundary, project role
+DIARY_ROLES = {"member": 1, "manager": 2}
 QUANTITIES = r"/api/workspaces/([^/]+)/projects/([^/]+)/quantities(?:/(commands/[^/]+))?"
 PROGRESS = r"/api/workspaces/([^/]+)/projects/([^/]+)/progress"
 COUNTERPARTIES = r"/api/workspaces/([^/]+)/projects/([^/]+)/counterparties"
@@ -576,14 +579,32 @@ class App:
                     raise MaterialError(405,"Unsupported")
                 binding = f"tasks/{scope.workspace}/{scope.project}/{scope.actor}/{item}/"
                 history = item not in (None,"members")
+                session_hash = self.token_hash(env)
+                mine = False
                 anchor = None
-                if query:
+                if item is None and query:
+                    try:
+                        fields = parse_qs(query, keep_blank_values=True, strict_parsing=True, max_num_fields=2)
+                    except ValueError as error:
+                        raise MaterialError(400, "Invalid page") from error
+                    if (set(fields) - {"view", "after"} or len(fields.get("after", [])) > 1
+                            or ("view" in fields and fields["view"] != ["mine"])):
+                        raise MaterialError(400, "Invalid page")
+                    mine = "view" in fields
+                    if mine:
+                        # Preserve the all-project cursor contract; never reuse it for personal pages.
+                        binding += f"mine/{session_hash.hex()}/"
+                    if "after" in fields:
+                        anchor = UUID(bytes=self.cursor(binding, token=fields["after"][0]))
+                elif query:
                     if not re.fullmatch(r"after=[A-Za-z0-9_-]+",query):
                         raise MaterialError(400,"Invalid page")
                     raw = self.cursor(binding,token=query[6:],size=4 if history else 16)
                     anchor = int.from_bytes(raw,"big") if history else UUID(bytes=raw)
                 try:
-                    result, after = tasks.read(db,scope,item,anchor, session_hash=self.token_hash(env))
+                    result, after = tasks.read(db,scope,item,anchor,session_hash=session_hash,mine=mine)
+                    if mine:
+                        result.update(view="mine", account_id=scope.actor)
                 except psycopg.errors.SerializationFailure as error:
                     # A task read raced a committed revocation/demotion: fail
                     # closed as 404 so the browser clears private task state
@@ -715,17 +736,43 @@ class App:
             return 200, diary.command_status(db, scope, uuid(route.split("/")[1]),
                                              session_hash=session_hash), []
         if route:
+            if session_hash is None:
+                raise MaterialError(401, "Session required")
+            day = route.removesuffix("/history")
+            more = day != route
             revision = None
-            if query:
+            if query or more:
                 try:
-                    fields = parse_qs(query, keep_blank_values=True, strict_parsing=True, max_num_fields=1)
+                    fields = parse_qs(query, keep_blank_values=True, strict_parsing=True, max_num_fields=2)
                 except ValueError as error:
                     raise MaterialError(400, "Invalid diary revision page") from error
+                expected = {"revision", "after"} if more else {"revision"}
                 size = fields.get("revision", [""])[0]
-                if set(fields) != {"revision"} or not re.fullmatch(r"[1-9][0-9]{0,9}", size):
+                if (set(fields) != expected or any(len(v) != 1 for v in fields.values())
+                        or not re.fullmatch(r"[1-9][0-9]{0,9}", size)):
                     raise MaterialError(400, "Invalid diary revision page")
                 revision = int(size)
-            result = diary.read(db, scope, route, revision, session_hash=session_hash)
+
+            # The session is signed context only, never bytes in the cursor.
+            def history_binding(selected):
+                return (f"diary-history/v1/{scope.workspace}/{scope.project}/{scope.actor}/"
+                        f"{session_hash.hex()}/{day}/{selected}/version-desc/{diary.HISTORY_SIZE}/")
+
+            if more:
+                raw = self.cursor(history_binding(revision), token=fields["after"][0],
+                                  size=DIARY_HISTORY.size)
+                upper, before, marker = DIARY_HISTORY.unpack(raw)
+                role = next((k for k, v in DIARY_ROLES.items() if v == marker), None)
+                result = diary.read_history(db, scope, day, revision, upper, before, role,
+                                            session_hash=session_hash)
+            else:
+                result = diary.read(db, scope, day, revision, session_hash=session_hash)
+            result["history_after"] = None
+            if result["history_truncated"]:
+                anchor = DIARY_HISTORY.pack(result["history_upper_version"],
+                                            result["history"][-1]["version"], DIARY_ROLES[result["role"]])
+                result["history_after"] = self.cursor(history_binding(result["selected_revision"]),
+                                                      anchor=anchor)
         else:
             try:
                 fields = parse_qs(query, keep_blank_values=True, strict_parsing=True, max_num_fields=2)
@@ -1150,14 +1197,17 @@ class App:
         scope = Scope(uuid(match[1]), uuid(match[2]), identity["id"])
         try:
             fields = parse_qs(query, keep_blank_values=True, strict_parsing=True,
-                              max_num_fields=2)
-            if (set(fields) != {"from", "to"}
+                              max_num_fields=3)
+            if (set(fields) - {"from", "to", "verified_through"}
+                    or "from" not in fields or "to" not in fields
                     or any(len(value) != 1 for value in fields.values())):
                 raise ValueError
         except ValueError as error:
             raise MaterialError(400, "Invalid cash-flow period") from error
         result = cashflow.read(db, scope, date_from=fields["from"][0],
-                               date_to=fields["to"][0], session_hash=session_hash)
+                               date_to=fields["to"][0],
+                               verified_through=fields.get("verified_through", [None])[0],
+                               session_hash=session_hash)
         result.update(account_id=identity["id"], account_name=identity["display_name"])
         return 200, result, []
 
@@ -1167,8 +1217,8 @@ class App:
         scope = Scope(uuid(match[1]), uuid(match[2]), identity["id"])
         try:
             fields = parse_qs(query, keep_blank_values=True, strict_parsing=True,
-                              max_num_fields=3)
-            if (set(fields) - {"from", "to", "format"} or "from" not in fields
+                              max_num_fields=4)
+            if (set(fields) - {"from", "to", "format", "verified_through"} or "from" not in fields
                     or "to" not in fields
                     or any(len(value) != 1 for value in fields.values())
                     or fields.get("format", ["json"])[0] not in ("json", "csv")):
@@ -1176,7 +1226,9 @@ class App:
         except ValueError as error:
             raise MaterialError(400, "Invalid report period") from error
         result = reports.read(db, scope, date_from=fields["from"][0],
-                              date_to=fields["to"][0], session_hash=session_hash)
+                              date_to=fields["to"][0],
+                              verified_through=fields.get("verified_through", [None])[0],
+                              session_hash=session_hash)
         if fields.get("format", ["json"])[0] == "csv":
             return 200, reports.csv_export(result), [
                 ("Content-Type", "text/csv; charset=utf-8"),

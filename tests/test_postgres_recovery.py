@@ -1,7 +1,9 @@
 """Disposable CI restore into a different PostgreSQL 17 cluster and private object directory."""
 from base64 import b64decode, b64encode
+from datetime import datetime
 from hashlib import sha256
-from io import BytesIO
+from io import BytesIO, StringIO
+import csv
 import json
 import os
 from pathlib import Path
@@ -123,11 +125,8 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(str(len(expected)), headers["Content-Length"])
         self.assertTrue(headers["Content-Disposition"].startswith("attachment;"))
 
-    def test_restore_populated_finance_after_owner_020_upgrade(self):
-        # This test also checks the post-restore business projections, not just
-        # whether the archive tool can reopen an empty migration schema.
-        from test_postgres_payables_keyset_upgrade import indexes, ledger, populated_020, snapshot
-
+    def verified_clusters(self):
+        """Check both TCP and container identities before creating a fixture or archive."""
         source_dsn = os.environ["CRM_RECOVERY_SOURCE_DSN"]
         target_dsn = os.environ["CRM_RECOVERY_TARGET_DSN"]
         source_container = os.environ["CRM_RECOVERY_SOURCE_CONTAINER"]
@@ -135,7 +134,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertNotEqual(disposable_endpoint(source_dsn), disposable_endpoint(target_dsn))
         self.assertNotEqual(source_container, target_container)
         cluster_ids = []
-        for dsn, container in ((source_dsn,source_container),(target_dsn,target_container)):
+        for dsn, container in ((source_dsn, source_container), (target_dsn, target_container)):
             with psycopg.connect(dsn, connect_timeout=5) as db:
                 self.assertEqual(17, db.info.server_version // 10000)
                 cluster_id = db.execute(IDENTITY).fetchone()[0]
@@ -144,6 +143,257 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual(cluster_id, observed)
             cluster_ids.append(cluster_id)
         self.assertNotEqual(*cluster_ids)
+        return source_dsn, target_dsn, source_container, target_container
+
+    def test_restore_diary_history_and_authorized_replay_after_resubmit(self):
+        """#27: same submitted revision, different workflow version after reopening."""
+        from test_postgres_diary import boq_line, decision, diary_save, schedule_baseline, schedule_item
+
+        source_dsn, target_dsn, source_container, target_container = self.verified_clusters()
+        source = self.fixture_for(source_dsn)
+        author, manager, outside = seed(source.owner, source.schema)
+        source.configure()
+        # Hold the signing key constant so rotation cannot mask a missing session binding.
+        cursor_key = token_bytes(32)
+        app = App(source.runtime_dsn, source.schema, ORIGIN, cursor_key)
+        writer, reviewer = self.login(app, author), self.login(app, manager)
+        base = f"/api/workspaces/{author['workspace']}/projects/{author['project']}"
+        path, day = base + "/diary", "2026-12-02"
+
+        def post(route, cookie, payload, expected=201):
+            status, result, _ = request(app, "POST", route, payload, cookie=cookie)
+            self.assertEqual(expected, status, result)
+            return result
+
+        post(base + "/boq", reviewer, dict(key=str(uuid4()), base_version=0, rows=[boq_line("MONG")]))
+        status, boq, _ = request(app, "GET", base + "/boq/1", cookie=reviewer)
+        self.assertEqual(200, status)
+        task = schedule_item(boq_id=boq["items"][0]["id"])
+        post(base + "/schedule", reviewer, schedule_baseline(1, task))
+
+        # 19 saves + 7 submit/approve/reopen cycles + resubmission: 20 + 20 + 1 events.
+        first = diary_save(task["id"], day=day)
+        saved = post(path, writer, first)
+        for version in range(1, 19):
+            post(path, writer, diary_save(task["id"], day=day, base_revision=version,
+                                          version=version, crew="Tổ móng B"))
+        for version in range(19, 40, 3):
+            post(path, writer, decision("submit", day, 19, version), 200)
+            approval = decision("approve", day, 19, version + 1)
+            approved = post(path, reviewer, approval, 200)
+            post(path, reviewer, decision("reopen", day, 19, version + 2, reason="Bổ sung"), 200)
+        post(path, writer, decision("submit", day, 19, 40), 200)
+
+        def snapshot(db):
+            # Include actor, command key, fingerprint, original time and every child row.
+            return {
+                "day": db.execute("SELECT * FROM diary_days ORDER BY diary_date").fetchall(),
+                "revisions": db.execute("SELECT * FROM diary_revisions ORDER BY revision").fetchall(),
+                "labor": db.execute("SELECT * FROM diary_labor ORDER BY revision, position").fetchall(),
+                "materials": db.execute("SELECT * FROM diary_materials ORDER BY revision, position").fetchall(),
+                "events": db.execute("SELECT * FROM diary_events ORDER BY version").fetchall(),
+            }
+
+        detail = f"{path}/{day}?revision=1"
+        history = f"{path}/{day}/history?revision=1&after="
+
+        def traverse(current, cookie):
+            status, head, _ = request(current, "GET", path + "/" + day, cookie=cookie)
+            self.assertEqual(200, status, head)
+            self.assertEqual((19, 41, ["approve"]), (head["selected_revision"], head["version"], head["actions"]))
+            status, page, _ = request(current, "GET", detail, cookie=cookie)
+            self.assertEqual(200, status, page)
+            self.assertEqual((19, 41, "submitted", 19, [], first["crew"]),
+                             (page["revision"], page["version"], page["state"], page["approved_revision"],
+                              page["actions"], page["revision_detail"]["crew"]))
+            cursor = page["history_after"]
+            events = []
+            for size in (20, 20, 1):
+                self.assertEqual((day, 1, 41, size),
+                                 (page["diary_date"], page["selected_revision"],
+                                  page["history_upper_version"], len(page["history"])))
+                events.extend(page["history"])
+                if size == 1:
+                    self.assertFalse(page["history_truncated"])
+                    self.assertIsNone(page["history_after"])
+                    break
+                self.assertTrue(page["history_truncated"])
+                status, page, _ = request(current, "GET", history + page["history_after"], cookie=cookie)
+                self.assertEqual(200, status, page)
+                self.assertFalse({"actions", "revision_detail", "version"} & page.keys())
+            self.assertEqual(list(range(41, 0, -1)), [event["version"] for event in events])
+            self.assertFalse(any({"command_key", "fingerprint", "actor_id"} & e.keys() for e in events))
+            return events, cursor
+
+        rows = snapshot(source.owner)
+        self.assertEqual((1, 19, 38, 38, 41), tuple(map(len, rows.values())))
+        events, prior_cursor = traverse(app, reviewer)
+        target = self.fixture_for(target_dsn)
+        target.schema = source.schema
+        target.owner = target.migration()
+        self.assertIsNone(target.owner.execute(
+            "SELECT to_regnamespace(%s) AS oid", (target.schema,)).fetchone()["oid"])
+        with TemporaryFile() as archive:
+            docker(source_container, "pg_dump", "--format=custom", "--strict-names",
+                   "--schema=" + source.schema, stdout=archive)
+            self.assertGreater(archive.tell(), 0)
+            archive.seek(0)
+            docker(target_container, "pg_restore", "--single-transaction", "--exit-on-error",
+                   "--no-owner", "--no-acl", "--role=" + target.owner_role, stdin=archive)
+        self.assertEqual(rows, snapshot(target.owner))
+        target.migrate()
+        with target.owner.transaction():
+            target.configure()
+            self.assertEqual(2, target.owner.execute("DELETE FROM sandbox_sessions").rowcount)
+        restored = App(target.runtime_dsn, target.schema, ORIGIN, cursor_key)
+        self.assertEqual(401, request(restored, "GET", detail, cookie=reviewer)[0])
+        self.assertEqual(401, request(restored, "POST", path, first, cookie=writer)[0])
+        writer, reviewer = self.login(restored, author), self.login(restored, manager)
+        self.assertEqual(400, request(restored, "GET", history + prior_cursor, cookie=reviewer)[0])
+        self.assertEqual(404, request(restored, "GET", detail, cookie=self.login(restored, outside))[0])
+        self.assertEqual(events, traverse(restored, reviewer)[0])
+
+        # The last committed approval used the same content (19) but workflow 38, not 41.
+        for cookie, payload, receipt, code in ((writer, first, saved, 201), (reviewer, approval, approved, 200)):
+            lookup = path + "/commands/" + payload["key"]
+            self.assertEqual((200, receipt), request(restored, "GET", lookup, cookie=cookie)[:2])
+            self.assertEqual((code, receipt), request(restored, "POST", path, payload, cookie=cookie)[:2])
+        stale = dict(approval, key=str(uuid4()))
+        self.assertEqual(409, request(restored, "POST", path, stale, cookie=reviewer)[0])
+        self.assertEqual(404, request(restored, "GET", path + "/commands/" + stale["key"], cookie=reviewer)[0])
+        # Now try a valid current decision with the old key. Only a fingerprint conflict should reject it.
+        changed = dict(approval, version=41)
+        self.assertEqual(409, request(restored, "POST", path, changed, cookie=reviewer)[0])
+        self.assertEqual(404, request(restored, "GET", path + "/commands/" + approval["key"], cookie=writer)[0])
+
+        runtime = target.runtime()
+        for statement in ("UPDATE diary_days SET author_id=author_id", "UPDATE diary_revisions SET crew=crew",
+                          "UPDATE diary_labor SET trade=trade", "UPDATE diary_materials SET name=name",
+                          "UPDATE diary_events SET reason=reason"):
+            with self.subTest(statement=statement):
+                with self.assertRaises(psycopg.errors.InsufficientPrivilege), runtime.transaction():
+                    runtime.execute(statement)
+                with self.assertRaises(psycopg.errors.CheckViolation), target.owner.transaction():
+                    target.owner.execute(statement)
+        self.assertEqual(rows, snapshot(target.owner))
+
+    def test_restore_late_verified_payment_preserves_original_and_restatement_once(self):
+        source_dsn, target_dsn, source_container, target_container = self.verified_clusters()
+
+        source = self.fixture_for(source_dsn)
+        _, manager, _ = seed(source.owner, source.schema)
+        source.configure()
+        app = App(source.runtime_dsn, source.schema, ORIGIN, token_bytes(32))
+        cookie = self.login(app, manager)
+        base = f"/api/workspaces/{manager['workspace']}/projects/{manager['project']}"
+        status, party, _ = request(app, "POST", base + "/counterparties", dict(
+            action="counterparty", key=str(uuid4()), role="supplier",
+            name="Synthetic close/restore supplier", tax_code=None, contacts=[]), cookie=cookie)
+        self.assertEqual(201, status, party)
+        payload = dict(action="evidence", key=str(uuid4()),
+                       counterparty_id=party["counterparty_id"], amount_vnd=10_000_000,
+                       paid_on="2026-12-31", reference="SYNTHETIC-31-DEC-2-JAN", note=None)
+        with source.fixed_audit_default("payment_evidence", "verified_at",
+                                        "2027-01-02T09:00:00+07:00"):
+            status, receipt, _ = request(app, "POST", base + "/payables", payload, cookie=cookie)
+        self.assertEqual(201, status, receipt)
+        self.assertEqual(datetime.fromisoformat("2027-01-02T09:00:00+07:00"),
+                         datetime.fromisoformat(receipt["verified_at"]))
+
+        def views(current_app, current_cookie):
+            result = {}
+            for view, through, cutoff, count, amount in (
+                ("original", "2026-12-31", "2027-01-01T00:00:00+07:00", 0, 0),
+                ("restatement", "2027-01-02", "2027-01-03T00:00:00+07:00", 1, 10_000_000),
+            ):
+                query = "?from=2026-12-01&to=2026-12-31"
+                if view == "restatement":
+                    query += "&verified_through=" + through
+                for endpoint in ("reports", "cashflow"):
+                    path = base + "/" + endpoint + query
+                    status, body, _ = request(current_app, "GET", path, cookie=current_cookie)
+                    self.assertEqual(200, status, body)
+                    self.assertEqual((view, through, cutoff),
+                                     (body["payment_view"], body["verified_through"],
+                                      body["verification_cutoff"]))
+                    result[path] = body
+                    if endpoint == "reports":
+                        section = body["sections"]["payments"]
+                        rows = section["items"]
+                        self.assertEqual(amount, section["totals"]["verified_vnd"])
+                        self.assertEqual("2027-01-01T00:00:00+07:00", body["effective_at"])
+                    else:
+                        rows = body["recorded_rows"]
+                        self.assertEqual(amount, body["totals"]["disbursements_vnd"])
+                        self.assertEqual(-amount, body["totals"]["signed_net_movement_vnd"])
+                    self.assertEqual(count, len(rows))
+                    for row in rows:
+                        self.assertEqual("2026-12-31", row["paid_on"])
+                        self.assertEqual(receipt["verified_at"], row["verified_at"])
+                        ids = row["source_ids"] if endpoint == "reports" else [row["source_id"]]
+                        self.assertEqual([receipt["evidence_id"]], ids)
+                csv_path = base + "/reports" + query + "&format=csv"
+                status, data, _ = request(current_app, "GET", csv_path, cookie=current_cookie)
+                self.assertEqual(200, status, data)
+                result[csv_path] = data
+                rows = list(csv.DictReader(StringIO(data.decode("utf-8"))))
+                for row in rows:
+                    self.assertEqual((view, through, cutoff, "reports-v3"),
+                                     (row["payment_view"], row["verified_through"],
+                                      row["verification_cutoff"], row["export_version"]))
+                payments = [row for row in rows if row["section"] == "payments"]
+                items = [row for row in payments if row["key"] != "TOTAL"]
+                totals = [row for row in payments if row["key"] == "TOTAL"]
+                self.assertEqual(count, len(items))
+                self.assertEqual(1, len(totals))
+                self.assertEqual(receipt["evidence_id"] if count else "", totals[0]["source_ids"])
+                self.assertEqual(amount, sum(int(row["verified_vnd"]) for row in items))
+                self.assertEqual(amount, sum(int(row["verified_vnd"]) for row in totals))
+                for row in items:
+                    self.assertEqual(receipt["evidence_id"], row["source_ids"])
+                    self.assertEqual("2026-12-31", row["paid_on"])
+                    self.assertEqual(receipt["verified_at"], row["verified_at"])
+            return result
+
+        before = views(app, cookie)
+        status, replay, _ = request(app, "POST", base + "/payables", payload, cookie=cookie)
+        self.assertEqual((201, receipt), (status, replay))
+        self.assertEqual(before, views(app, cookie))
+        self.assertEqual(1, source.owner.execute("SELECT count(*) AS n FROM payment_evidence")
+                         .fetchone()["n"])
+        target = self.fixture_for(target_dsn)
+        target.schema = source.schema
+        target.owner = target.migration()
+        self.assertIsNone(target.owner.execute(
+            "SELECT to_regnamespace(%s) AS oid", (target.schema,)).fetchone()["oid"])
+        with TemporaryFile() as archive:
+            docker(source_container, "pg_dump", "--format=custom", "--strict-names",
+                   "--schema=" + source.schema, stdout=archive)
+            self.assertGreater(archive.tell(), 0)
+            archive.seek(0)
+            docker(target_container, "pg_restore", "--single-transaction", "--exit-on-error",
+                   "--no-owner", "--no-acl", "--role=" + target.owner_role, stdin=archive)
+        target.migrate()
+        target.owner.execute("DELETE FROM sandbox_sessions")
+        target.configure()
+        restored_app = App(target.runtime_dsn, target.schema, ORIGIN, token_bytes(32))
+        self.assertEqual(401, request(restored_app, "GET", base + "/cashflow"
+            + "?from=2026-12-01&to=2026-12-31", cookie=cookie)[0])
+        restored_cookie = self.login(restored_app, manager)
+        self.assertEqual(before, views(restored_app, restored_cookie))
+        status, replay, _ = request(restored_app, "POST", base + "/payables", payload,
+                                    cookie=restored_cookie)
+        self.assertEqual((201, receipt), (status, replay))
+        self.assertEqual(before, views(restored_app, restored_cookie))
+        self.assertEqual(1, target.owner.execute("SELECT count(*) AS n FROM payment_evidence")
+                         .fetchone()["n"])
+
+    def test_restore_populated_finance_after_owner_020_upgrade(self):
+        # This test also checks the post-restore business projections, not just
+        # whether the archive tool can reopen an empty migration schema.
+        from test_postgres_payables_keyset_upgrade import indexes, ledger, populated_020, snapshot
+
+        source_dsn, target_dsn, source_container, target_container = self.verified_clusters()
 
         with patch.dict(os.environ, CRM_TEST_ADMIN_DSN=source_dsn):
             case, _, before, rows, paths, projections, _, _ = populated_020(self)
@@ -200,25 +450,7 @@ class RecoveryTests(unittest.TestCase):
                     self.assertEqual(body, actual)
 
     def test_restore_exact_business_history_without_reactivating_old_access(self):
-        source_dsn = os.environ["CRM_RECOVERY_SOURCE_DSN"]
-        target_dsn = os.environ["CRM_RECOVERY_TARGET_DSN"]
-        source_container = os.environ["CRM_RECOVERY_SOURCE_CONTAINER"]
-        target_container = os.environ["CRM_RECOVERY_TARGET_CONTAINER"]
-        self.assertNotEqual(disposable_endpoint(source_dsn), disposable_endpoint(target_dsn))
-        self.assertNotEqual(source_container, target_container)
-
-        # Validate both TCP connections against the container-side Unix-socket connections
-        # before creating fixtures or streaming an archive between them.
-        cluster_ids = []
-        for dsn, container in ((source_dsn, source_container), (target_dsn, target_container)):
-            with psycopg.connect(dsn, connect_timeout=5) as db:
-                self.assertEqual(17, db.info.server_version // 10000)
-                cluster_id = db.execute(IDENTITY).fetchone()[0]
-            observed = docker(container, "psql", "-X", "-A", "-t", "-v", "ON_ERROR_STOP=1",
-                              "-c", IDENTITY, capture_output=True, text=True).stdout.strip()
-            self.assertEqual(cluster_id, observed)
-            cluster_ids.append(cluster_id)
-        self.assertNotEqual(*cluster_ids)
+        source_dsn, target_dsn, source_container, target_container = self.verified_clusters()
 
         source = self.fixture_for(source_dsn)
         target = self.fixture_for(target_dsn)

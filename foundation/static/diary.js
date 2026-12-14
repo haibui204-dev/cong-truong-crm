@@ -16,7 +16,7 @@ const DAY_BODY_LIMIT_MESSAGE="Dữ liệu gửi vượt giới hạn.";
 const QUANTITY_PENDING_NOTICE="Chưa xác nhận lệnh khối lượng đã được ghi. Kiểm tra kết quả ghi hoặc gửi lại lệnh gốc trong thẻ này. Không tải lại trang hoặc tạo lệnh khối lượng mới.";
 function quantityPendingNotice() { return quantityReceiptOnly ? "Chưa xác nhận lệnh. Chỉ kiểm tra biên nhận; không gửi lại hoặc tạo lệnh mới." : QUANTITY_PENDING_NOTICE; }
 let busy=false, pending=null, saved=null, conflict=false, accountId=null;
-let dayReceiptOnly=false;
+let dayReceiptOnly=false, resumeDate=null;
 function dayPendingNotice() {
   return dayReceiptOnly
     ? "Chưa xác nhận lệnh nhật ký. Chỉ kiểm tra biên nhận; không gửi lại hoặc tạo lệnh mới."
@@ -24,7 +24,7 @@ function dayPendingNotice() {
 }
 const quantityPendingWrites=new Map();
 let quantityReceiptOnly=false;
-let today=null, days=[], day=null, scheduleItems=[], mode=null, dayRole=null, quantityContext=null, quantityItems=[];
+let today=null, days=[], daysAfter=null, day=null, scheduleItems=[], mode=null, dayRole=null, quantityContext=null, quantityItems=[];
 function notice(message="") { $("notice").textContent=message; $("notice").hidden=!message; }
 function el(tag,text="") { const node=document.createElement(tag); node.textContent=text; return node; }
 function dateText(value) { const [y,m,d]=value.split("-"); return `${d}/${m}/${y}`; }
@@ -51,6 +51,10 @@ async function api(url, record) {
 }
 function controls() {
   for (const node of $("workspace").querySelectorAll("input,select,button,textarea")) node.disabled=busy || Boolean(pending && node.id!=="retry") || Boolean(saved && node.id!=="refresh-saved") || Boolean(conflict && node.id!=="latest");
+  $("older-history").hidden=!day?.history_after;
+  $("older-history").disabled=busy || !day?.history_after || Boolean(pending || saved || conflict);
+  $("older-days").hidden=!daysAfter;
+  $("older-days").disabled=busy || !daysAfter || Boolean(pending || saved || conflict);
   $("retry-panel").hidden=!pending; $("saved-panel").hidden=!saved; $("conflict").hidden=!conflict;
   $("check-day-write").disabled=busy || !pending;
   $("retry").hidden=Boolean(pending && dayReceiptOnly);
@@ -90,7 +94,19 @@ function controls() {
   $("add-labor").disabled=$("labor-rows").children.length>=10;
   $("add-material").disabled=$("material-rows").children.length>=20;
 }
-function clearPrivate() {
+function checkDiaryAccess(result) {
+  if (!result.account_id || typeof result.account_id!=="string" || (accountId && result.account_id!==accountId))
+    throw Object.assign(new Error("Phiên đăng nhập đã thay đổi. Hãy chọn lại dự án."),{status:403});
+  // A signed cursor may still be valid after a project role change. Do not
+  // mix a fresh member page with a manager's old decisions, notes or drafts.
+  const known=result.role==="member" || result.role==="manager";
+  if (!known || (dayRole && result.role!==dayRole))
+    throw Object.assign(new Error("Quyền dự án đã thay đổi. Hãy tải lại dự án."),{
+      status:403, resumeDate:known ? day?.diary_date : null
+    });
+}
+function clearPrivate(selected=null) {
+  resumeDate=selected;
   $("workspace").hidden=true; $("context").textContent=""; $("account").textContent="";
   $("days").replaceChildren(); $("day-content").replaceChildren(); $("history").replaceChildren();
   $("day-view").hidden=true; $("empty").hidden=true; $("editor").reset(); $("editor").hidden=true;
@@ -98,7 +114,11 @@ function clearPrivate() {
   $("quantity-form").hidden=true; $("quantity-total").textContent="";
   $("labor-rows").replaceChildren(); $("material-rows").replaceChildren();
   $("decision-note").value="";
-  conflict=false; day=null; days=[]; mode=null; scheduleItems=[]; today=null;
+  $("decision").hidden=true; $("approve").hidden=true; $("reopen").hidden=true;
+  $("revision-picker").hidden=true; $("revision").value=""; $("revision").max="";
+  $("schedule-item").replaceChildren();
+  for (const id of ["day-heading","day-state","day-pins","editor-title","editor-help"]) $(id).textContent="";
+  conflict=false; day=null; days=[]; daysAfter=null; mode=null; scheduleItems=[]; today=null;
   dayRole=null; quantityContext=null; quantityItems=[];
   // An access error does not establish the result of an earlier lost write.
   // Keep its original binding only in this document's memory.
@@ -108,14 +128,14 @@ function clearPrivate() {
 async function run(fn) {
   if (busy) return; busy=true; controls(); notice();
   try { await fn(); } catch (error) {
-    if ([401,403,404].includes(error.status)) { clearPrivate(); }
+    if ([401,403,404].includes(error.status)) { clearPrivate(error.resumeDate); }
     notice((saved ? "Đã lưu nhật ký. Hãy tải lại để xem kết quả." : pending ? dayPendingNotice() : error.message || "Không kết nối được. Vui lòng thử lại.")
       +(!pending && !saved && quantityPendingWrites.size ? " "+quantityPendingNotice() : ""));
   } finally { busy=false; controls(); }
 }
-function renderDays() {
-  $("days").replaceChildren();
-  for (const row of days) {
+function renderDays(start=0) {
+  if (!start) $("days").replaceChildren();
+  for (const row of days.slice(start)) {
     const item=el("li"), button=el("button");
     button.type="button"; button.dataset.date=row.diary_date;
     button.setAttribute("aria-current",String(day?.diary_date===row.diary_date));
@@ -131,6 +151,58 @@ function addRow(container, row) {
 function contentField(label, value) {
   const wrapper=el("div",""), term=el("dt",label), detail=el("dd", value==="" || value===null || value===undefined ? "—" : String(value));
   wrapper.append(term,detail); return wrapper;
+}
+function appendHistory(rows) {
+  const history=$("history");
+  for (const row of rows) {
+    const item=el("li","");
+    item.dataset.version=String(row.version);
+    item.append(el("strong",`Bản ${row.revision} · ${ACTIONS[row.action]} · ${STATES[row.state]}`));
+    item.append(el("span",` · ${row.actor} · ${timeText(row.occurred_at)}`));
+    if (row.reason) item.append(el("p",row.reason));
+    history.append(item);
+  }
+}
+function validateHistory(page, first, cursor=null) {
+  const {history:rows,history_after:next,history_truncated:more}=page;
+  // Today's day event stream is contiguous even when a revision repeats.
+  if (!Number.isSafeInteger(first) || first<1 || !Array.isArray(rows) ||
+      rows.length!==Math.min(first,20) || more!==(first>20) ||
+      (more ? typeof next!=="string" || !next || next===cursor : next!==null) ||
+      rows.some((row,i)=>row?.version!==first-i || !Number.isSafeInteger(row.revision) ||
+        row.revision<1 || !Object.hasOwn(ACTIONS,row.action) || !Object.hasOwn(STATES,row.state) ||
+        typeof row.actor!=="string" || !Number.isFinite(Date.parse(row.occurred_at)))) {
+    throw new Error("Lịch sử không hợp lệ. Vui lòng thử lại.");
+  }
+}
+async function olderHistory() {
+  const current=day, cursor=current?.history_after;
+  if (!cursor || pending || saved || conflict || $("workspace").hidden) return;
+  const path=base+"/"+current.diary_date+"/history?revision="+current.selected_revision;
+  let page;
+  try {
+    page=await api(path+"&after="+encodeURIComponent(cursor));
+  } catch (error) {
+    if (day!==current || cursor!==current.history_after) return;
+    // A replacement session can belong to the same account but cannot
+    // resume this signed snapshot. Never continue under stale authority.
+    if (error.status===400) {
+      clearPrivate();
+      throw new Error("Lịch sử đã hết hiệu lực. Hãy tải lại dự án.");
+    }
+    throw error;
+  }
+  if (day!==current || cursor!==current.history_after || $("workspace").hidden) return;
+  checkDiaryAccess(page);
+  if (page.diary_date!==current.diary_date || page.selected_revision!==current.selected_revision ||
+      page.history_upper_version!==current.version) {
+    throw Object.assign(new Error("Phạm vi lịch sử đã thay đổi. Hãy tải lại dự án."),{status:403});
+  }
+  validateHistory(page,current.history.at(-1).version-1,cursor);
+  appendHistory(page.history);
+  current.history.push(...page.history);
+  current.history_after=page.history_after;
+  current.history_truncated=page.history_truncated;
 }
 function renderDay(data) {
   day=data; mode="view"; dayRole=data.role;
@@ -157,14 +229,8 @@ function renderDay(data) {
   content.append(materials);
   $("revision").max=String(data.revision); $("revision-picker").hidden=data.revision<=1;
   $("revision").value=String(data.selected_revision);
-  const history=$("history"); history.replaceChildren();
-  for (const row of data.history) {
-    const item=el("li","");
-    item.append(el("strong",`Bản ${row.revision} · ${ACTIONS[row.action]} · ${STATES[row.state]}`));
-    item.append(el("span",` · ${row.actor} · ${timeText(row.occurred_at)}`));
-    if (row.reason) item.append(el("p",row.reason));
-    history.append(item);
-  }
+  $("history").replaceChildren();
+  appendHistory(data.history);
   $("revision-picker").hidden=data.revision<=1;
   $("account").textContent=data.account_name;
   buildEditor(data);
@@ -389,7 +455,7 @@ async function loadQuantities() {
     quantityContext=null; quantityItems=[]; $("quantities").hidden=true; $("quantity-form").hidden=true;
     return;
   }
-  if (result.account_id!==accountId) throw Object.assign(new Error("Phiên đăng nhập đã thay đổi."),{status:403});
+  checkDiaryAccess(result);
   quantityContext=result; quantityItems=result.items||[];
   renderQuantities();
   $("quantity-list-stale").hidden=true;
@@ -506,10 +572,33 @@ async function send(build=null) {
   }
   await refreshSaved();
 }
-async function loadList(openFirst=false) {
-  const result=await api(base+"?limit=50");
-  if (typeof result.account_id!=="string" || (accountId && result.account_id!==accountId)) throw Object.assign(new Error("Phiên đăng nhập đã thay đổi. Hãy chọn lại dự án."),{status:403});
-  accountId=result.account_id; today=result.today; days=result.items;
+async function loadList(openFirst=false, after=null) {
+  const previous=days;
+  const result=await api(base+"?limit=50"+(after ? "&after="+encodeURIComponent(after) : ""));
+  checkDiaryAccess(result);
+  // Never attach a late page to a cleared or replaced list.
+  if (after && (previous!==days || after!==daysAfter || $("workspace").hidden)) return;
+  const rows=result.items, next=result.after;
+  // The server pages by strictly descending project date. Validate the whole
+  // page before committing either the new rows or the next opaque cursor.
+  let newer=after ? previous.at(-1)?.diary_date : null;
+  const invalid=()=>new Error("Danh sách ngày không hợp lệ. Vui lòng thử lại.");
+  if (!Array.isArray(rows) || rows.length>50 ||
+      (next!==null && (typeof next!=="string" || !next.trim() || next===after || !rows.length))) throw invalid();
+  for (const row of rows) {
+    const date=row?.diary_date;
+    if (typeof date!=="string" || !/^\d{4}-\d{2}-\d{2}$/.test(date) ||
+        !Number.isFinite(Date.parse(date)) || new Date(date).toISOString().slice(0,10)!==date ||
+        (newer && date>=newer)) throw invalid();
+    newer=date;
+  }
+  daysAfter=next;
+  if (after) {
+    days=previous.concat(rows);
+    renderDays(previous.length);
+    return;
+  }
+  accountId=result.account_id; dayRole=result.role; today=result.today; days=rows;
   $("context").textContent=result.project_name; $("account").textContent=result.account_name;
   renderDays(); $("workspace").hidden=false;
   if (openFirst && days.length) await openDay(days[0].diary_date);
@@ -517,7 +606,12 @@ async function loadList(openFirst=false) {
 }
 async function openDay(value, revision=null) {
   const result=await api(base+"/"+value+(revision===null ? "" : "?revision="+revision));
-  if (result.account_id!==accountId) throw Object.assign(new Error("Phiên đăng nhập đã thay đổi."),{status:403});
+  checkDiaryAccess(result);
+  if (result.diary_date!==value || result.selected_revision!==(revision ?? result.revision) ||
+      result.history_upper_version!==result.version) {
+    throw Object.assign(new Error("Phạm vi nhật ký đã thay đổi. Hãy tải lại dự án."),{status:403});
+  }
+  validateHistory(result,result.version);
   renderDay(result); renderDays(); controls();
   await loadQuantities();
 }
@@ -543,8 +637,18 @@ $("retry").onclick=()=>run(()=>send());
 $("check-day-write").onclick=()=>run(checkDayWrite);
 $("refresh-saved").onclick=()=>run(refreshSaved);
 $("latest").onclick=()=>run(async()=>{ conflict=false; await loadList(); if (day) await openDay(day.diary_date); notice("Đã tải bản mới nhất. Nội dung cũ không được ghi đè."); });
-$("reload").onclick=()=>run(async()=>{ const selected=day?.diary_date; await loadList(); if (selected && days.some(row=>row.diary_date===selected)) await openDay(selected); });
-$("retry-project").onclick=()=>run(async()=>{ if (base) await loadList(false); });
+$("older-history").onclick=()=>run(olderHistory);
+$("older-days").onclick=()=>run(async()=>{
+  if (!daysAfter || pending || saved || conflict || $("workspace").hidden) return;
+  await loadList(false,daysAfter);
+});
+$("reload").onclick=()=>run(async()=>{ const selected=day?.diary_date; await loadList(); if (selected) await openDay(selected); });
+$("retry-project").onclick=()=>run(async()=>{
+  if (!base) return;
+  await loadList();
+  const selected=resumeDate; resumeDate=null;
+  if (selected && !pending && !saved) await openDay(selected);
+});
 $("revision-picker").onsubmit=e=>{ e.preventDefault(); void run(()=>openDay(day.diary_date,Number($("revision").value))); };
 async function start() { if (!base) throw new Error("Hãy chọn dự án tại màn hình đề xuất mua vật tư."); await loadList(true); }
 void run(start);

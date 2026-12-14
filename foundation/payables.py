@@ -247,7 +247,7 @@ def _propose_adjustment(db, scope, project, data, key, fingerprint):
     return result
 
 
-def _approve_adjustment(db, scope, project, data, key, fingerprint):
+def _approve_adjustment(db, scope, project, data, key, fingerprint, pilot=None):
     # Step 2 of OD-4: a manager other than the proposer and other than the
     # payable recognizer approves. Independence is checked before the pending
     # state so a forbidden member gets 403 on a record they can see (OD-8);
@@ -268,6 +268,9 @@ def _approve_adjustment(db, scope, project, data, key, fingerprint):
     payable = _payable(db, project, row["payable_id"])
     _require_independent(scope.actor, payable["recognized_by"],
                          "Payable recognizer cannot approve its adjustment")
+    if pilot is not None:
+        pilot.require_adjustment_review(scope, row["id"],
+                                        (row["proposed_by"], payable["recognized_by"]))
     if row["status"] != "pending":
         raise MaterialError(409, "Payable adjustment is not pending")
     if payable["remaining_vnd"] + int(row["delta_vnd"]) < 0:
@@ -341,17 +344,8 @@ def _parse_approve_adjustment(record):
     return {"adjustment_id": _uuid(record["adjustment_id"], "Invalid payable adjustment")}
 
 
-def change(db, scope, record, session_hash=None, *, pilot=None):
-    if not isinstance(record, dict):
-        raise MaterialError(400, "Invalid payable command")
-    action = record.get("action")
-    unsupported_adjustment = pilot is not None and action in (
-        "adjust", "propose_adjustment", "approve_adjustment")
-    if unsupported_adjustment:
-        # Authenticate the request before denial, but don't parse or dispatch
-        # these unsupported synthetic commands, even for a committed receipt.
-        data = None
-    elif action == "recognize":
+def _parse_command(record, action):
+    if action == "recognize":
         data = _parse_recognize(record)
     elif action == "evidence":
         data = _parse_evidence(record)
@@ -363,20 +357,27 @@ def change(db, scope, record, session_hash=None, *, pilot=None):
         data = _parse_approve_adjustment(record)
     else:
         raise MaterialError(400, "Unknown payable action")
-    if not unsupported_adjustment:
-        key = _uuid(record["key"], "Invalid command key")
-        canonical = json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-        fingerprint = sha256(canonical.encode("utf-8")).digest()
+    key = _uuid(record["key"], "Invalid command key")
+    canonical = json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return data, key, sha256(canonical.encode("utf-8")).digest()
+
+
+def change(db, scope, record, session_hash=None, *, pilot=None):
+    if not isinstance(record, dict):
+        raise MaterialError(400, "Invalid payable command")
+    action = record.get("action")
+    if pilot is None:
+        data, key, fingerprint = _parse_command(record, action)
     project = (scope.workspace, scope.project)
     try:
         with db.transaction():
             db.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             _authorize(db, scope, manager=True, session_hash=session_hash)
             if pilot is not None:
-                if unsupported_adjustment:
-                    pilot.visible(scope)
-                    raise MaterialError(403, "Adjustments are outside this synthetic pilot")
+                # Resolve scope and capability before interpreting pilot-only
+                # operations, including requests with no usable command key.
                 pilot.require_command(scope, action)
+                data, key, fingerprint = _parse_command(record, action)
             db.execute("""SELECT pg_advisory_xact_lock(hashtextextended(
                 current_schema() || '/commercial-command/' || %s, 4717))""",
                        (f"{scope.workspace}/{scope.project}/{scope.actor}/{key}",))
@@ -384,7 +385,7 @@ def change(db, scope, record, session_hash=None, *, pilot=None):
                 from .material_requests import _session
                 _session(db, scope, session_hash)
             if receipt := _receipt(db, scope, key):
-                if ((pilot is not None and not pilot.owns(receipt["action"]))
+                if ((pilot is not None and not pilot.owns(receipt["action"], receipt["result"]))
                         or receipt.pop("fingerprint") != fingerprint):
                     raise MaterialError(409, "Commercial command key reused")
                 return receipt["result"]
@@ -396,7 +397,7 @@ def change(db, scope, record, session_hash=None, *, pilot=None):
                 return _allocate(db, scope, project, data, key, fingerprint, pilot)
             if action == "propose_adjustment":
                 return _propose_adjustment(db, scope, project, data, key, fingerprint)
-            return _approve_adjustment(db, scope, project, data, key, fingerprint)
+            return _approve_adjustment(db, scope, project, data, key, fingerprint, pilot)
     except psycopg.errors.UniqueViolation as error:
         raise MaterialError(409, "Payment evidence or allocation already recorded") from error
 
@@ -423,8 +424,13 @@ def read(db, scope, payable_id, session_hash=None, *, pilot=None):
                = (x.workspace_id, x.project_id, x.evidence_id)
             WHERE x.workspace_id=%s AND x.project_id=%s AND x.payable_id=%s
             ORDER BY x.allocated_at, x.id""", (*project, payable_id)).fetchall()
+        # Migration 022 copied the original actor and timestamp to both steps.
+        # New approvals cannot reuse the proposer account. Absence of this
+        # exact backfill signature says nothing about person-level identity.
         adjustments = db.execute("""SELECT id, delta_vnd, reason, actor_id, adjusted_at,
-                status, proposed_by, approved_by, approved_at
+                status, proposed_by, approved_by, approved_at,
+                (status = 'approved' AND proposed_by = actor_id AND approved_by = actor_id
+                 AND approved_at = adjusted_at) AS legacy_single_step
             FROM payable_adjustments
             WHERE workspace_id=%s AND project_id=%s AND payable_id=%s
             ORDER BY adjusted_at, id""", (*project, payable_id)).fetchall()
@@ -450,7 +456,10 @@ def read(db, scope, payable_id, session_hash=None, *, pilot=None):
                                  "adjusted_at": row["adjusted_at"].isoformat(),
                                  "proposed_at": row["adjusted_at"].isoformat(),
                                  "approved_at": None if row["approved_at"] is None
-                                 else row["approved_at"].isoformat()}
+                                 else row["approved_at"].isoformat(),
+                                 **({"legacy_single_step": True} if row["legacy_single_step"] else {}),
+                                 **({"preexisting_at_start": pilot.preexisting_at_start(row["id"])}
+                                    if pilot is not None else {})}
                                 for row in adjustments]}
 
 
@@ -501,6 +510,7 @@ def command_status(db, scope, key, session_hash=None, *, pilot=None):
         if pilot is not None:
             pilot.require(scope, "receipt")
         receipt = _receipt(db, scope, _uuid(key, "Invalid command key"))
-        if receipt is None or (pilot is not None and not pilot.owns(receipt["action"])):
+        if (receipt is None or
+                (pilot is not None and not pilot.owns(receipt["action"], receipt["result"]))):
             raise MaterialError(404, "Unknown commercial command")
         return receipt["result"]

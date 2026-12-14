@@ -10,7 +10,9 @@ Expected amounts come from two source rows, each counted exactly once:
 Recorded amounts come from the existing payment ledgers:
 
 * receipts - verified owner advances (``advances.received_on``);
-* disbursements - verified payment evidence (``payment_evidence.paid_on``).
+* disbursements - payment evidence with ``paid_on`` in period and verification
+  strictly before the next Vietnam midnight after period end. An explicit
+  ``verified_through`` requests a labelled verification-only restatement.
 
 The period is an explicit inclusive business-date range supplied by the caller;
 business dates are derived with the project's operating timezone
@@ -36,6 +38,7 @@ import re
 
 from .material_requests import MaterialError
 from .claims import _authorize, _day
+from .payment_verification import verification_scope
 
 BUSINESS_TIMEZONE = "Asia/Ho_Chi_Minh"
 MAX_SPAN_DAYS = 366
@@ -107,13 +110,15 @@ def _receipts(db, project, start, end):
         ORDER BY a.received_on, a.id""", (*project, start, end)).fetchall()
 
 
-def _disbursements(db, project, start, end):
+def _disbursements(db, project, start, end, verification_cutoff):
     return db.execute("""SELECT e.id AS evidence_id, e.counterparty_id, e.reference,
-               e.amount_vnd::bigint AS amount_vnd, e.paid_on AS business_date
+               e.amount_vnd::bigint AS amount_vnd, e.paid_on AS business_date,
+               e.verified_at
         FROM payment_evidence e
         WHERE e.workspace_id=%s AND e.project_id=%s
           AND e.paid_on BETWEEN %s AND %s
-        ORDER BY e.paid_on, e.id""", (*project, start, end)).fetchall()
+          AND e.verified_at < %s
+        ORDER BY e.paid_on, e.id""", (*project, start, end, verification_cutoff)).fetchall()
 
 
 def _excluded(db, project, start, end):
@@ -161,15 +166,16 @@ def _parties(db, project):
         WHERE p.workspace_id=%s AND p.project_id=%s""", project).fetchall()}
 
 
-def read(db, scope, *, date_from, date_to, session_hash=None):
+def read(db, scope, *, date_from, date_to, verified_through=None, session_hash=None):
     start, end = period(date_from, date_to)
+    verification_cutoff, payment_scope = verification_scope(end, verified_through)
     project = (scope.workspace, scope.project)
     with db.transaction():
         role = _authorize(db, scope, session_hash=session_hash)
         claims = _claims(db, project, start, end)
         orders = _purchase_orders(db, project, start, end)
         receipts = _receipts(db, project, start, end)
-        disbursements = _disbursements(db, project, start, end)
+        disbursements = _disbursements(db, project, start, end, verification_cutoff)
         parties = _parties(db, project)
         excluded = _excluded(db, project, start, end)
 
@@ -200,6 +206,8 @@ def read(db, scope, *, date_from, date_to, session_hash=None):
             "kind": "payment_evidence", "source_id": str(row["evidence_id"]),
             "counterparty_id": str(row["counterparty_id"]),
             "reference": row["reference"],
+            "paid_on": row["business_date"].isoformat(),
+            "verified_at": row["verified_at"].isoformat(),
             "business_date": row["business_date"].isoformat(),
             "amount_vnd": int(row["amount_vnd"]),
             "direction": "disbursement",
@@ -289,6 +297,7 @@ def read(db, scope, *, date_from, date_to, session_hash=None):
         counterparties.sort(key=lambda row: ((row["name"] or ""),
                                              row["counterparty_id"]))
         return {"role": role,
+                **payment_scope,
                 "period": {"from": start.isoformat(), "to": end.isoformat()},
                 "business_timezone": BUSINESS_TIMEZONE,
                 "expected_rows": expected_rows,
